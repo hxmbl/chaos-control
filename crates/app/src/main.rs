@@ -5,6 +5,7 @@ mod agents_file;
 mod chats;
 mod composer;
 mod conversation;
+mod debug;
 #[cfg(target_os = "macos")]
 mod dock;
 mod lifecycle_controls;
@@ -44,6 +45,14 @@ fn main() {
         }
         return;
     }
+    let no_color = std::env::args().any(|a| a == "--no-color");
+    debug::init(no_color);
+    debug::log(debug::Level::Info, "startup", "Chaos Control CLI starting");
+    debug::log(
+        debug::Level::Info,
+        "startup",
+        "Loading configuration/runtime...",
+    );
     // The agent runtime, when a harness is installed or an agents.json
     // exists (see agents.rs).
     let core = agents::start();
@@ -57,7 +66,10 @@ fn main() {
             ui::init(cx);
             settings::init(cx);
 
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| {
+                debug::log(debug::Level::Info, "shutdown", "quit requested");
+                cx.quit();
+            });
             // Shortcuts stay conventional (see "Shortcuts" in ARCHITECTURE.md): a
             // combo people already know keeps its usual meaning here.
             cx.bind_keys([
@@ -94,13 +106,30 @@ fn main() {
             dock::init();
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
+                    debug::log(
+                        debug::Level::Info,
+                        "shutdown",
+                        "last window closed; quitting",
+                    );
                     cx.quit();
                 }
             })
             .detach();
 
             let core = match core {
-                Ok(core) => core,
+                Ok(core) => {
+                    match &core {
+                        Some(_) => {
+                            debug::log(debug::Level::Success, "startup", "agent runtime attached")
+                        }
+                        None => debug::log(
+                            debug::Level::Info,
+                            "startup",
+                            "no agent runtime (no project/agents configured)",
+                        ),
+                    }
+                    core
+                }
                 Err(e) => {
                     eprintln!("chaos-control: {e}");
                     refused::open(e.to_string().into(), cx);
@@ -142,7 +171,10 @@ fn main() {
                 cx.new(|cx| workspace::Workspace::new(store.clone(), window, cx))
             });
             match opened {
-                Ok(_) => cx.activate(true),
+                Ok(_) => {
+                    debug::log(debug::Level::Success, "startup", "window opened");
+                    cx.activate(true);
+                }
                 Err(err) => {
                     eprintln!("chaos-control: could not open a window: {err:#}");
                     cx.quit();

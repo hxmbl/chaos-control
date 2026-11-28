@@ -2952,6 +2952,17 @@ impl ChatStore {
                 .iter()
                 .any(|pending| pending.cc_request_id == request.cc_request_id)
             {
+                let tool = request
+                    .operation
+                    .tool_name
+                    .as_deref()
+                    .or_else(|| Some(request.operation.action.as_ref()))
+                    .unwrap_or("unknown");
+                crate::debug::log(
+                    crate::debug::Level::Pending,
+                    "approval",
+                    format!("requested (agent_id={}, tool={})", request.agent.0, tool),
+                );
                 let should_show = attached.pending_approvals.is_empty();
                 attached.pending_approvals.push(*request);
                 if should_show {
@@ -3136,12 +3147,35 @@ impl ChatStore {
                 }
                 let id = agent_id(status.agent);
                 if let Some(agent) = self.workspace.agents.iter_mut().find(|a| a.id == id) {
+                    let prev = format!("{:?}", agent.state);
                     agent.state = match status.glow {
                         ct::Glow::Active => AgentState::Active,
                         ct::Glow::Sleeping => AgentState::Sleeping,
                         ct::Glow::Unresponsive => AgentState::Unresponsive,
                     };
+                    let presence = status
+                        .presence
+                        .as_ref()
+                        .map(|p| format!(" ({})", p))
+                        .unwrap_or_default();
+                    crate::debug::log(
+                        crate::debug::Level::Info,
+                        "agent",
+                        format!(
+                            "{} state {} -> {:?}{}",
+                            agent.name,
+                            prev.to_lowercase(),
+                            agent.state,
+                            presence
+                        ),
+                    );
                     agent.presence = status.presence.clone();
+                } else {
+                    crate::debug::log(
+                        crate::debug::Level::Warn,
+                        "agent",
+                        format!("status update for unknown agent id={}", id.0),
+                    );
                 }
                 cx.notify();
             }
@@ -3186,17 +3220,36 @@ impl ChatStore {
             CoreEvent::Models { .. } => {}
             CoreEvent::ApprovalRequested(_) => {}
             CoreEvent::ApprovalOutcome(outcome) => {
-                // A denied or fail-closed request is a blocked operation, not
-                // silent bookkeeping: keep it for the sidebar (STRM-612).
                 if outcome.state != ApprovalOutcomeState::Allowed {
+                    let (level, label) = match outcome.state {
+                        ApprovalOutcomeState::Denied => (crate::debug::Level::Warn, "denied"),
+                        ApprovalOutcomeState::Failed => (crate::debug::Level::Error, "failed"),
+                        _ => (crate::debug::Level::Warn, "outcome"),
+                    };
+                    crate::debug::log(
+                        level,
+                        "approval",
+                        format!(
+                            "{} (request_id={}, error={})",
+                            label,
+                            outcome.cc_request_id.as_str(),
+                            outcome.error.as_deref().unwrap_or("none")
+                        ),
+                    );
                     self.approval_notices.insert(
                         0,
                         ApprovalNotice {
                             state: outcome.state,
-                            error: outcome.error,
+                            error: outcome.error.clone(),
                         },
                     );
                     self.approval_notices.truncate(MAX_APPROVAL_NOTICES);
+                } else {
+                    crate::debug::log(
+                        crate::debug::Level::Success,
+                        "approval",
+                        format!("allowed (request_id={})", outcome.cc_request_id.as_str()),
+                    );
                 }
                 cx.notify();
             }

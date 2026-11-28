@@ -561,15 +561,30 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
     let mut rec = recents::load(&data);
     mark_unavailable_last_active(&mut rec, &data);
     let path = agents_file();
+    crate::debug::log(
+        crate::debug::Level::Info,
+        "config",
+        format!("looking for agents file at {}", path.display()),
+    );
     let config = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<AgentsConfig>(&text) {
-            Ok(c) => Some(c),
+            Ok(c) => {
+                crate::debug::log(crate::debug::Level::Success, "config", "loaded agents.json");
+                Some(c)
+            }
             Err(e) => {
                 eprintln!("chaos-control: {} is not valid: {e}", path.display());
                 return Ok(None);
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::debug::log(
+                crate::debug::Level::Info,
+                "config",
+                "no agents.json found (using defaults/detection)",
+            );
+            None
+        }
         Err(e) => {
             eprintln!("chaos-control: could not read {}: {e}", path.display());
             return Ok(None);
@@ -581,12 +596,43 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
         ..AgentsConfig::default()
     });
     let found = harnesses(&config, &DetectEnv::from_process());
+    if !found.is_empty() {
+        let names: Vec<_> = found.iter().map(|h| h.preset.id).collect();
+        crate::debug::log(
+            crate::debug::Level::Info,
+            "harness",
+            format!("detected/selected: {}", names.join(", ")),
+        );
+    } else {
+        crate::debug::log(
+            crate::debug::Level::Warn,
+            "harness",
+            "none detected/selected",
+        );
+    }
     if !had_file && found.is_empty() {
+        crate::debug::log(
+            crate::debug::Level::Info,
+            "runtime",
+            "no agents.json and no harnesses; agent runtime not started",
+        );
         return Ok(None);
     }
     let folder = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
+    crate::debug::log(
+        crate::debug::Level::Info,
+        "runtime",
+        format!("starting agent runtime (core) in {}", folder.display()),
+    );
     match start_with_in(config, found, path, data, folder) {
-        Ok(link) => Ok(Some(link)),
+        Ok(link) => {
+            crate::debug::log(
+                crate::debug::Level::Success,
+                "runtime",
+                "agent runtime started",
+            );
+            Ok(Some(link))
+        }
         Err(e @ StartError::NewerData(_)) => Err(e),
         Err(e) => {
             eprintln!("chaos-control: agent runtime did not start: {e}");
