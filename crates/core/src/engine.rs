@@ -903,7 +903,11 @@ impl Engine {
             {
                 continue;
             }
-            if author.kind == MemberKind::Agent {
+            // The hop budget and ping-pong damper are safeguards against
+            // agents recursively waking one another. A plain broadcast does
+            // not start that chain: active peers must still hear agent posts
+            // after several turns in the room, just as they hear human posts.
+            if author.kind == MemberKind::Agent && reason.is_direct() {
                 if message.hop > self.policy.max_hops {
                     let rt = self.rt.entry((target.id, channel)).or_default();
                     rt.note = Some(Arc::from(format!(
