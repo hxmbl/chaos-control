@@ -1,280 +1,45 @@
 {
   "version": "1",
   "findings": {
-    "52945e5fa22b091fcb97245343ee59ef71f0e29ffcc7e585851991d5e5c9af21": {
-      "file": "assets/app/AppIcon.icns",
-      "line": 1,
-      "rule_id": "",
-      "reason": "Binary app icon; value-less entry silences the direct-file binary warning."
-    },
-    "67286984d27c84e237c5469f3d94488089a631b1840b1174aad817798233c884": {
-      "file": "crates/app/themes/tokyonight_night.tmTheme",
-      "line": 1374,
-      "rule_id": "",
-      "reason": "Fixed UUID in a colour theme, not an Azure tenant ID."
-    },
-    "b3:181b8ab0eb919af1de8899e38667e760329026482136d425c331b7db36f4d4cd": {
-      "file": "crates/core/src/harness.rs",
-      "line": 495,
-      "rule_id": "generic-password",
-      "value_token": "sha256:3a5663d1d78d",
-      "reason": "Local variable name `server_password`, not a password value."
-    },
-    "b3:1a5e2b808b915f921838cb887a1dabe604d6c1be04b0a3644f424038dc1031f7": {
-      "file": "crates/model/src/lib.rs",
-      "line": 235,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:985959785319",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:216779255bda0bb25313bc6d46348dc4583194c54e1fc8e240b0d0dc47e4c291": {
-      "file": "crates/core/src/store.rs",
-      "line": 687,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:253af0659a920b82192f6ed22525872ed5030a0c5b6c5c99f30bf6d2ab748872": {
-      "file": "crates/core/src/host.rs",
-      "line": 1416,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:27e2dde04308cd01cf1b0abd72cb6d2a0afb10312bc850496a5885411426674f": {
-      "file": "crates/core/src/store.rs",
-      "line": 900,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:28c92a3925a08622a4d15431ae53216ab59c6ca333ddb30c7b92f39a06c8fec4": {
-      "file": "crates/core/src/host.rs",
-      "line": 1352,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:415461e30afbe25cc21707ccc771e1b9a940e4f78b8fcc50929f83c1b7e11b8f": {
-      "file": "crates/core/src/store.rs",
-      "line": 686,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:41b861097d4d38f6b6ada5d35397a05536cff0e0c007dcdd2079adb35582009d": {
-      "file": "crates/core/src/host.rs",
-      "line": 1403,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:4ed7b9f4175e2149c5b537423be3dcbb424462b399c3ca0f9df79633e604ef16": {
-      "file": "crates/core/src/host.rs",
-      "line": 1241,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:5224a53cffdb53485437582a501bbbe2e5220ed656cf0d094a6556620288bd16": {
-      "file": "crates/core/src/store.rs",
-      "line": 99,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:5815c68f68a6b6190f8bccd800883d18bac0809ff33ade00920373aa3d89f6a3": {
-      "file": "crates/core/src/store.rs",
-      "line": 1094,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:64bc146b58948c12cbe45e4d456344efbe655e7bf09b3c1d11366a69243d1b15": {
-      "file": "crates/core/src/store.rs",
-      "line": 614,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:65aadd1c6739c656a39bf109634c202204618f448744d8eacf186c63768e6e4e": {
-      "file": "crates/core/src/store.rs",
-      "line": 685,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:6b4da8bd15c6d1e01f8cb4f67ab4244dfe8629caefe0751759b912289d76fbc3": {
-      "file": "crates/app/src/agents.rs",
-      "line": 1006,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:985959785319",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:6f43beb8374077996a1856f681b18cb1991a22218ed448f3604d7695c6bcf8e2": {
-      "file": "crates/core/src/store.rs",
-      "line": 635,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:73d14c530720d800bca769fc5a8802d0be7fb5f4d90715c3157c030952990564": {
-      "file": "crates/core/src/store.rs",
-      "line": 1086,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:7912339b63cbf7447ffeb240aa0503e1e171c49f131baa8fd989ec47f3b00cd1": {
-      "file": "crates/core/src/host.rs",
-      "line": 1250,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:823308b450da04fd6d670a0f3f7aa130f0210b965f230d9e436fa7d83ee0a513": {
-      "file": "crates/core/src/store.rs",
-      "line": 631,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:91d05d818c1a4e8fba5186039f7d9235880e94767d72827c5ea9dbc10f2b2293": {
-      "file": "crates/core/src/harness.rs",
-      "line": 495,
-      "rule_id": "env-password",
-      "value_token": "sha256:3a5663d1d78d",
-      "reason": "Local variable name `server_password`, not a password value."
-    },
-    "b3:ae53630a96166190073848f665d63ab72e3843bb95699d0e606b393379b268d3": {
-      "file": "crates/core/src/host.rs",
-      "line": 162,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:af4d550343643dfd0e504981a3f6e99d1b8a2e7f056d19b211ee68543afef8c7": {
-      "file": "crates/core/src/store.rs",
-      "line": 707,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:b534328bd3ccfb503dd541512556cf4efaaba0c991052c58dfa3bcc8d3b6b8ce": {
-      "file": "crates/core/src/types.rs",
-      "line": 139,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:b8eb669594b3a1c6454b3363d872fc188079733ad8533abc1c8d604114c5d1c3": {
-      "file": "crates/core/src/host.rs",
-      "line": 1228,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:ba9e29466c59884368bbff919e4472f126279aef5aa0f2c1058d267de15f828c": {
-      "file": "crates/core/src/host.rs",
-      "line": 1082,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:c1d76d1a8103c6001b6d5b51b0fb6f28e0d8ef0a82cfbb28dd7a139a35b02633": {
-      "file": "crates/core/src/store.rs",
-      "line": 1090,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:c43c6608d78829c61b63c4592fbbcf124213c3ef670b917ea87908210deeafc7": {
-      "file": "crates/core/src/store.rs",
-      "line": 875,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:c8d297d305abae34ef639a73a1b4ba10fa254455a9530a38839f00ad844b1c96": {
-      "file": "crates/core/src/host.rs",
-      "line": 1116,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:c9952c54f73ecfe304b3ff65bb22613c4b3888f516b28020c377b9b2d35cc614": {
-      "file": "crates/core/src/store.rs",
-      "line": 886,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:cb98b1e4112316525171bf407d6f2faf9a0152a104a05b5fd2d38c247eaa46e1": {
-      "file": "crates/core/src/store.rs",
-      "line": 3736,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:b2ef230e7f4f",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:ddcd9bb0355f90b628d03c3869f5c6457b35753a2a2ca40872045d1700f81fbd": {
-      "file": "crates/core/src/store.rs",
-      "line": 705,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:e0a9996359a513fbe3990067fb8a48d2a9fce02b4679aed5b291d0f136096cfb": {
-      "file": "crates/core/src/store.rs",
-      "line": 3739,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:999055cef23c",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:e74b3b3586bc4e90d6622181e780172fc5ba94d38bd48ff3daaa21facad47778": {
-      "file": "crates/app/src/agents.rs",
-      "line": 450,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:985959785319",
-      "reason": "Rust identifier or type name (`Project`/`ProjectId`/local variable), not a cloud project ID."
-    },
-    "b3:f08b83f2c6ee2846950bdc1f065a957d23b23eda15009964727bf31b884eb361": {
-      "file": "crates/core/src/store.rs",
-      "line": 633,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:f14e9e889a1f60239e11fc3116c2447c4fa0643ceaee0422bbf9257b6eb63a4e": {
-      "file": "crates/core/src/store.rs",
-      "line": 706,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b3:f3e258b9b9bd5e493bf1f34590589be8c0741bb3520c764e9d052d0ad9128254": {
-      "file": "crates/app/src/store.rs",
-      "line": 628,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:774aac068808",
-      "reason": "Rust `HashMap` type name, not a cloud project ID."
-    },
-    "b45f659fc2dcff4a68b45b2853ff00399f379a1f5431081c9bfb5805034107c0": {
-      "file": "crates/app/themes/tokyonight_day.tmTheme",
-      "line": 1374,
-      "rule_id": "",
-      "reason": "Fixed UUID in a colour theme, not an Azure tenant ID."
-    },
-    "ba5fa6a186dde2b1836683546e2242c57b23a0d086fd7b8f2aa173e9e62a3669": {
-      "file": "crates/model/src/sample.rs",
-      "line": 54,
-      "rule_id": "",
-      "reason": "Rust type/struct name, not a cloud project ID."
-    },
-    "ef192786b45628e0e5c91fccad7783fb53c93633fcc6fdf739e35b91ea8e1d67": {
-      "file": "crates/core/src/types.rs",
-      "line": 122,
-      "rule_id": "",
-      "reason": "Rust type/struct name, not a cloud project ID."
-    }
+    "52945e5fa22b091fcb97245343ee59ef71f0e29ffcc7e585851991d5e5c9af21": "assets/app/AppIcon.icns:1",
+    "67286984d27c84e237c5469f3d94488089a631b1840b1174aad817798233c884": "crates/app/themes/tokyonight_night.tmTheme:1374",
+    "b3:181b8ab0eb919af1de8899e38667e760329026482136d425c331b7db36f4d4cd": "crates/core/src/harness.rs:495",
+    "b3:1a5e2b808b915f921838cb887a1dabe604d6c1be04b0a3644f424038dc1031f7": "crates/model/src/lib.rs:235",
+    "b3:216779255bda0bb25313bc6d46348dc4583194c54e1fc8e240b0d0dc47e4c291": "crates/core/src/store.rs:687",
+    "b3:253af0659a920b82192f6ed22525872ed5030a0c5b6c5c99f30bf6d2ab748872": "crates/core/src/host.rs:1416",
+    "b3:27e2dde04308cd01cf1b0abd72cb6d2a0afb10312bc850496a5885411426674f": "crates/core/src/store.rs:900",
+    "b3:28c92a3925a08622a4d15431ae53216ab59c6ca333ddb30c7b92f39a06c8fec4": "crates/core/src/host.rs:1352",
+    "b3:415461e30afbe25cc21707ccc771e1b9a940e4f78b8fcc50929f83c1b7e11b8f": "crates/core/src/store.rs:686",
+    "b3:41b861097d4d38f6b6ada5d35397a05536cff0e0c007dcdd2079adb35582009d": "crates/core/src/host.rs:1403",
+    "b3:4ed7b9f4175e2149c5b537423be3dcbb424462b399c3ca0f9df79633e604ef16": "crates/core/src/host.rs:1241",
+    "b3:5224a53cffdb53485437582a501bbbe2e5220ed656cf0d094a6556620288bd16": "crates/core/src/store.rs:99",
+    "b3:5815c68f68a6b6190f8bccd800883d18bac0809ff33ade00920373aa3d89f6a3": "crates/core/src/store.rs:1094",
+    "b3:64bc146b58948c12cbe45e4d456344efbe655e7bf09b3c1d11366a69243d1b15": "crates/core/src/store.rs:614",
+    "b3:65aadd1c6739c656a39bf109634c202204618f448744d8eacf186c63768e6e4e": "crates/core/src/store.rs:685",
+    "b3:6b4da8bd15c6d1e01f8cb4f67ab4244dfe8629caefe0751759b912289d76fbc3": "crates/app/src/agents.rs:1006",
+    "b3:6f43beb8374077996a1856f681b18cb1991a22218ed448f3604d7695c6bcf8e2": "crates/core/src/store.rs:635",
+    "b3:73d14c530720d800bca769fc5a8802d0be7fb5f4d90715c3157c030952990564": "crates/core/src/store.rs:1086",
+    "b3:7912339b63cbf7447ffeb240aa0503e1e171c49f131baa8fd989ec47f3b00cd1": "crates/core/src/host.rs:1250",
+    "b3:823308b450da04fd6d670a0f3f7aa130f0210b965f230d9e436fa7d83ee0a513": "crates/core/src/store.rs:631",
+    "b3:91d05d818c1a4e8fba5186039f7d9235880e94767d72827c5ea9dbc10f2b2293": "crates/core/src/harness.rs:495",
+    "b3:ae53630a96166190073848f665d63ab72e3843bb95699d0e606b393379b268d3": "crates/core/src/host.rs:162",
+    "b3:af4d550343643dfd0e504981a3f6e99d1b8a2e7f056d19b211ee68543afef8c7": "crates/core/src/store.rs:707",
+    "b3:b534328bd3ccfb503dd541512556cf4efaaba0c991052c58dfa3bcc8d3b6b8ce": "crates/core/src/types.rs:139",
+    "b3:b8eb669594b3a1c6454b3363d872fc188079733ad8533abc1c8d604114c5d1c3": "crates/core/src/host.rs:1228",
+    "b3:ba9e29466c59884368bbff919e4472f126279aef5aa0f2c1058d267de15f828c": "crates/core/src/host.rs:1082",
+    "b3:c1d76d1a8103c6001b6d5b51b0fb6f28e0d8ef0a82cfbb28dd7a139a35b02633": "crates/core/src/store.rs:1090",
+    "b3:c43c6608d78829c61b63c4592fbbcf124213c3ef670b917ea87908210deeafc7": "crates/core/src/store.rs:875",
+    "b3:c8d297d305abae34ef639a73a1b4ba10fa254455a9530a38839f00ad844b1c96": "crates/core/src/host.rs:1116",
+    "b3:c9952c54f73ecfe304b3ff65bb22613c4b3888f516b28020c377b9b2d35cc614": "crates/core/src/store.rs:886",
+    "b3:cb98b1e4112316525171bf407d6f2faf9a0152a104a05b5fd2d38c247eaa46e1": "crates/core/src/store.rs:3736",
+    "b3:ddcd9bb0355f90b628d03c3869f5c6457b35753a2a2ca40872045d1700f81fbd": "crates/core/src/store.rs:705",
+    "b3:e0a9996359a513fbe3990067fb8a48d2a9fce02b4679aed5b291d0f136096cfb": "crates/core/src/store.rs:3739",
+    "b3:e74b3b3586bc4e90d6622181e780172fc5ba94d38bd48ff3daaa21facad47778": "crates/app/src/agents.rs:450",
+    "b3:f08b83f2c6ee2846950bdc1f065a957d23b23eda15009964727bf31b884eb361": "crates/core/src/store.rs:633",
+    "b3:f14e9e889a1f60239e11fc3116c2447c4fa0643ceaee0422bbf9257b6eb63a4e": "crates/core/src/store.rs:706",
+    "b3:f3e258b9b9bd5e493bf1f34590589be8c0741bb3520c764e9d052d0ad9128254": "crates/app/src/store.rs:628",
+    "b45f659fc2dcff4a68b45b2853ff00399f379a1f5431081c9bfb5805034107c0": "crates/app/themes/tokyonight_day.tmTheme:1374",
+    "ba5fa6a186dde2b1836683546e2242c57b23a0d086fd7b8f2aa173e9e62a3669": "crates/model/src/sample.rs:54",
+    "ef192786b45628e0e5c91fccad7783fb53c93633fcc6fdf739e35b91ea8e1d67": "crates/core/src/types.rs:122"
   }
 }
