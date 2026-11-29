@@ -8,20 +8,55 @@
 //! whatever had it before the pane opened, while the pane fades out.
 
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Pixels, SharedString,
     Subscription, Task, Window, div, prelude::*, px,
 };
-use model::{Author, PaneActionKind, PaneContent, ReplyRef, mentions, pane::author_name};
+use model::{
+    Author, Brand, Message, PaneActionKind, PaneContent, ReplyRef, mentions, pane::author_name,
+};
 use ui::{
     ActiveTheme, IconName, Pane, PaneState, QuickAction, TextInput, TextInputEvent, TypeStyleExt,
     brand_icon, icon, switch,
     tokens::{icon as icons, radius, space, text},
 };
 
-use crate::{settings, store::ChatStore};
+use crate::{
+    markdown::ParsedMarkdown,
+    mention_highlight::KnownMentions,
+    settings,
+    store::{ChatStore, MemberPingAnswers, NicknamesSetting, PingAnswersSetting},
+};
+
+/// Lightweight counters for the pane's render path. STRM-788's profiling
+/// procedure is to read these before and after exercising a scenario (open a
+/// long message, let agents react/read while it is open, animate it closed):
+/// renders should stay flat for unrelated store noise, and markdown parses
+/// should stay flat while the displayed text is unchanged (theme and text
+/// style changes still rebuild elements, but do not re-parse). Frame time
+/// still needs a real profiler; these counters say whether the frame had any
+/// pane work to do at all.
+static PANE_RENDERS: AtomicU64 = AtomicU64::new(0);
+static PANE_MARKDOWN_PARSES: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)] // Profiling hook: read from a debug build or a future UI.
+pub fn pane_render_metrics() -> (u64, u64) {
+    (
+        PANE_RENDERS.load(Ordering::Relaxed),
+        PANE_MARKDOWN_PARSES.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // Paired with pane_render_metrics for repeatable profiles.
+pub fn reset_pane_render_metrics() {
+    PANE_RENDERS.store(0, Ordering::Relaxed);
+    PANE_MARKDOWN_PARSES.store(0, Ordering::Relaxed);
+}
 
 /// How long "Copy" reads "Copied".
 const COPIED_FOR: Duration = Duration::from_millis(1400);
@@ -40,12 +75,93 @@ pub enum PaneEvent {
     ApprovalClosed,
 }
 
+/// The store data this pane actually renders. Recomputed on every store
+/// notification, but cheap enough to compare: unrelated agent/read/reaction
+/// notifications leave it identical, so the pane is not invalidated at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PaneInputs {
+    LongMessage {
+        body: Arc<str>,
+        display: SharedString,
+        known: KnownMentions,
+        author: Arc<str>,
+        brand: Option<Brand>,
+    },
+    Settings {
+        ping_answers: Option<PingAnswersSetting>,
+        member_ping_answers: Option<MemberPingAnswers>,
+        nicknames: Option<NicknamesSetting>,
+    },
+    Other,
+}
+
+/// Derives only what the pane body reads from the store. Kept as a free
+/// function so the "unrelated notifications do not change inputs" property is
+/// testable without a window.
+fn pane_inputs(store: &ChatStore, content: Option<&PaneContent>) -> PaneInputs {
+    match content {
+        Some(PaneContent::LongMessage { message, .. }) => {
+            let (display, known) = long_message_parts(store, message);
+            let ws = store.workspace();
+            let author = author_name(ws, message.author);
+            let brand = match message.author {
+                Author::Agent(id) => ws.agent(id).map(|a| a.brand),
+                Author::Human | Author::System => None,
+            };
+            PaneInputs::LongMessage {
+                body: message.body.clone(),
+                display,
+                known,
+                author,
+                brand,
+            }
+        }
+        Some(PaneContent::Settings) => PaneInputs::Settings {
+            ping_answers: store.ping_answers(),
+            member_ping_answers: store.member_ping_answers(),
+            nicknames: store.nicknames(),
+        },
+        _ => PaneInputs::Other,
+    }
+}
+
+/// Parsed markdown events, kept with the text they came from. GPUI discards
+/// the element tree each frame, so the events (not elements) are what we reuse.
+struct MarkdownCache {
+    key: SharedString,
+    parsed: ParsedMarkdown,
+}
+
+fn long_message_parts(store: &ChatStore, message: &Message) -> (SharedString, KnownMentions) {
+    let display = match mentions::rewrite_former_mentions(&message.body, |token| {
+        store.is_former_project_agent_mention(token)
+    }) {
+        Cow::Borrowed(_) => SharedString::from(message.body.clone()),
+        Cow::Owned(shown) => SharedString::from(shown),
+    };
+    let mut known = KnownMentions::new();
+    for member in store.mention_candidates() {
+        known.insert_member(
+            member.handle.as_ref(),
+            member.handle.as_ref(),
+            &member.nicknames,
+        );
+    }
+    known.insert_broadcasts();
+    (display, known)
+}
+
 pub struct PaneHost {
     store: Entity<ChatStore>,
     state: PaneState<PaneContent, FocusHandle>,
     focus: FocusHandle,
     copied_at: Option<Instant>,
     _copied_timer: Option<Task<()>>,
+    /// Last observed store data relevant to the pane; also caches the derived
+    /// long-message display text and mention index; see [`pane_inputs`].
+    inputs: PaneInputs,
+    /// Parsed markdown for the last displayed long-message text.
+    markdown: Option<MarkdownCache>,
     /// Settings: the emoji list of reactions that answer a ping.
     ping_input: Entity<TextInput>,
     /// Settings: a roster member's own list (`@handle ✅ 👍`).
@@ -97,8 +213,18 @@ impl PaneHost {
                     }
                 }
             }),
-            // The saved list (or a refusal) arrives from core later.
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            // Settings values (and refusals) arrive from core later, as do
+            // roster changes that affect mentions and the byline. Only
+            // invalidate when one of *those* inputs changes: agent status,
+            // read receipts, reactions and approval outcomes notify the store
+            // constantly but draw nothing different in this pane.
+            cx.observe(&store, |this, store, cx| {
+                let next = pane_inputs(store.read(cx), this.state.content());
+                if next != this.inputs {
+                    this.inputs = next;
+                    cx.notify();
+                }
+            }),
         ];
         Self {
             store,
@@ -106,6 +232,8 @@ impl PaneHost {
             focus: cx.focus_handle(),
             copied_at: None,
             _copied_timer: None,
+            inputs: PaneInputs::Other,
+            markdown: None,
             ping_input,
             member_ping_input,
             nickname_input,
@@ -120,6 +248,7 @@ impl PaneHost {
             .focused(cx)
             .filter(|f| !self.focus.contains(f, window));
         self.state.open(content, focused, Instant::now());
+        self.inputs = pane_inputs(self.store.read(cx), self.state.content());
         self.copied_at = None;
         window.focus(&self.focus);
         cx.notify();
@@ -242,6 +371,7 @@ impl PaneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        PANE_RENDERS.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let content = self.state.shown(now)?.clone();
         let closing = !self.state.is_open();
@@ -283,28 +413,41 @@ impl PaneHost {
             .actions(actions.collect::<Vec<_>>());
         let pane = match &content {
             PaneContent::LongMessage { message, .. } => {
-                let (display, known) = {
-                    let store = self.store.read(cx);
-                    let display = match mentions::rewrite_former_mentions(&message.body, |token| {
-                        store.is_former_project_agent_mention(token)
-                    }) {
-                        Cow::Borrowed(_) => SharedString::from(message.body.clone()),
-                        Cow::Owned(shown) => SharedString::from(shown),
-                    };
-                    let mut known = crate::mention_highlight::KnownMentions::new();
-                    for member in store.mention_candidates() {
-                        known.insert_member(
-                            member.handle.as_ref(),
-                            member.handle.as_ref(),
-                            &member.nicknames,
-                        );
+                // `self.inputs` is refreshed only when the store data the
+                // pane renders changes, so this is the cache for derived
+                // display text and mention metadata across animation frames
+                // and unrelated store notifications.
+                let fallback: (SharedString, KnownMentions);
+                let (display, known) = match &self.inputs {
+                    PaneInputs::LongMessage {
+                        body,
+                        display,
+                        known,
+                        ..
+                    } if body == &message.body => (display, known),
+                    _ => {
+                        let store = self.store.read(cx);
+                        fallback = long_message_parts(store, message);
+                        (&fallback.0, &fallback.1)
                     }
-                    known.insert_broadcasts();
-                    (display, known)
                 };
-                let body = crate::markdown::render_message_markdown(
-                    display.as_ref(),
-                    &known,
+                // The parse depends only on the text; theme and text style
+                // are applied by `render_parsed_markdown` on every frame.
+                let cache_changed = self
+                    .markdown
+                    .as_ref()
+                    .is_none_or(|cache| cache.key != *display);
+                if cache_changed {
+                    self.markdown = Some(MarkdownCache {
+                        key: display.clone(),
+                        parsed: ParsedMarkdown::parse(display.as_ref()),
+                    });
+                    PANE_MARKDOWN_PARSES.fetch_add(1, Ordering::Relaxed);
+                }
+                let parsed = &self.markdown.as_ref().expect("markdown cache").parsed;
+                let body = crate::markdown::render_parsed_markdown(
+                    parsed,
+                    known,
                     cx.theme().ink_soft,
                     &window.text_style(),
                     cx.theme(),
@@ -877,6 +1020,86 @@ pub fn pane_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::{AgentState, Id, sample};
+
+    fn long_message(body: &str) -> PaneContent {
+        PaneContent::LongMessage {
+            channel: Id(1),
+            index: 0,
+            message: Message {
+                id: Id(99),
+                author: Author::Agent(Id(10)),
+                sent_at: 1795890000,
+                body: Arc::from(body),
+                reply_to: None,
+                stance: None,
+            },
+        }
+    }
+
+    #[test]
+    fn pane_inputs_ignore_agent_presence_changes() {
+        let base = sample();
+        let mut changed = base.clone();
+        if let Some(agent) = changed.agents.first_mut() {
+            agent.state = AgentState::Sleeping;
+            agent.presence = Some(Arc::from("running tests"));
+        }
+        let content = long_message("a **long** message");
+        let a = ChatStore::new(base);
+        let b = ChatStore::new(changed);
+        assert_eq!(
+            pane_inputs(&a, Some(&content)),
+            pane_inputs(&b, Some(&content))
+        );
+
+        let settings = PaneContent::Settings;
+        assert_eq!(
+            pane_inputs(&a, Some(&settings)),
+            pane_inputs(&b, Some(&settings))
+        );
+    }
+
+    #[test]
+    fn a_large_message_ignores_repeated_agent_churn() {
+        // Stand-in for the long-message profile: a large list with mentions,
+        // code and links, while agent presence/status notifications arrive.
+        let body =
+            "- [ ] @hx **item** with `code` and [a link](https://example.test)\n".repeat(200);
+        let content = long_message(&body);
+        let store = ChatStore::new(sample());
+        let baseline = pane_inputs(&store, Some(&content));
+        let mut workspace = sample();
+        for i in 0..100 {
+            if let Some(agent) = workspace.agents.first_mut() {
+                agent.state = if i % 2 == 0 {
+                    AgentState::Sleeping
+                } else {
+                    AgentState::Active
+                };
+                agent.presence = Some(Arc::from(format!("step {i}")));
+            }
+            let churned = ChatStore::new(workspace.clone());
+            assert_eq!(pane_inputs(&churned, Some(&content)), baseline);
+        }
+
+        let parsed = ParsedMarkdown::parse(&body);
+        assert_eq!(parsed, ParsedMarkdown::parse(&body));
+    }
+
+    #[test]
+    fn pane_inputs_follow_the_message_body() {
+        let store = ChatStore::new(sample());
+        let base = long_message("first body");
+        let mut edited = base.clone();
+        if let PaneContent::LongMessage { message, .. } = &mut edited {
+            message.body = Arc::from("second body");
+        }
+        assert_ne!(
+            pane_inputs(&store, Some(&base)),
+            pane_inputs(&store, Some(&edited))
+        );
+    }
 
     #[test]
     fn pane_is_wider_than_the_column_when_there_is_room() {

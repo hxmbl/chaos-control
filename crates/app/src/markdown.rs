@@ -283,13 +283,52 @@ pub fn render_message_markdown(
     theme: &ui::Theme,
     context_key: &str,
 ) -> AnyElement {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(source, opts);
+    render_parsed_markdown(
+        &ParsedMarkdown::parse(source),
+        known,
+        text_color,
+        base_style,
+        theme,
+        context_key,
+    )
+}
+
+/// The parse step of [`render_message_markdown`], owned so a pane can hold on
+/// to it across frames. GPUI drops the element tree every frame, so elements
+/// themselves cannot be cached, but the event stream can: only the element
+/// construction has to run again when the source has not changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedMarkdown {
+    events: Vec<Event<'static>>,
+}
+
+impl ParsedMarkdown {
+    pub fn parse(source: &str) -> Self {
+        let mut opts = Options::empty();
+        opts.insert(Options::ENABLE_STRIKETHROUGH);
+        opts.insert(Options::ENABLE_TABLES);
+        opts.insert(Options::ENABLE_TASKLISTS);
+        Self {
+            events: Parser::new_ext(source, opts)
+                .map(Event::into_static)
+                .collect(),
+        }
+    }
+}
+
+/// Builds elements from an already parsed message. Theme and text style are
+/// read here (not baked into [`ParsedMarkdown`]), so a theme change renders
+/// correctly without re-parsing.
+pub fn render_parsed_markdown(
+    parsed: &ParsedMarkdown,
+    known: &KnownMentions,
+    text_color: Hsla,
+    base_style: &gpui::TextStyle,
+    theme: &ui::Theme,
+    context_key: &str,
+) -> AnyElement {
     let mut renderer = Renderer::new(known, text_color, theme, base_style, context_key);
-    renderer.run(parser);
+    renderer.run(parsed.events.iter().cloned());
     renderer.finish().into_any_element()
 }
 
@@ -632,8 +671,8 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn run(&mut self, parser: Parser<'_>) {
-        for event in parser {
+    fn run<'e>(&mut self, events: impl IntoIterator<Item = Event<'e>>) {
+        for event in events {
             match event {
                 Event::Start(tag) => self.start_tag(tag),
                 Event::End(tag) => self.end_tag(tag),
@@ -1484,6 +1523,114 @@ mod tests {
         render_ok("**bold** *italic* ~~strike~~ `code` [link](https://x.test)");
         render_ok(
             "# Heading\n\nParagraph with **bold** and _italic_.\n\n- item 1\n- item 2\n\n1. one\n2. two\n\n> quote\n\n---\n\n```\nfn main() {}\n```",
+        );
+    }
+
+    #[test]
+    fn a_cached_parse_matches_a_fresh_parse_of_the_same_text() {
+        // Lists, tables, code blocks and mentions are the inputs STRM-788
+        // calls out as expensive to rebuild on a long-message pane.
+        let source = [
+            "# Review @hx @seaglass",
+            "",
+            "| item | state |",
+            "| --- | --- |",
+            "| one | **done** |",
+            "| two | `pending` |",
+            "",
+            "- [x] first ~~draft~~",
+            "- [ ] second with [link](https://example.test/a)",
+            "",
+            "```rust",
+            "fn main() { println!(\"@big-pickle\"); }",
+            "```",
+            "",
+            "> quoted @everyone line",
+            "",
+            "final paragraph with a very long line that mentions @iceman and @codex",
+        ]
+        .join("\n");
+        let parsed = ParsedMarkdown::parse(&source);
+        assert!(parsed.events.len() > 40);
+        assert_eq!(parsed.events, ParsedMarkdown::parse(&source).events);
+        assert_ne!(parsed.events, ParsedMarkdown::parse("short body").events);
+
+        // Rendering from cached events produces a tree just like the direct
+        // path; the parse is the part that stays cached across frames.
+        let theme = ui::Theme::light();
+        let known = KnownMentions::new();
+        let _ = render_parsed_markdown(
+            &parsed,
+            &known,
+            theme.ink_soft,
+            &base_style(),
+            &theme,
+            "cached",
+        );
+        let _ = render_message_markdown(
+            &source,
+            &known,
+            theme.ink_soft,
+            &base_style(),
+            &theme,
+            "fresh",
+        );
+    }
+
+    /// Manual before/after profile for STRM-788. The "before" path re-parses
+    /// the message on every render (what the pane used to do); the "after"
+    /// path reuses one parse and only rebuilds elements. See
+    /// `docs/pane-performance.md` for the command and result.
+    #[test]
+    #[ignore = "manual performance profile; see docs/pane-performance.md"]
+    fn profile_fresh_parse_vs_cached_events() {
+        use std::time::Instant;
+
+        let unit = [
+            "# Review @hx @seaglass",
+            "",
+            "| item | state |",
+            "| --- | --- |",
+            "| one | **done** |",
+            "| two | `pending` |",
+            "",
+            "- [x] first ~~draft~~",
+            "- [ ] second with [link](https://example.test/a)",
+            "",
+            "```rust",
+            "fn main() { println!(\"@big-pickle\"); }",
+            "```",
+            "",
+            "> quoted @everyone line",
+        ]
+        .join("\n");
+        let source = unit.repeat(20);
+        let theme = ui::Theme::light();
+        let known = KnownMentions::new();
+        let style = base_style();
+        let iterations = 500u32;
+
+        let before = Instant::now();
+        for _ in 0..iterations {
+            let _ =
+                render_message_markdown(&source, &known, theme.ink_soft, &style, &theme, "before");
+        }
+        let before = before.elapsed();
+
+        let parsed = ParsedMarkdown::parse(&source);
+        let after = Instant::now();
+        for _ in 0..iterations {
+            let _ =
+                render_parsed_markdown(&parsed, &known, theme.ink_soft, &style, &theme, "after");
+        }
+        let after = after.elapsed();
+
+        println!(
+            "STRM-788 markdown profile ({} renders of {} bytes): before {:.3} ms/frame, after {:.3} ms/frame",
+            iterations,
+            source.len(),
+            before.as_secs_f64() * 1000.0 / f64::from(iterations),
+            after.as_secs_f64() * 1000.0 / f64::from(iterations),
         );
     }
 
