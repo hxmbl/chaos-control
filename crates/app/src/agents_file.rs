@@ -135,9 +135,10 @@ pub fn in_background(
 ) {
     std::thread::spawn(move || {
         if let Err(e) = write(&path) {
-            eprintln!(
-                "chaos-control: could not update the members in {}: {e}",
-                path.display()
+            crate::debug::log(
+                crate::debug::Level::Error,
+                "config",
+                format!("could not update the members in {}: {e}", path.display()),
             );
         }
     });

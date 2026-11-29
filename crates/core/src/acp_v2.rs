@@ -224,10 +224,14 @@ async fn v2_broker_answer(
         }
     };
     if decision.cc_request_id != cc_request_id {
-        eprintln!(
-            "acp-v2 approval correlation mismatch: expected {}, got {}; failing closed",
-            cc_request_id.as_str(),
-            decision.cc_request_id.as_str()
+        chaos_log::log(
+            chaos_log::Level::Error,
+            "adapter.acp",
+            format!(
+                "acp-v2 approval correlation mismatch: expected {}, got {}; failing closed",
+                cc_request_id.as_str(),
+                decision.cc_request_id.as_str()
+            ),
         );
         let _ = broker
             .record_outcome(ApprovalOutcome {

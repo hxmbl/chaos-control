@@ -65,9 +65,13 @@ pub fn ensure_trusted(folder: &Path) -> Trust {
         None => Trust::Skipped("neither XDG_DATA_HOME nor HOME is set".into()),
     };
     if let Trust::Skipped(why) = &trust {
-        eprintln!(
-            "chaos-control: couldn't mark {} as trusted for Devin ({why}); continuing",
-            folder.display()
+        chaos_log::log(
+            chaos_log::Level::Warn,
+            "adapter.devin",
+            format!(
+                "couldn't mark {} as trusted for Devin ({why}); continuing",
+                folder.display()
+            ),
         );
     }
     trust

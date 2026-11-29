@@ -54,7 +54,11 @@ pub fn open(message: SharedString, cx: &mut App) {
     match cx.open_window(options, |_, cx| cx.new(|_| Refused { message })) {
         Ok(_) => cx.activate(true),
         Err(err) => {
-            eprintln!("chaos-control: could not open a window: {err:#}");
+            crate::debug::log(
+                crate::debug::Level::Error,
+                "ui",
+                format!("could not open a window: {err:#}"),
+            );
             cx.quit();
         }
     }

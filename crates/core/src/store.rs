@@ -2263,6 +2263,18 @@ fn open_db(path: &Path, migrations: &[&str]) -> std::result::Result<Connection, 
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;",
     )?;
+    if (version as usize) < migrations.len() {
+        chaos_log::log(
+            chaos_log::Level::Info,
+            "chaos-core.store",
+            format!(
+                "db migration path={} from={} to={}",
+                path.display(),
+                version,
+                migrations.len()
+            ),
+        );
+    }
     run_migrations(&conn, migrations, version as usize).map_err(OpenError::Sqlite)?;
     Ok(conn)
 }
@@ -2569,6 +2581,15 @@ fn maybe_migrate_from_legacy(data_dir: &Path) -> std::result::Result<(), OpenErr
     } else {
         return Ok(()); // fresh install
     };
+    chaos_log::log(
+        chaos_log::Level::Info,
+        "chaos-core.store",
+        format!(
+            "legacy split migration starting source={} data_dir={}",
+            source.display(),
+            data_dir.display()
+        ),
+    );
     // If core.db exists but legacy still exists, prefer completing a verified split layout
     // (e.g. crash after migration but before backup rename) over destructive retry.
     // Require an explicit, valid completion marker to avoid accepting empty-but-valid DBs.
@@ -2620,6 +2641,14 @@ fn maybe_migrate_from_legacy(data_dir: &Path) -> std::result::Result<(), OpenErr
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     }
     let _ = std::fs::remove_file(split_migration_marker(data_dir));
+    chaos_log::log(
+        chaos_log::Level::Info,
+        "chaos-core.store",
+        format!(
+            "legacy split migration complete data_dir={}",
+            data_dir.display()
+        ),
+    );
     Ok(())
 }
 

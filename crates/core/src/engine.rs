@@ -25,6 +25,23 @@ use crate::{
     types::*,
 };
 
+use chaos_log::{Context as LogContext, Level as LogLevel};
+
+const LOG: &str = "chaos-core.engine";
+
+fn log_ctx(agent: MemberId, channel: ChannelId) -> LogContext {
+    LogContext::new().agent(agent).channel(channel)
+}
+
+fn log_event(
+    level: LogLevel,
+    agent: MemberId,
+    channel: ChannelId,
+    message: impl std::fmt::Display,
+) {
+    chaos_log::log_with(level, LOG, message, log_ctx(agent, channel));
+}
+
 /// Something the host must do.
 #[derive(Clone, Debug)]
 pub enum Effect {
@@ -265,6 +282,8 @@ struct Rt {
     /// in flight, so a late cancel result cannot resume queued work first.
     /// Released (and pumped) by the caller; see [`Engine::set_dispatch_hold`].
     hold_dispatch: bool,
+    /// When the in-flight turn was dispatched (for duration in logs).
+    turn_started: Option<Millis>,
 }
 
 pub struct Engine {
@@ -830,10 +849,33 @@ impl Engine {
         author: &Member,
         everyone: bool,
     ) -> Result<(), PostError> {
+        let channel = message.channel;
+        // STRM-798 message flow. Never logs message body / prompt text.
+        chaos_log::log_with(
+            LogLevel::Info,
+            LOG,
+            format!(
+                "message posted id={} seq={} origin={:?} author={} mentions={} reply_to={} everyone={} hop={}",
+                message.id,
+                message.seq,
+                message.origin,
+                message
+                    .author
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "system".into()),
+                message.mentions.len(),
+                message
+                    .reply_to
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                everyone,
+                message.hop,
+            ),
+            log_ctx(author.id, channel).turn(message.id),
+        );
         if message.origin == Origin::System {
             return Ok(());
         }
-        let channel = message.channel;
         let members = self
             .store
             .members_of(channel)
@@ -868,7 +910,18 @@ impl Engine {
                 .map_err(|e| PostError::Store(e.to_string()))?
             {
                 lifecycle::DeliveryDecision::Deliver => {}
-                lifecycle::DeliveryDecision::Skip => continue,
+                lifecycle::DeliveryDecision::Skip => {
+                    log_event(
+                        LogLevel::Debug,
+                        target.id,
+                        channel,
+                        format!(
+                            "not woken reason={reason:?} why=lifecycle/wake-settings message={}",
+                            message.id
+                        ),
+                    );
+                    continue;
+                }
                 lifecycle::DeliveryDecision::WakeMembership => {
                     // An explicit ping wakes the chat membership; global
                     // activation is a separate, explicit user action unless
@@ -901,6 +954,15 @@ impl Engine {
                 .trigger_exists(id)
                 .map_err(|e| PostError::Store(e.to_string()))?
             {
+                log_event(
+                    LogLevel::Debug,
+                    target.id,
+                    channel,
+                    format!(
+                        "not woken reason={reason:?} why=already-triggered message={}",
+                        message.id
+                    ),
+                );
                 continue;
             }
             // The hop budget and ping-pong damper are safeguards against
@@ -915,6 +977,15 @@ impl Engine {
                         author.handle
                     )));
                     self.publish_status(target.id, channel);
+                    log_event(
+                        LogLevel::Debug,
+                        target.id,
+                        channel,
+                        format!(
+                            "not woken reason={reason:?} why=hop-limit hop={} message={}",
+                            message.hop, message.id
+                        ),
+                    );
                     continue;
                 }
                 match self
@@ -929,9 +1000,29 @@ impl Engine {
                             author.handle
                         )));
                         self.publish_status(target.id, channel);
+                        log_event(
+                            LogLevel::Debug,
+                            target.id,
+                            channel,
+                            format!(
+                                "not woken reason={reason:?} why=ping-pong message={}",
+                                message.id
+                            ),
+                        );
                         continue;
                     }
-                    Damp::Paused => continue,
+                    Damp::Paused => {
+                        log_event(
+                            LogLevel::Debug,
+                            target.id,
+                            channel,
+                            format!(
+                                "not woken reason={reason:?} why=paused message={}",
+                                message.id
+                            ),
+                        );
+                        continue;
+                    }
                 }
             }
             // Only now, after every drop check, may the ping change
@@ -985,8 +1076,23 @@ impl Engine {
                 )
                 .map_err(|e| PostError::Store(e.to_string()))?;
             if !inserted {
+                log_event(
+                    LogLevel::Debug,
+                    target.id,
+                    channel,
+                    format!(
+                        "not woken reason={reason:?} why=batch-not-inserted message={}",
+                        message.id
+                    ),
+                );
                 continue;
             }
+            log_event(
+                LogLevel::Info,
+                target.id,
+                channel,
+                format!("woken reason={reason:?} message={}", message.id),
+            );
             woken.push(target.id);
         }
         for agent in woken {
@@ -1585,6 +1691,21 @@ impl Engine {
         rt.activity = None;
         rt.note = None;
         rt.idle_since = None;
+        rt.turn_started = Some(now);
+        chaos_log::log_with(
+            LogLevel::Info,
+            LOG,
+            format!(
+                "dispatch agent={} channel={} batch={} attempt={} window_to={} triggers={}",
+                agent,
+                channel,
+                pending.id,
+                attempt,
+                window_to,
+                triggers.len()
+            ),
+            log_ctx(agent, channel).turn(pending.id),
+        );
         self.effects.push(Effect::Dispatch(Dispatch {
             agent,
             channel,
@@ -1607,6 +1728,24 @@ impl Engine {
         let _ = self
             .store
             .record_session(agent, channel, &info.protocol, &info.native_ref, now);
+        chaos_log::log_with(
+            LogLevel::Info,
+            LOG,
+            format!(
+                "session opened agent={} channel={} protocol={:?} native_ref={} agent_name={} models={}{}",
+                agent,
+                channel,
+                info.protocol,
+                info.native_ref.as_ref(),
+                info.agent_name.as_deref().unwrap_or("-"),
+                info.models.len(),
+                info.model_note
+                    .as_ref()
+                    .map(|n| format!(" model_note={n}"))
+                    .unwrap_or_default(),
+            ),
+            log_ctx(agent, channel),
+        );
         let rt = self.rt.entry((agent, channel)).or_default();
         rt.phase = Phase::Open;
         rt.idle_since = Some(now);
@@ -1649,11 +1788,13 @@ impl Engine {
 
     /// The host's session for agent x channel is gone (closed or exited).
     pub fn session_closed(&mut self, agent: MemberId, channel: ChannelId) {
+        log_event(LogLevel::Info, agent, channel, "session closed");
         let rt = self.rt.entry((agent, channel)).or_default();
         rt.phase = Phase::None;
         rt.activity = None;
         rt.status = None;
         rt.idle_since = None;
+        rt.turn_started = None;
         self.publish_status(agent, channel);
     }
 
@@ -1683,8 +1824,20 @@ impl Engine {
         batch: Option<BatchId>,
     ) {
         let Some(id) = batch else {
+            log_event(
+                LogLevel::Info,
+                agent,
+                channel,
+                "interrupt requested with no in-flight batch",
+            );
             return;
         };
+        chaos_log::log_with(
+            LogLevel::Warn,
+            LOG,
+            format!("turn interrupted agent={agent} channel={channel} batch={id}"),
+            log_ctx(agent, channel).turn(id),
+        );
         self.accepted(now, agent, channel, id);
         if let Err(e) = self.settle(now, agent, channel, id, &TurnOutcome::Cancelled, "") {
             self.rt.entry((agent, channel)).or_default().note =
@@ -1743,6 +1896,16 @@ impl Engine {
                 error,
             } => self.failed_after_accept(now, agent, channel, turn, &error),
             AgentEvent::Exited { error } => {
+                if let Some(e) = &error {
+                    log_event(
+                        LogLevel::Warn,
+                        agent,
+                        channel,
+                        format!("agent exited error={e}"),
+                    );
+                } else {
+                    log_event(LogLevel::Info, agent, channel, "agent exited");
+                }
                 self.session_closed(agent, channel);
                 if let Some(e) = error {
                     let rt = self.rt.entry((agent, channel)).or_default();
@@ -1774,9 +1937,25 @@ impl Engine {
             self.publish_receipt(agent, channel);
         }
         let rt = self.rt.entry((agent, channel)).or_default();
+        let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
         rt.failures = 0;
         rt.retry_at = None;
         self.publish_status(agent, channel);
+        chaos_log::log_with(
+            LogLevel::Info,
+            LOG,
+            format!(
+                "accepted agent={} channel={} batch={} window_to={}{}",
+                agent,
+                channel,
+                turn,
+                window_to,
+                dispatch_ms
+                    .map(|ms| format!(" dispatch_to_accept_ms={ms}"))
+                    .unwrap_or_default()
+            ),
+            log_ctx(agent, channel).turn(turn),
+        );
     }
 
     fn not_accepted(
@@ -1796,22 +1975,78 @@ impl Engine {
         }
         let _ = self.store.requeue_batch(turn);
         let max = self.policy.max_failures;
-        let rt = self.rt.entry((agent, channel)).or_default();
-        rt.failures += 1;
-        if kind == AgentErrorKind::Auth {
-            rt.red = Some(Arc::from(format!("needs sign-in: {error}")));
-            rt.retry_at = None;
-        } else if rt.failures >= max {
-            rt.red = Some(Arc::from(format!(
-                "not responding: {} failed attempts; mention it to try again ({error})",
-                rt.failures
-            )));
-            rt.retry_at = None;
-        } else {
-            rt.retry_at = Some(now + self.policy.backoff(rt.failures));
-            rt.note = Some(Arc::from(format!("delivery failed: {error}")));
+        let (failures, dispatch_ms, retry_at, red_reason, retry_log) = {
+            let rt = self.rt.entry((agent, channel)).or_default();
+            let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
+            rt.turn_started = None;
+            rt.failures += 1;
+            let failures = rt.failures;
+            let mut retry_log = None;
+            let (retry_at, red_reason) = if kind == AgentErrorKind::Auth {
+                let red = format!("needs sign-in: {error}");
+                rt.red = Some(Arc::from(red.clone()));
+                rt.retry_at = None;
+                (None, Some(red))
+            } else if failures >= max {
+                let red = format!(
+                    "not responding: {} failed attempts; mention it to try again ({error})",
+                    failures
+                );
+                rt.red = Some(Arc::from(red.clone()));
+                rt.retry_at = None;
+                (None, Some(red))
+            } else {
+                let backoff_ms = self.policy.backoff(failures);
+                let at = now + backoff_ms;
+                rt.retry_at = Some(at);
+                rt.note = Some(Arc::from(format!("delivery failed: {error}")));
+                retry_log = Some((failures, backoff_ms, at));
+                (Some(at), None)
+            };
+            (failures, dispatch_ms, retry_at, red_reason, retry_log)
+        };
+        if let Some((failures, backoff_ms, at)) = retry_log {
+            chaos_log::log_with(
+                LogLevel::Warn,
+                LOG,
+                format!(
+                    "retry scheduled agent={} channel={} batch={} attempt_failure={} backoff_ms={} retry_at={} kind={:?}",
+                    agent, channel, turn, failures, backoff_ms, at, kind
+                ),
+                log_ctx(agent, channel).turn(turn),
+            );
         }
         self.publish_status(agent, channel);
+        let level = if red_reason.is_some() {
+            LogLevel::Error
+        } else {
+            LogLevel::Warn
+        };
+        chaos_log::log_with(
+            level,
+            LOG,
+            format!(
+                "turn delivery failed (not accepted) agent={} channel={} batch={} kind={:?} failures={} max={}{}{}{} error={}",
+                agent,
+                channel,
+                turn,
+                kind,
+                failures,
+                max,
+                dispatch_ms
+                    .map(|ms| format!(" dispatch_ms={ms}"))
+                    .unwrap_or_default(),
+                retry_at
+                    .map(|t| format!(" retry_at={t}"))
+                    .unwrap_or_default(),
+                red_reason
+                    .as_ref()
+                    .map(|r| format!(" unresponsive_reason={r}"))
+                    .unwrap_or_default(),
+                error
+            ),
+            log_ctx(agent, channel).turn(turn),
+        );
     }
 
     fn failed_after_accept(
@@ -1854,21 +2089,73 @@ impl Engine {
         };
         let _ = self.system_note(now, channel, &note);
         let max = self.policy.max_failures;
-        let rt = self.rt.entry((agent, channel)).or_default();
-        rt.failures += 1;
-        rt.sent_in_turn.clear();
-        if auth {
-            // Never retried: it can't succeed until someone signs in.
-            rt.red = Some(Arc::from(format!("needs sign-in: {error}")));
-        } else if rt.failures >= max {
-            rt.red = Some(Arc::from(format!(
-                "not responding: {} failures ({error})",
-                rt.failures
-            )));
-        } else {
-            rt.retry_at = Some(now + self.policy.backoff(rt.failures));
+        let (failures, dispatch_ms, retry_at, red_reason, retry_log) = {
+            let rt = self.rt.entry((agent, channel)).or_default();
+            let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
+            rt.turn_started = None;
+            rt.failures += 1;
+            rt.sent_in_turn.clear();
+            let failures = rt.failures;
+            let mut retry_log = None;
+            let (retry_at, red_reason) = if auth {
+                let red = format!("needs sign-in: {error}");
+                rt.red = Some(Arc::from(red.clone()));
+                (None, Some(red))
+            } else if failures >= max {
+                let red = format!("not responding: {} failures ({error})", failures);
+                rt.red = Some(Arc::from(red.clone()));
+                (None, Some(red))
+            } else {
+                let backoff_ms = self.policy.backoff(failures);
+                let at = now + backoff_ms;
+                rt.retry_at = Some(at);
+                retry_log = Some((failures, backoff_ms, at));
+                (Some(at), None)
+            };
+            (failures, dispatch_ms, retry_at, red_reason, retry_log)
+        };
+        if let Some((failures, backoff_ms, at)) = retry_log {
+            chaos_log::log_with(
+                LogLevel::Warn,
+                LOG,
+                format!(
+                    "retry scheduled agent={} channel={} batch={} attempt_failure={} backoff_ms={} retry_at={}",
+                    agent, channel, turn, failures, backoff_ms, at
+                ),
+                log_ctx(agent, channel).turn(turn),
+            );
         }
         self.publish_status(agent, channel);
+        let level = if red_reason.is_some() {
+            LogLevel::Error
+        } else {
+            LogLevel::Warn
+        };
+        chaos_log::log_with(
+            level,
+            LOG,
+            format!(
+                "turn failed after accept agent={} channel={} batch={} kind={:?} failures={} max={}{}{}{} error={}",
+                agent,
+                channel,
+                turn,
+                err.kind,
+                failures,
+                max,
+                dispatch_ms
+                    .map(|ms| format!(" duration_ms={ms}"))
+                    .unwrap_or_default(),
+                retry_at
+                    .map(|t| format!(" retry_at={t}"))
+                    .unwrap_or_default(),
+                red_reason
+                    .as_ref()
+                    .map(|r| format!(" unresponsive_reason={r}"))
+                    .unwrap_or_default(),
+                error
+            ),
+            log_ctx(agent, channel).turn(turn),
+        );
         self.pump(now, agent, channel);
     }
 
@@ -1918,6 +2205,10 @@ impl Engine {
             .open_obligations(turn)
             .map_err(|e| PostError::Store(e.to_string()))?;
         let _ = final_text;
+        let duration_ms = self
+            .rt
+            .get(&(agent, channel))
+            .and_then(|rt| rt.turn_started.map(|s| now.saturating_sub(s)));
         let _ = std::mem::take(&mut self.rt.entry((agent, channel)).or_default().sent_in_turn);
         let outcome_label = format!("{outcome:?}");
         if !open.is_empty() {
@@ -1956,6 +2247,29 @@ impl Engine {
         rt.activity = None;
         rt.status = None;
         rt.idle_since = Some(now);
+        rt.turn_started = None;
+        let level = match outcome {
+            TurnOutcome::Completed => LogLevel::Info,
+            TurnOutcome::Cancelled
+            | TurnOutcome::Refused
+            | TurnOutcome::MaxTokens
+            | TurnOutcome::Other(_) => LogLevel::Warn,
+        };
+        chaos_log::log_with(
+            level,
+            LOG,
+            format!(
+                "turn ended agent={} channel={} batch={} outcome={:?}{}",
+                agent,
+                channel,
+                turn,
+                outcome,
+                duration_ms
+                    .map(|ms| format!(" duration_ms={ms}"))
+                    .unwrap_or_default()
+            ),
+            log_ctx(agent, channel).turn(turn),
+        );
         Ok(())
     }
 

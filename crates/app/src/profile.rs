@@ -75,9 +75,10 @@ pub fn save(data_dir: &Path, profile: &Profile) -> io::Result<()> {
 pub fn save_in_background(data_dir: Arc<Path>, profile: Profile) {
     std::thread::spawn(move || {
         if let Err(e) = save(&data_dir, &profile) {
-            eprintln!(
-                "chaos-control: could not save profile {}: {e}",
-                path(&data_dir).display()
+            crate::debug::log(
+                crate::debug::Level::Error,
+                "profile",
+                format!("could not save profile {}: {e}", path(&data_dir).display()),
             );
         }
     });
