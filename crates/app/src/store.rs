@@ -1414,7 +1414,11 @@ impl ChatStore {
         };
         cx.spawn(async move |_, _| {
             if let Err(e) = core.mark_read(human, main, None).await {
-                eprintln!("chaos-control: could not record a read receipt: {e}");
+                crate::debug::log(
+                    crate::debug::Level::Error,
+                    "store",
+                    format!("could not record a read receipt: {e}"),
+                );
             }
         })
         .detach();
@@ -1665,7 +1669,11 @@ impl ChatStore {
                         }
                     }
                 }
-                Err(e) => eprintln!("chaos-control: could not load #main history: {e}"),
+                Err(e) => crate::debug::log(
+                    crate::debug::Level::Error,
+                    "store",
+                    format!("could not load #main history: {e}"),
+                ),
             }
             if let Ok(members) = core.members(main).await {
                 let ok = this.update(cx, |store, _| {
@@ -2998,7 +3006,11 @@ impl ChatStore {
                 let cached = CachedModels::new(id, &version, model_cache::now_secs(), &models);
                 std::thread::spawn(move || {
                     if let Err(e) = model_cache::save(&dir, &cached) {
-                        eprintln!("chaos-control: could not cache the {id} models: {e}");
+                        crate::debug::log(
+                            crate::debug::Level::Error,
+                            "models",
+                            format!("could not cache the {id} models: {e}"),
+                        );
                     }
                 });
                 if let Some(a) = &mut self.core {

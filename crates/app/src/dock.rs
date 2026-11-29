@@ -14,12 +14,20 @@ const ICON: &[u8] = include_bytes!("../../../assets/app/app-icon-1024.png");
 /// skips on failure, never panics.
 pub fn init() {
     let Some(mtm) = MainThreadMarker::new() else {
-        eprintln!("chaos-control: dock icon not set: not on the main thread");
+        crate::debug::log(
+            crate::debug::Level::Warn,
+            "dock",
+            "dock icon not set: not on the main thread",
+        );
         return;
     };
     let data = NSData::with_bytes(ICON);
     let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        eprintln!("chaos-control: dock icon not set: could not decode app-icon-1024.png");
+        crate::debug::log(
+            crate::debug::Level::Warn,
+            "dock",
+            "dock icon not set: could not decode app-icon-1024.png",
+        );
         return;
     };
     let app = NSApplication::sharedApplication(mtm);

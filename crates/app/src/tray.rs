@@ -17,7 +17,7 @@ pub fn init(cx: &mut App) {
     let tray = match build() {
         Ok(tray) => tray,
         Err(err) => {
-            eprintln!("chaos-control: could not add the menu bar item: {err}");
+            crate::debug::log(crate::debug::Level::Error, "tray", format!("could not add the menu bar item: {err}"));
             return;
         }
     };

@@ -391,7 +391,11 @@ async fn fetch_models(http: &Http) -> Result<Vec<ModelInfo>, AgentError> {
             tokio::time::sleep(DELAY).await;
         }
     }
-    eprintln!("opencode-v2: /api/model returned no parsable models");
+    chaos_log::log(
+        chaos_log::Level::Warn,
+        "adapter.opencode_v2",
+        "opencode-v2: /api/model returned no parsable models",
+    );
     Ok(Vec::new())
 }
 
@@ -642,7 +646,11 @@ async fn answer_permission(inner: Arc<SessionInner>, frame_data: String) {
             "opencode-v2: approval broker unavailable — permission request {request} in session {} left unanswered (unverified, fail-closed)",
             inner.session_id
         );
-        eprintln!("{reason}");
+        chaos_log::log(
+            chaos_log::Level::Error,
+            "adapter.opencode_v2",
+            reason.clone(),
+        );
         inner.events.emit(AgentEvent::Activity {
             label: Arc::from(reason),
         });
@@ -701,10 +709,14 @@ async fn answer_permission(inner: Arc<SessionInner>, frame_data: String) {
         }
     };
     if !approval_decision_is_correlated(&cc_request_id, &decision) {
-        eprintln!(
-            "opencode-v2 approval correlation mismatch: expected {}, got {}; no provider reply sent",
-            cc_request_id.as_str(),
-            decision.cc_request_id.as_str()
+        chaos_log::log(
+            chaos_log::Level::Error,
+            "adapter.opencode_v2",
+            format!(
+                "opencode-v2 approval correlation mismatch: expected {}, got {}; no provider reply sent",
+                cc_request_id.as_str(),
+                decision.cc_request_id.as_str()
+            ),
         );
         let _ = broker
             .record_outcome(ApprovalOutcome {
@@ -720,10 +732,14 @@ async fn answer_permission(inner: Arc<SessionInner>, frame_data: String) {
     }
     if decision.cc_request_id != cc_request_id {
         // A decision for another request must never authorize this operation.
-        eprintln!(
-            "opencode-v2: approval decision id mismatch (expected {}, got {}) — failing closed without a provider reply",
-            cc_request_id.as_str(),
-            decision.cc_request_id.as_str()
+        chaos_log::log(
+            chaos_log::Level::Error,
+            "adapter.opencode_v2",
+            format!(
+                "opencode-v2: approval decision id mismatch (expected {}, got {}) — failing closed without a provider reply",
+                cc_request_id.as_str(),
+                decision.cc_request_id.as_str()
+            ),
         );
         return;
     }
@@ -1179,7 +1195,16 @@ impl EventMapper {
                     });
                 }
             }
-            _ => {}
+            _ => {
+                // STRM-798: dropped provider event, kind only (never payload).
+                if !kind.is_empty() {
+                    chaos_log::log(
+                        chaos_log::Level::Debug,
+                        "adapter.opencode_v2",
+                        format!("dropped provider event kind={kind}"),
+                    );
+                }
+            }
         }
         out
     }

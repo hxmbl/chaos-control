@@ -1,195 +1,120 @@
-use std::io::{self, IsTerminal, Write};
-use std::sync::OnceLock;
+//! App-side shim over the shared `chaos-log` crate.
+//!
+//! One logger for the whole app and `chaos-core` (STRM-799). Everything writes
+//! through `chaos-log`; nothing writes to stderr directly. Kept as `debug::`
+//! so existing call sites and `Level::` names stay valid.
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    Info,
-    Success,
-    Warn,
-    Error,
-    Pending,
+use std::io::IsTerminal;
+
+pub use chaos_log::Level;
+
+/// Concise default output. Verbose bumps to `trace`.
+pub const DEFAULT_MAX_LEVEL: chaos_log::Verbosity = chaos_log::Verbosity::AtLeast(Level::Info);
+
+pub struct Init {
+    pub no_color_flag: bool,
+    pub verbose: bool,
+    pub quiet: bool,
+    pub log_level: Option<chaos_log::Verbosity>,
+    pub log_file: Option<std::path::PathBuf>,
 }
 
-pub struct Debug {
-    enabled: bool,
-    color: bool,
+/// Initialise the shared logger. Honours `--no-color`, `NO_COLOR`, `--verbose`,
+/// `CC_LOG`, `--log-level`, `--quiet`. Always writes a log file in the
+/// platform log dir unless `--no-log-file`.
+pub fn init(init: Init) {
+    let color_tty = std::io::stderr().is_terminal();
+    let no_color_env = std::env::var_os("NO_COLOR").is_some();
+    let color = color_tty && !no_color_env && !init.no_color_flag;
+
+    let (stderr_level, file_level) = if init.quiet {
+        (chaos_log::Verbosity::Off, DEFAULT_MAX_LEVEL)
+    } else if let Some(v) = init.log_level {
+        (v, v)
+    } else if init.verbose {
+        (
+            chaos_log::Verbosity::AtLeast(Level::Trace),
+            chaos_log::Verbosity::AtLeast(Level::Trace),
+        )
+    } else {
+        (DEFAULT_MAX_LEVEL, DEFAULT_MAX_LEVEL)
+    };
+
+    // CC_LOG may set a global level + per-component overrides; it is applied
+    // inside chaos_log::init on top of this base.
+    let no_log_file = std::env::args().any(|a| a == "--no-log-file");
+
+    let mut config = chaos_log::Config {
+        app_name: "Chaos Control".to_string(),
+        file_name: "chaos-control.log".to_string(),
+        log_dir: None,
+        max_level: file_level,
+        stderr_level: Some(stderr_level),
+        file_level: Some(file_level),
+        component_levels: Vec::new(),
+        color_stderr: color,
+        stderr: true,
+        file: !no_log_file,
+        ..Default::default()
+    };
+    if let Some(path) = init.log_file {
+        // `--log-file PATH`: explicit file; keep it inside an existing dir.
+        if let Some(parent) = path.parent() {
+            config.log_dir = Some(parent.to_path_buf());
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            config.file_name = name.to_string();
+        }
+    }
+
+    chaos_log::init(config);
+    chaos_log::install_panic_hook();
 }
 
-static GLOBAL: OnceLock<Debug> = OnceLock::new();
-
-pub fn init(no_color_flag: bool) {
-    let _ = GLOBAL.set(Debug::from_env_and_args(no_color_flag));
+/// Back-compat shim for `debug::init(bool)`.
+#[allow(dead_code)]
+pub fn init_simple(no_color_flag: bool) {
+    init(Init {
+        no_color_flag,
+        verbose: std::env::args().any(|a| a == "--verbose" || a == "-v"),
+        quiet: false,
+        log_level: None,
+        log_file: None,
+    });
 }
 
 pub fn log(level: Level, component: &str, message: impl std::fmt::Display) {
-    let message = message.to_string();
-    if let Some(dbg) = GLOBAL.get() {
-        dbg.log(level, component, &message);
-    } else {
-        // Before init, keep output plain and readable on stderr.
-        let dbg = Debug {
-            enabled: true,
-            color: false,
-        };
-        dbg.log(level, component, &message);
-    }
+    chaos_log::log(level, component, message);
 }
 
-impl Debug {
-    pub fn from_env_and_args(no_color_flag: bool) -> Self {
-        let is_tty = io::stderr().is_terminal();
-        let no_color_env = std::env::var_os("NO_COLOR").is_some();
-        let color = is_tty && !no_color_env && !no_color_flag;
-        Debug {
-            enabled: true,
-            color,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    #[allow(dead_code)]
-    pub fn color(&self) -> bool {
-        self.color
-    }
-
-    pub fn log(&self, level: Level, component: &str, message: &str) {
-        if !self.enabled {
-            return;
-        }
-        let mut stderr = io::stderr().lock();
-        let ts = Self::timestamp();
-        self.log_to_writer(level, component, message, ts, &mut stderr);
-    }
-
-    pub(crate) fn log_to_writer(
-        &self,
-        level: Level,
-        component: &str,
-        message: &str,
-        ts: String,
-        w: &mut dyn Write,
-    ) {
-        let (tag, color_code) = match level {
-            Level::Info => ("INFO", "\x1b[36m"),
-            Level::Success => (" OK ", "\x1b[32m"),
-            Level::Warn => ("WARN", "\x1b[33m"),
-            Level::Error => ("ERR ", "\x1b[31m"),
-            Level::Pending => ("WAIT", "\x1b[35m"),
-        };
-        if self.color {
-            let _ = writeln!(
-                w,
-                "\x1b[90m{}\x1b[0m {}[{}]\x1b[0m \x1b[1m{}\x1b[0m {}",
-                ts, color_code, tag, component, message
-            );
-        } else {
-            let _ = writeln!(w, "{} [{}] {} {}", ts, tag, component, message);
-        }
-    }
-
-    fn timestamp() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let dur = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = dur.as_secs();
-        let h = (secs / 3600) % 24;
-        let m = (secs % 3600) / 60;
-        let s = secs % 60;
-        format!("{:02}:{:02}:{:02}", h, m, s)
-    }
+/// Log with correlation ids (agent / channel / turn / request / session).
+#[allow(dead_code)]
+pub fn log_with(
+    level: Level,
+    component: &str,
+    message: impl std::fmt::Display,
+    context: chaos_log::Context,
+) {
+    chaos_log::log_with(level, component, message, context);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The platform log directory (for "reveal log folder").
+pub fn log_dir() -> Option<std::path::PathBuf> {
+    chaos_log::log_dir()
+}
 
-    #[test]
-    fn no_color_output_has_no_ansi() {
-        let dbg = Debug {
-            enabled: true,
-            color: false,
-        };
-        let mut buf = Vec::new();
-        dbg.log_to_writer(
-            Level::Info,
-            "test",
-            "hello",
-            "12:00:00".to_string(),
-            &mut buf,
-        );
-        let s = String::from_utf8(buf).unwrap();
-        assert!(!s.contains("\x1b["));
-        assert!(s.contains("[INFO]"));
-        assert!(s.contains("test"));
-        assert!(s.contains("hello"));
-    }
+/// The active log file.
+#[allow(dead_code)]
+pub fn log_file() -> Option<std::path::PathBuf> {
+    chaos_log::log_file()
+}
 
-    #[test]
-    fn color_output_has_ansi() {
-        let dbg = Debug {
-            enabled: true,
-            color: true,
-        };
-        let mut buf = Vec::new();
-        dbg.log_to_writer(Level::Warn, "comp", "msg", "01:02:03".to_string(), &mut buf);
-        let s = String::from_utf8(buf).unwrap();
-        assert!(s.contains("\x1b["));
-        assert!(s.contains("[WARN]"));
-    }
+/// Recent (already redacted) lines for a bug report.
+pub fn recent_lines(n: usize) -> Vec<String> {
+    chaos_log::recent_lines(n)
+}
 
-    #[test]
-    fn representative_levels_format() {
-        let dbg = Debug {
-            enabled: true,
-            color: false,
-        };
-        let cases = [
-            (Level::Info, "[INFO]"),
-            (Level::Success, "[ OK ]"),
-            (Level::Warn, "[WARN]"),
-            (Level::Error, "[ERR ]"),
-            (Level::Pending, "[WAIT]"),
-        ];
-        for (level, tag) in cases {
-            let mut buf = Vec::new();
-            dbg.log_to_writer(level, "runtime", "event", "00:00:01".to_string(), &mut buf);
-            let s = String::from_utf8(buf).unwrap();
-            assert!(s.contains("00:00:01"), "{s}");
-            assert!(s.contains(tag), "{s}");
-            assert!(s.contains("runtime"), "{s}");
-            assert!(s.contains("event"), "{s}");
-            assert!(!s.contains("\x1b["), "{s}");
-        }
-    }
-
-    #[test]
-    fn disabled_debug_writes_nothing() {
-        let dbg = Debug {
-            enabled: false,
-            color: false,
-        };
-        let mut buf = Vec::new();
-        // log() checks enabled and returns early; log_to_writer is internal formatting.
-        // Verify enabled flag is respected through public behavior by simulating log.
-        if dbg.enabled() {
-            dbg.log_to_writer(Level::Info, "x", "y", "00:00:00".to_string(), &mut buf);
-        }
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn from_env_and_args_respects_no_color_flag() {
-        // We can't reliably control TTY in tests, but no_color_flag should force no color
-        // when combined with non-TTY/NO_COLOR behavior. At minimum, constructing should not panic.
-        let dbg = Debug::from_env_and_args(true);
-        assert!(dbg.enabled());
-        // If stderr is not a tty in test env, color is false anyway; flag should never enable it.
-        let dbg2 = Debug::from_env_and_args(false);
-        assert!(dbg2.enabled());
-    }
+/// Flush + mark clean shutdown + stop the writer thread.
+pub fn shutdown() {
+    chaos_log::shutdown();
 }

@@ -573,7 +573,11 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
                 Some(c)
             }
             Err(e) => {
-                eprintln!("chaos-control: {} is not valid: {e}", path.display());
+                crate::debug::log(
+                    crate::debug::Level::Error,
+                    "config",
+                    format!("{} is not valid: {e}", path.display()),
+                );
                 return Ok(None);
             }
         },
@@ -586,7 +590,11 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
             None
         }
         Err(e) => {
-            eprintln!("chaos-control: could not read {}: {e}", path.display());
+            crate::debug::log(
+                crate::debug::Level::Error,
+                "config",
+                format!("could not read {}: {e}", path.display()),
+            );
             return Ok(None);
         }
     };
@@ -635,7 +643,11 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
         }
         Err(e @ StartError::NewerData(_)) => Err(e),
         Err(e) => {
-            eprintln!("chaos-control: agent runtime did not start: {e}");
+            crate::debug::log(
+                crate::debug::Level::Error,
+                "startup",
+                format!("agent runtime did not start: {e}"),
+            );
             Ok(None)
         }
     }
@@ -785,7 +797,11 @@ pub(crate) fn start_with_in(
                 // The original shape: plain ACP agents, not on the roster.
                 for a in plain_agents {
                     let ping_answers = a.ping_answers().unwrap_or_else(|e| {
-                        eprintln!("chaos-control: ignoring ping_answer_reactions for {e}");
+                        crate::debug::log(
+                            crate::debug::Level::Warn,
+                            "config",
+                            format!("ignoring ping_answer_reactions for {e}"),
+                        );
                         None
                     });
                     let name = a.name.clone().unwrap_or_else(|| a.handle.clone());
@@ -852,9 +868,13 @@ pub(crate) fn start_with_in(
                             })
                             .collect();
                         if let Err(e) = agents_file::set_members(agents_path, &entries) {
-                            eprintln!(
-                                "chaos-control: could not write the members to {}: {e}",
-                                agents_path.display()
+                            crate::debug::log(
+                                crate::debug::Level::Error,
+                                "config",
+                                format!(
+                                    "could not write the members to {}: {e}",
+                                    agents_path.display()
+                                ),
                             );
                         }
                         dedupe(list)
@@ -870,7 +890,11 @@ pub(crate) fn start_with_in(
                                 agents.push(LinkedAgent::from_member(&m));
                             }
                         }
-                        Err(e) => eprintln!("chaos-control: could not add a member: {e}"),
+                        Err(e) => crate::debug::log(
+                            crate::debug::Level::Error,
+                            "roster",
+                            format!("could not add a member: {e}"),
+                        ),
                     }
                 }
                 // Whatever else core still has on this project's roster (removed in
@@ -882,9 +906,10 @@ pub(crate) fn start_with_in(
                         .any(|(h, model)| *h == m.harness && *model == m.model)
                         && let Err(e) = core.remove_member(&project.id, m.member.id).await
                     {
-                        eprintln!(
-                            "chaos-control: could not take {} off the roster: {e}",
-                            m.model_name
+                        crate::debug::log(
+                            crate::debug::Level::Error,
+                            "roster",
+                            format!("could not take {} off the roster: {e}", m.model_name),
                         );
                     }
                 }
@@ -908,7 +933,11 @@ pub(crate) fn start_with_in(
                     Ok::<_, String>((core, events, open, known, confirm, human, agents, dormant))
                 }
                 Err(e) => {
-                    eprintln!("chaos-control: could not open launch folder: {e}");
+                    crate::debug::log(
+                        crate::debug::Level::Error,
+                        "startup",
+                        format!("could not open launch folder: {e}"),
+                    );
                     let known = core.projects().await.unwrap_or_default();
                     let roster: Vec<MemberConfig> = file_members.map(dedupe).unwrap_or_default();
                     let (_specs, dormant) = split_installed(&harnesses, &roster);
@@ -974,9 +1003,13 @@ fn parse_id(id: &str) -> Result<ProjectId, String> {
 async fn plan_for(core: &Core, folder: &Path) -> Result<Plan, String> {
     let file = project::read(folder, |s| ProjectId::parse(s).map(|p| p.to_string()));
     if let FileState::Unusable(why) = &file {
-        eprintln!(
-            "chaos-control: ignoring {} ({why}); it is left as it is",
-            project::file_path(folder).display()
+        crate::debug::log(
+            crate::debug::Level::Warn,
+            "project",
+            format!(
+                "ignoring {} ({why}); it is left as it is",
+                project::file_path(folder).display()
+            ),
         );
     }
     let root = project::root_key(folder);
@@ -1031,15 +1064,23 @@ async fn apply_plan(
         .ensure_project(parse_id(&target.id)?, &target.name, Some(&root))
         .await?;
     if write_file && let Err(e) = project::write(folder, target) {
-        eprintln!(
-            "chaos-control: could not write {}: {e}",
-            project::file_path(folder).display()
+        crate::debug::log(
+            crate::debug::Level::Error,
+            "project",
+            format!(
+                "could not write {}: {e}",
+                project::file_path(folder).display()
+            ),
         );
     }
     if folder.join(project::DIR).is_dir()
         && let Err(e) = project::exclude_from_git(folder)
     {
-        eprintln!("chaos-control: could not add .chaos/ to .git/info/exclude: {e}");
+        crate::debug::log(
+            crate::debug::Level::Error,
+            "project",
+            format!("could not add .chaos/ to .git/info/exclude: {e}"),
+        );
     }
     Ok(project)
 }
@@ -1121,16 +1162,24 @@ pub async fn forget_placeholder(core: &Core, id: &str) {
         return;
     };
     if let Err(e) = core.forget_empty_project(id).await {
-        eprintln!("chaos-control: could not remove an empty project: {e}");
+        crate::debug::log(
+            crate::debug::Level::Error,
+            "project",
+            format!("could not remove an empty project: {e}"),
+        );
     }
 }
 
 /// Rewrites the folder's file to name `target` (keeping what is open).
 pub fn keep(folder: &Path, target: &Target) {
     if let Err(e) = project::write(folder, target) {
-        eprintln!(
-            "chaos-control: could not write {}: {e}",
-            project::file_path(folder).display()
+        crate::debug::log(
+            crate::debug::Level::Error,
+            "project",
+            format!(
+                "could not write {}: {e}",
+                project::file_path(folder).display()
+            ),
         );
     }
 }

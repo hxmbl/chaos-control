@@ -213,9 +213,13 @@ impl AcpAdapter {
     fn before_start(&self, cwd: &std::path::Path) {
         if let Some(file) = &self.devin_trust_file {
             if let crate::devin::Trust::Skipped(why) = crate::devin::ensure_trusted_in(file, cwd) {
-                eprintln!(
-                    "chaos-control: couldn't mark {} as trusted for Devin ({why}); continuing",
-                    cwd.display()
+                chaos_log::log(
+                    chaos_log::Level::Warn,
+                    "adapter.acp",
+                    format!(
+                        "couldn't mark {} as trusted for Devin ({why}); continuing",
+                        cwd.display()
+                    ),
                 );
             }
         } else if self.transport.command().is_some_and(crate::devin::is_devin) {
@@ -778,10 +782,14 @@ async fn v1_broker_answer(
         }
     };
     if decision.cc_request_id != cc_request_id {
-        eprintln!(
-            "acp-v1 approval correlation mismatch: expected {}, got {}; failing closed",
-            cc_request_id.as_str(),
-            decision.cc_request_id.as_str()
+        chaos_log::log(
+            chaos_log::Level::Error,
+            "adapter.acp",
+            format!(
+                "acp-v1 approval correlation mismatch: expected {}, got {}; failing closed",
+                cc_request_id.as_str(),
+                decision.cc_request_id.as_str()
+            ),
         );
         let _ = broker
             .record_outcome(ApprovalOutcome {

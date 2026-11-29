@@ -954,11 +954,13 @@ name = "chaos-control"
 version = "0.0.1"
 dependencies = [
  "chaos-core",
+ "chaos-log",
  "gpui",
  "model",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "open",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -975,6 +977,7 @@ version = "0.0.1"
 dependencies = [
  "agent-client-protocol",
  "axum",
+ "chaos-log",
  "emojis",
  "futures",
  "reqwest",
@@ -983,6 +986,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "chaos-log"
+version = "0.0.1"
+dependencies = [
+ "regex",
 ]
 
 [[package]]

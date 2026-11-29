@@ -17,6 +17,7 @@ serde_json = "1"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 emojis = "0.8"
+chaos-log.workspace = true
 
 [lints]
 workspace = true

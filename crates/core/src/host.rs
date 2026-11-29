@@ -304,15 +304,45 @@ impl RuntimeApprovalBroker {
             .collect();
         let cancelled: Vec<_> = ids
             .into_iter()
-            .filter_map(|id| pending_map.remove(&id).map(|entry| (id, entry.decision)))
+            .filter_map(|id| {
+                pending_map
+                    .remove(&id)
+                    .map(|entry| (id, entry.request, entry.decision))
+            })
             .collect();
         drop(pending_map);
-        for (id, decision) in cancelled {
+        for (id, request, decision) in cancelled {
+            let decided_at = self.clock.now();
+            let wait_ms = decided_at.saturating_sub(request.requested_at);
+            chaos_log::log_with(
+                chaos_log::Level::Warn,
+                "chaos-core.approval",
+                format!(
+                    "approval resolved request={} provider={} session={} action={} tool={} resolution={:?} wait_ms={} agent={} channel={} turn={}",
+                    id.as_str(),
+                    request.provider.as_str(),
+                    request.session_id,
+                    request.operation.action,
+                    request.operation.tool_name.as_deref().unwrap_or("-"),
+                    resolution,
+                    wait_ms,
+                    request.agent,
+                    request.channel,
+                    request
+                        .turn
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                chaos_log::Context::new()
+                    .agent(request.agent)
+                    .channel(request.channel)
+                    .request(id.as_str()),
+            );
             decision
                 .send(ApprovalDecision {
                     cc_request_id: id,
                     decision: ApprovalDecisionKind::NotResolved { resolution },
-                    decided_at: self.clock.now(),
+                    decided_at,
                     actor: None,
                 })
                 .map_err(|_| ApprovalBrokerError::new("approval request was already abandoned"))?;
@@ -343,6 +373,28 @@ impl RuntimeApprovalBroker {
             .remove(id)
             .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?;
         drop(pending);
+        let decided_at = self.clock.now();
+        chaos_log::log_with(
+            chaos_log::Level::Info,
+            "chaos-core.approval",
+            format!(
+                "approval user decision request={} choice={} actor=- wait_ms={} agent={} channel={} turn={}",
+                id.as_str(),
+                choice,
+                decided_at.saturating_sub(entry.request.requested_at),
+                entry.request.agent,
+                entry.request.channel,
+                entry
+                    .request
+                    .turn
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            chaos_log::Context::new()
+                .agent(entry.request.agent)
+                .channel(entry.request.channel)
+                .request(id.as_str()),
+        );
         entry
             .decision
             .send(ApprovalDecision {
@@ -350,7 +402,7 @@ impl RuntimeApprovalBroker {
                 decision: ApprovalDecisionKind::Selected {
                     choice: Arc::from(choice),
                 },
-                decided_at: self.clock.now(),
+                decided_at,
                 actor: None,
             })
             .map_err(|_| format!("approval request {} was already abandoned", id.as_str()))
@@ -363,6 +415,27 @@ impl RuntimeApprovalBroker {
             .map_err(|_| "approval broker lock poisoned".to_string())?
             .remove(id)
             .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?;
+        let decided_at = self.clock.now();
+        chaos_log::log_with(
+            chaos_log::Level::Warn,
+            "chaos-core.approval",
+            format!(
+                "approval cancelled request={} wait_ms={} agent={} channel={} turn={}",
+                id.as_str(),
+                decided_at.saturating_sub(pending.request.requested_at),
+                pending.request.agent,
+                pending.request.channel,
+                pending
+                    .request
+                    .turn
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            chaos_log::Context::new()
+                .agent(pending.request.agent)
+                .channel(pending.request.channel)
+                .request(id.as_str()),
+        );
         pending
             .decision
             .send(ApprovalDecision {
@@ -370,7 +443,7 @@ impl RuntimeApprovalBroker {
                 decision: ApprovalDecisionKind::NotResolved {
                     resolution: ApprovalResolution::Cancelled,
                 },
-                decided_at: self.clock.now(),
+                decided_at,
                 actor: None,
             })
             .map_err(|_| format!("approval request {} was already abandoned", id.as_str()))
@@ -384,6 +457,24 @@ impl ApprovalBroker for RuntimeApprovalBroker {
     ) -> futures::future::BoxFuture<'_, Result<ApprovalDecision, ApprovalBrokerError>> {
         Box::pin(async move {
             let id = request.cc_request_id.clone();
+            let requested_at = request.requested_at;
+            let req_agent = request.agent;
+            let req_channel = request.channel;
+            let req_turn = request.turn;
+            let req_provider = request.provider.as_str().to_string();
+            let req_action = request.operation.action.to_string();
+            let req_tool = request
+                .operation
+                .tool_name
+                .as_deref()
+                .unwrap_or("-")
+                .to_string();
+            let req_summary = request
+                .operation
+                .summary
+                .as_deref()
+                .unwrap_or("-")
+                .to_string();
             let (decision, wait) = oneshot::channel();
             {
                 let mut pending = self
@@ -424,6 +515,28 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                     },
                 );
             }
+            chaos_log::log_with(
+                chaos_log::Level::Info,
+                "chaos-core.approval",
+                format!(
+                    "approval requested request={} provider={} session={} action={} tool={} summary={} agent={} channel={} turn={}",
+                    id.as_str(),
+                    req_provider,
+                    request.session_id,
+                    req_action,
+                    req_tool,
+                    req_summary,
+                    req_agent,
+                    req_channel,
+                    req_turn
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                chaos_log::Context::new()
+                    .agent(req_agent)
+                    .channel(req_channel)
+                    .request(id.as_str()),
+            );
             if self
                 .events
                 .send(CoreEvent::ApprovalRequested(Box::new(request)))
@@ -440,6 +553,39 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             });
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&id);
+            }
+            if let Ok(ref decision) = result {
+                let wait_ms = decision.decided_at.saturating_sub(requested_at);
+                let (kind, choice) = match &decision.decision {
+                    ApprovalDecisionKind::Selected { choice } => ("selected", choice.as_ref()),
+                    ApprovalDecisionKind::NotResolved { resolution } => match resolution {
+                        ApprovalResolution::Lost => ("lost", "-"),
+                        ApprovalResolution::Timeout => ("timeout", "-"),
+                        ApprovalResolution::Disconnect => ("disconnect", "-"),
+                        ApprovalResolution::Cancelled => ("cancelled", "-"),
+                    },
+                };
+                chaos_log::log_with(
+                    chaos_log::Level::Info,
+                    "chaos-core.approval",
+                    format!(
+                        "approval decided request={} kind={} choice={} actor={} wait_ms={} agent={} channel={} turn={}",
+                        id.as_str(),
+                        kind,
+                        choice,
+                        decision.actor.as_deref().unwrap_or("-"),
+                        wait_ms,
+                        req_agent,
+                        req_channel,
+                        req_turn
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                    ),
+                    chaos_log::Context::new()
+                        .agent(req_agent)
+                        .channel(req_channel)
+                        .request(id.as_str()),
+                );
             }
             result
         })
@@ -475,6 +621,17 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             };
 
             if let Err(error) = persisted {
+                chaos_log::log_with(
+                    chaos_log::Level::Error,
+                    "chaos-core.approval",
+                    format!(
+                        "approval outcome persist failed request={} state={:?} error={}",
+                        outcome.cc_request_id.as_str(),
+                        outcome.state,
+                        error
+                    ),
+                    chaos_log::Context::new().request(outcome.cc_request_id.as_str()),
+                );
                 // The decision may already have reached the provider, so keep
                 // the id blocked for replay in this process. It is deliberately
                 // not added to `outcomes`: that map is the durable record.
@@ -493,6 +650,21 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 .lock()
                 .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?
                 .insert(outcome.cc_request_id.clone(), outcome.clone());
+            chaos_log::log_with(
+                chaos_log::Level::Info,
+                "chaos-core.approval",
+                format!(
+                    "approval outcome recorded request={} state={:?}{}",
+                    outcome.cc_request_id.as_str(),
+                    outcome.state,
+                    outcome
+                        .error
+                        .as_ref()
+                        .map(|e| format!(" error={e}"))
+                        .unwrap_or_default(),
+                ),
+                chaos_log::Context::new().request(outcome.cc_request_id.as_str()),
+            );
             if self
                 .events
                 .send(CoreEvent::ApprovalOutcome(outcome.clone()))
@@ -2241,6 +2413,15 @@ impl Actor {
                     if let Some(slot) = self.slots.remove(&(agent, channel)) {
                         self.tokens.revoke(&slot.token);
                     }
+                    chaos_log::log_with(
+                        chaos_log::Level::Warn,
+                        "chaos-core.host",
+                        format!(
+                            "session fallback close agent={agent} channel={channel} epoch={epoch} batch={}",
+                            batch.map(|b| b.to_string()).unwrap_or_else(|| "-".into())
+                        ),
+                        chaos_log::Context::new().agent(agent).channel(channel),
+                    );
                     self.engine.session_closed(agent, channel);
                     // Closing the owned session killed the turn even when the
                     // adapter could not confirm a cancel. Settle it so pending
@@ -2433,6 +2614,26 @@ impl Actor {
                 });
             }
             Cmd::Shutdown(reply) => {
+                let in_flight: Vec<String> = self
+                    .slots
+                    .iter()
+                    .map(|((a, c), slot)| {
+                        let state = match &slot.state {
+                            SlotState::Opening { .. } => "opening",
+                            SlotState::Ready { .. } => "ready",
+                        };
+                        format!("agent={a} channel={c} state={state}")
+                    })
+                    .collect();
+                chaos_log::log(
+                    chaos_log::Level::Info,
+                    "chaos-core.host",
+                    format!(
+                        "shutdown slots={} in_flight=[{}]",
+                        in_flight.len(),
+                        in_flight.join(", ")
+                    ),
+                );
                 for (_, slot) in self.slots.drain() {
                     self.tokens.revoke(&slot.token);
                     if let SlotState::Ready { session, .. } = slot.state {
