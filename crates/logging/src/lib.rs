@@ -253,7 +253,8 @@ struct QueueState {
     buf: VecDeque<Msg>,
     cap: usize,
     closed: bool,
-    dropped_low: u64,
+    dropped_records: u64,
+    dropped_high_priority: u64,
 }
 
 struct LogQueue {
@@ -268,7 +269,8 @@ impl LogQueue {
                 buf: VecDeque::with_capacity(cap.min(4096)),
                 cap: cap.max(64),
                 closed: false,
-                dropped_low: 0,
+                dropped_records: 0,
+                dropped_high_priority: 0,
             }),
             cond: Condvar::new(),
         })
@@ -285,9 +287,10 @@ impl LogQueue {
             self.cond.notify_one();
             return;
         }
+        let high_priority = record.level.rank() <= Level::Warn.rank();
         // Overflow: drop lower-priority incoming records first.
-        if record.level.rank() >= Level::Info.rank() {
-            st.dropped_low += 1;
+        if !high_priority {
+            st.dropped_records += 1;
             return;
         }
         // High-priority record: evict one oldest low-priority record to make room.
@@ -297,13 +300,14 @@ impl LogQueue {
             .position(|m| matches!(m, Msg::Record(r) if r.level.rank() >= Level::Info.rank()))
         {
             st.buf.remove(pos);
-            st.dropped_low += 1;
+            st.dropped_records += 1;
             st.buf.push_back(Msg::Record(record));
             self.cond.notify_one();
             return;
         }
         // Queue is full of high-priority/control messages; drop incoming as last resort.
-        st.dropped_low += 1;
+        st.dropped_records += 1;
+        st.dropped_high_priority += 1;
     }
 
     /// Blocking push for control messages (flush/shutdown). These are rare.
@@ -338,11 +342,13 @@ impl LogQueue {
         self.cond.notify_all();
     }
 
-    fn take_dropped(&self) -> u64 {
+    fn take_dropped(&self) -> (u64, u64) {
         let mut st = self.inner.lock().unwrap();
-        let n = st.dropped_low;
-        st.dropped_low = 0;
-        n
+        let total = st.dropped_records;
+        let high = st.dropped_high_priority;
+        st.dropped_records = 0;
+        st.dropped_high_priority = 0;
+        (total, high)
     }
 }
 
@@ -943,14 +949,19 @@ fn worker(
                 let _ = ack.send(());
             }
             Msg::Shutdown(ack) => {
-                let dropped = queue.take_dropped();
+                let (dropped, dropped_high) = queue.take_dropped();
                 if dropped > 0 {
+                    let detail = if dropped_high > 0 {
+                        format!(" ({dropped_high} high-priority)")
+                    } else {
+                        String::new()
+                    };
                     let record = Record {
                         timestamp: now_timestamp(),
                         level: Level::Warn,
                         component: "logger".into(),
                         message: format!(
-                            "dropped {dropped} low-priority log records due to queue overflow"
+                            "dropped {dropped} log records due to queue overflow{detail}"
                         ),
                         context: Context::new(),
                     };
