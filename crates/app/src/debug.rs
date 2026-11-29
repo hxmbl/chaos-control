@@ -27,26 +27,30 @@ pub fn init(init: Init) {
     let no_color_env = std::env::var_os("NO_COLOR").is_some();
     let color = color_tty && !no_color_env && !init.no_color_flag;
 
-    let max_level = if init.quiet {
-        chaos_log::Verbosity::Off
+    let (stderr_level, file_level) = if init.quiet {
+        (chaos_log::Verbosity::Off, DEFAULT_MAX_LEVEL)
     } else if let Some(v) = init.log_level {
-        v
+        (v, v)
     } else if init.verbose {
-        chaos_log::Verbosity::AtLeast(Level::Trace)
+        (
+            chaos_log::Verbosity::AtLeast(Level::Trace),
+            chaos_log::Verbosity::AtLeast(Level::Trace),
+        )
     } else {
-        DEFAULT_MAX_LEVEL
+        (DEFAULT_MAX_LEVEL, DEFAULT_MAX_LEVEL)
     };
 
     // CC_LOG may set a global level + per-component overrides; it is applied
-    // inside chaos_log::init on top of this base. A bare CC_LOG=off would
-    // still write the file; stderr verbosity is what's controlled.
+    // inside chaos_log::init on top of this base.
     let no_log_file = std::env::args().any(|a| a == "--no-log-file");
 
     let mut config = chaos_log::Config {
         app_name: "Chaos Control".to_string(),
         file_name: "chaos-control.log".to_string(),
         log_dir: None,
-        max_level,
+        max_level: file_level,
+        stderr_level: Some(stderr_level),
+        file_level: Some(file_level),
         component_levels: Vec::new(),
         color_stderr: color,
         stderr: true,

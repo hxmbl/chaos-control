@@ -93,9 +93,14 @@ fn main() {
             ui::init(cx);
             settings::init(cx);
 
+            cx.on_app_quit(|_cx| async {
+                debug::log(debug::Level::Info, "shutdown", "application quitting");
+                debug::shutdown();
+            })
+            .detach();
+
             cx.on_action(|_: &Quit, cx| {
                 debug::log(debug::Level::Info, "shutdown", "quit requested");
-                debug::shutdown();
                 cx.quit();
             });
             cx.on_action(|_: &RevealLogFolder, _cx| reveal_log_folder());

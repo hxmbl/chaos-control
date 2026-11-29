@@ -34,7 +34,7 @@ use std::{
     panic,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
         mpsc::{self, Sender},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -195,10 +195,16 @@ pub struct Config {
     pub file_name: String,
     /// Override the log directory; `None` uses [`default_log_dir`].
     pub log_dir: Option<PathBuf>,
-    /// Quiet default. `Verbosity::AtLeast(Level::Info)` is concise;
-    /// `AtLeast(Level::Debug/Trace)` is verbose.
+    /// Global default for both sinks when per-sink levels are not set.
+    /// `Verbosity::AtLeast(Level::Info)` is concise; `Debug/Trace` is verbose.
     pub max_level: Verbosity,
+    /// Stderr verbosity. `None` follows `max_level`. `--quiet` should set this
+    /// to `Off` while keeping `file_level` active for diagnostics.
+    pub stderr_level: Option<Verbosity>,
+    /// File/recent-buffer verbosity. `None` follows `max_level`.
+    pub file_level: Option<Verbosity>,
     /// Per-component overrides (`component` prefix match). Longest match wins.
+    /// Applied to both sinks.
     pub component_levels: Vec<(String, Verbosity)>,
     /// Colour on stderr (only when it is a TTY and not `NO_COLOR`).
     pub color_stderr: bool,
@@ -223,6 +229,8 @@ impl Default for Config {
             file_name: "chaos-control.log".to_string(),
             log_dir: None,
             max_level: Verbosity::AtLeast(Level::Info),
+            stderr_level: None,
+            file_level: None,
             component_levels: Vec::new(),
             color_stderr: true,
             stderr: true,
@@ -241,10 +249,109 @@ enum Msg {
     Shutdown(Sender<()>),
 }
 
+struct QueueState {
+    buf: VecDeque<Msg>,
+    cap: usize,
+    closed: bool,
+    dropped_low: u64,
+}
+
+struct LogQueue {
+    inner: Mutex<QueueState>,
+    cond: Condvar,
+}
+
+impl LogQueue {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(QueueState {
+                buf: VecDeque::with_capacity(cap.min(4096)),
+                cap: cap.max(64),
+                closed: false,
+                dropped_low: 0,
+            }),
+            cond: Condvar::new(),
+        })
+    }
+
+    /// Non-blocking: used by logging call sites. Never blocks.
+    fn try_push_record(&self, record: Record) {
+        let mut st = self.inner.lock().unwrap();
+        if st.closed {
+            return;
+        }
+        if st.buf.len() < st.cap {
+            st.buf.push_back(Msg::Record(record));
+            self.cond.notify_one();
+            return;
+        }
+        // Overflow: drop lower-priority incoming records first.
+        if record.level.rank() >= Level::Info.rank() {
+            st.dropped_low += 1;
+            return;
+        }
+        // High-priority record: evict one oldest low-priority record to make room.
+        if let Some(pos) = st
+            .buf
+            .iter()
+            .position(|m| matches!(m, Msg::Record(r) if r.level.rank() >= Level::Info.rank()))
+        {
+            st.buf.remove(pos);
+            st.dropped_low += 1;
+            st.buf.push_back(Msg::Record(record));
+            self.cond.notify_one();
+            return;
+        }
+        // Queue is full of high-priority/control messages; drop incoming as last resort.
+        st.dropped_low += 1;
+    }
+
+    /// Blocking push for control messages (flush/shutdown). These are rare.
+    fn push_control(&self, msg: Msg) {
+        let mut st = self.inner.lock().unwrap();
+        while st.buf.len() >= st.cap && !st.closed {
+            st = self.cond.wait(st).unwrap();
+        }
+        if st.closed {
+            return;
+        }
+        st.buf.push_back(msg);
+        self.cond.notify_one();
+    }
+
+    fn pop(&self) -> Option<Msg> {
+        let mut st = self.inner.lock().unwrap();
+        loop {
+            if let Some(msg) = st.buf.pop_front() {
+                return Some(msg);
+            }
+            if st.closed {
+                return None;
+            }
+            st = self.cond.wait(st).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut st = self.inner.lock().unwrap();
+        st.closed = true;
+        self.cond.notify_all();
+    }
+
+    fn take_dropped(&self) -> u64 {
+        let mut st = self.inner.lock().unwrap();
+        let n = st.dropped_low;
+        st.dropped_low = 0;
+        n
+    }
+}
+
 struct Inner {
-    tx: Sender<Msg>,
+    queue: Arc<LogQueue>,
     max_level: RwLock<Verbosity>,
-    component_levels: RwLock<Vec<(String, Verbosity)>>,
+    stderr_level: Arc<RwLock<Verbosity>>,
+    file_level: Arc<RwLock<Verbosity>>,
+    component_levels: Arc<RwLock<Vec<(String, Verbosity)>>>,
     recent: Arc<Mutex<VecDeque<String>>>,
     log_dir: PathBuf,
     log_file: PathBuf,
@@ -453,7 +560,7 @@ pub fn init(mut config: Config) -> PathBuf {
         .unwrap_or(false);
     let _ = std::fs::write(&marker, "running");
 
-    let (tx, rx) = mpsc::channel::<Msg>();
+    let queue = LogQueue::new(8192);
     let recent = Arc::new(Mutex::new(VecDeque::with_capacity(
         config.recent_capacity.min(4096),
     )));
@@ -474,19 +581,29 @@ pub fn init(mut config: Config) -> PathBuf {
         }),
     };
 
+    let stderr_level = Arc::new(RwLock::new(config.stderr_level.unwrap_or(config.max_level)));
+    let file_level = Arc::new(RwLock::new(config.file_level.unwrap_or(config.max_level)));
+    let component_levels = Arc::new(RwLock::new(config.component_levels.clone()));
     let inner = Arc::new(Inner {
-        tx,
+        queue: queue.clone(),
         max_level: RwLock::new(config.max_level),
-        component_levels: RwLock::new(config.component_levels.clone()),
+        stderr_level: stderr_level.clone(),
+        file_level: file_level.clone(),
+        component_levels: component_levels.clone(),
         recent,
         log_dir: log_dir.clone(),
         log_file,
     });
 
+    let levels = WorkerLevels {
+        stderr_level,
+        file_level,
+        component_levels,
+    };
     // Worker thread owns all sinks; callers never block.
     std::thread::Builder::new()
         .name("chaos-log".to_string())
-        .spawn(move || worker(rx, sink, recent_for_worker, recent_capacity))
+        .spawn(move || worker(queue, sink, recent_for_worker, recent_capacity, levels))
         .expect("spawn chaos-log worker");
 
     let _ = GLOBAL.set(inner);
@@ -533,7 +650,7 @@ pub fn apply_env_spec(spec: &str, config: &mut Config) {
     }
 }
 
-/// Current global max level.
+/// Current global max level (default for both sinks).
 pub fn max_level() -> Verbosity {
     GLOBAL
         .get()
@@ -541,19 +658,36 @@ pub fn max_level() -> Verbosity {
         .unwrap_or(Verbosity::AtLeast(Level::Info))
 }
 
-/// Set the global max level at runtime ("setting"). Returns previous.
+/// Set the global max level at runtime for both stderr and file sinks.
+/// Returns previous global level.
 pub fn set_max_level(v: Verbosity) -> Verbosity {
     if let Some(g) = GLOBAL.get() {
         let mut w = g.max_level.write().unwrap();
         let prev = *w;
         *w = v;
+        *g.stderr_level.write().unwrap() = v;
+        *g.file_level.write().unwrap() = v;
         prev
     } else {
         Verbosity::AtLeast(Level::Info)
     }
 }
 
-/// `--verbose` / `-v`: bump to `trace`. Returns previous.
+/// Set stderr verbosity only. File verbosity is unchanged.
+pub fn set_stderr_level(v: Verbosity) {
+    if let Some(g) = GLOBAL.get() {
+        *g.stderr_level.write().unwrap() = v;
+    }
+}
+
+/// Set file/recent verbosity only. Stderr verbosity is unchanged.
+pub fn set_file_level(v: Verbosity) {
+    if let Some(g) = GLOBAL.get() {
+        *g.file_level.write().unwrap() = v;
+    }
+}
+
+/// `--verbose` / `-v`: bump both sinks to `trace`. Returns previous global.
 pub fn set_verbose(on: bool) -> Verbosity {
     set_max_level(if on {
         Verbosity::AtLeast(Level::Trace)
@@ -563,7 +697,7 @@ pub fn set_verbose(on: bool) -> Verbosity {
 }
 
 /// Per-component override. `component` is a prefix (`chaos_core` matches
-/// `chaos_core.engine`). Longest matching prefix wins.
+/// `chaos_core.engine`). Longest matching prefix wins. Applied to both sinks.
 pub fn set_component_level(component: impl Into<String>, v: Verbosity) {
     if let Some(g) = GLOBAL.get() {
         let mut w = g.component_levels.write().unwrap();
@@ -573,27 +707,19 @@ pub fn set_component_level(component: impl Into<String>, v: Verbosity) {
     }
 }
 
-/// Whether a record at `level` for `component` would be emitted.
+/// Whether a record at `level` for `component` would be emitted to any sink.
 pub fn enabled(component: &str, level: Level) -> bool {
     match GLOBAL.get() {
-        Some(g) => verbosity_for(g, component).permits(level),
+        Some(g) => enabled_for(g, component, level),
         None => Verbosity::AtLeast(Level::Info).permits(level),
     }
 }
 
-fn verbosity_for(g: &Inner, component: &str) -> Verbosity {
+fn enabled_for(g: &Inner, component: &str, level: Level) -> bool {
     let comps = g.component_levels.read().unwrap();
-    let mut best: Option<(usize, Verbosity)> = None;
-    for (prefix, v) in comps.iter() {
-        if component == prefix || component.starts_with(&format!("{prefix}.")) {
-            let len = prefix.len();
-            if best.is_none_or(|(l, _)| len > l) {
-                best = Some((len, *v));
-            }
-        }
-    }
-    best.map(|(_, v)| v)
-        .unwrap_or_else(|| *g.max_level.read().unwrap())
+    let stderr_v = verbosity_for_parts(*g.stderr_level.read().unwrap(), &comps, component);
+    let file_v = verbosity_for_parts(*g.file_level.read().unwrap(), &comps, component);
+    stderr_v.permits(level) || file_v.permits(level)
 }
 
 /// Log a line. Fire-and-forget; never fails; never blocks the caller.
@@ -606,7 +732,7 @@ pub fn log_with(level: Level, component: &str, message: impl fmt::Display, conte
     let component = component.to_string();
     match GLOBAL.get() {
         Some(g) => {
-            if !verbosity_for(g, &component).permits(level) {
+            if !enabled_for(g, &component, level) {
                 return;
             }
             let message = redact(&message.to_string());
@@ -618,7 +744,7 @@ pub fn log_with(level: Level, component: &str, message: impl fmt::Display, conte
                 context,
             };
             // Non-blocking; if the worker has gone, drop silently.
-            let _ = g.tx.send(Msg::Record(record));
+            g.queue.try_push_record(record);
         }
         None => {
             // Pre-init fallback: plain stderr, observational only.
@@ -664,9 +790,8 @@ macro_rules! trace {
 pub fn flush() {
     if let Some(g) = GLOBAL.get() {
         let (tx, rx) = mpsc::channel();
-        if g.tx.send(Msg::Flush(tx)).is_ok() {
-            let _ = rx.recv();
-        }
+        g.queue.push_control(Msg::Flush(tx));
+        let _ = rx.recv();
     }
 }
 
@@ -674,9 +799,9 @@ pub fn flush() {
 pub fn shutdown() {
     if let Some(g) = GLOBAL.get() {
         let (tx, rx) = mpsc::channel();
-        if g.tx.send(Msg::Shutdown(tx)).is_ok() {
-            let _ = rx.recv();
-        }
+        g.queue.push_control(Msg::Shutdown(tx));
+        let _ = rx.recv();
+        g.queue.close();
         // Clean shutdown marker.
         let marker = g.log_dir.join("session.state");
         let _ = std::fs::write(&marker, "clean");
@@ -749,34 +874,100 @@ struct Sink {
     file: Option<RotatingFile>,
 }
 
+struct WorkerLevels {
+    stderr_level: Arc<RwLock<Verbosity>>,
+    file_level: Arc<RwLock<Verbosity>>,
+    component_levels: Arc<RwLock<Vec<(String, Verbosity)>>>,
+}
+
+fn verbosity_for_parts(
+    base: Verbosity,
+    component_levels: &[(String, Verbosity)],
+    component: &str,
+) -> Verbosity {
+    let mut best: Option<(usize, Verbosity)> = None;
+    for (prefix, v) in component_levels.iter() {
+        if component == prefix || component.starts_with(&format!("{prefix}.")) {
+            let len = prefix.len();
+            if best.is_none_or(|(l, _)| len > l) {
+                best = Some((len, *v));
+            }
+        }
+    }
+    best.map(|(_, v)| v).unwrap_or(base)
+}
+
 fn worker(
-    rx: mpsc::Receiver<Msg>,
+    queue: Arc<LogQueue>,
     mut sink: Sink,
     recent: Arc<Mutex<VecDeque<String>>>,
     recent_capacity: usize,
+    levels: WorkerLevels,
 ) {
-    while let Ok(msg) = rx.recv() {
+    while let Some(msg) = queue.pop() {
         match msg {
             Msg::Record(record) => {
-                if sink.stderr {
+                let comps = levels.component_levels.read().unwrap().clone();
+                let stderr_v = verbosity_for_parts(
+                    *levels.stderr_level.read().unwrap(),
+                    &comps,
+                    &record.component,
+                );
+                let file_v = verbosity_for_parts(
+                    *levels.file_level.read().unwrap(),
+                    &comps,
+                    &record.component,
+                );
+                let write_stderr = sink.stderr && stderr_v.permits(record.level);
+                let write_file = sink.file.is_some() && file_v.permits(record.level);
+                let write_recent = file_v.permits(record.level);
+                if write_stderr {
                     let line = render(&record, sink.color_stderr);
                     let _ = writeln!(std::io::stderr(), "{line}");
                 }
-                let plain = render(&record, false);
-                if let Some(file) = sink.file.as_mut() {
-                    file.write_line(&plain);
+                if write_file || write_recent {
+                    let plain = render(&record, false);
+                    if write_file && let Some(file) = sink.file.as_mut() {
+                        file.write_line(&plain);
+                    }
+                    if write_recent {
+                        let mut buf = recent.lock().unwrap();
+                        if buf.len() >= recent_capacity {
+                            buf.pop_front();
+                        }
+                        buf.push_back(plain);
+                    }
                 }
-                // Recent buffer keeps uncoloured lines.
-                let mut buf = recent.lock().unwrap();
-                if buf.len() >= recent_capacity {
-                    buf.pop_front();
-                }
-                buf.push_back(plain);
             }
             Msg::Flush(ack) => {
                 let _ = ack.send(());
             }
             Msg::Shutdown(ack) => {
+                let dropped = queue.take_dropped();
+                if dropped > 0 {
+                    let record = Record {
+                        timestamp: now_timestamp(),
+                        level: Level::Warn,
+                        component: "logger".into(),
+                        message: format!(
+                            "dropped {dropped} low-priority log records due to queue overflow"
+                        ),
+                        context: Context::new(),
+                    };
+                    let plain = render(&record, false);
+                    if sink.stderr {
+                        let line = render(&record, sink.color_stderr);
+                        let _ = writeln!(std::io::stderr(), "{line}");
+                    }
+                    if let Some(file) = sink.file.as_mut() {
+                        file.write_line(&plain);
+                    }
+                    let mut buf = recent.lock().unwrap();
+                    if buf.len() >= recent_capacity {
+                        buf.pop_front();
+                    }
+                    buf.push_back(plain);
+                }
                 let _ = ack.send(());
                 break;
             }
