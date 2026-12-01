@@ -283,14 +283,16 @@ pub fn render_message_markdown(
     theme: &ui::Theme,
     context_key: &str,
 ) -> AnyElement {
-    render_parsed_markdown(
-        &ParsedMarkdown::parse(source),
-        known,
-        text_color,
-        base_style,
-        theme,
-        context_key,
-    )
+    // The streaming path: no event vector, and what the pane used before it
+    // started caching a parse. Chat messages still render this way.
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    let parser = Parser::new_ext(source, opts);
+    let mut renderer = Renderer::new(known, text_color, theme, base_style, context_key);
+    renderer.run(parser);
+    renderer.finish().into_any_element()
 }
 
 /// The parse step of [`render_message_markdown`], owned so a pane can hold on
@@ -328,7 +330,7 @@ pub fn render_parsed_markdown(
     context_key: &str,
 ) -> AnyElement {
     let mut renderer = Renderer::new(known, text_color, theme, base_style, context_key);
-    renderer.run(parsed.events.iter().cloned());
+    renderer.run_ref(&parsed.events);
     renderer.finish().into_any_element()
 }
 
@@ -716,11 +718,64 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Render from an already parsed event stream without cloning it. Text
+    /// events are borrowed, so a cached parse costs only the element build;
+    /// fresh parsing still goes through [`Self::run`].
+    fn run_ref<'e>(&mut self, events: &'e [Event<'e>]) {
+        for event in events {
+            match event {
+                Event::Start(tag) => self.start_tag_ref(tag),
+                Event::End(tag) => self.end_tag(*tag),
+                Event::Text(t) => self.push_text(t),
+                Event::Code(t) => {
+                    let mut s = self.current_style();
+                    s.code = true;
+                    self.para_spans.push(Span {
+                        text: t.to_string(),
+                        style: s,
+                    });
+                }
+                Event::SoftBreak => self.push_text("\n"),
+                Event::HardBreak => self.push_text("\n"),
+                Event::Rule => {
+                    self.flush_paragraph();
+                    let t = self.theme;
+                    self.push_block(
+                        div()
+                            .w_full()
+                            .h(px(1.))
+                            .my(space::X1)
+                            .bg(t.line)
+                            .into_any_element(),
+                    );
+                }
+                Event::Html(t) | Event::InlineHtml(t) => self.push_text(t),
+                Event::FootnoteReference(t) => self.push_text(&format!("[{t}]")),
+                Event::TaskListMarker(checked) => {
+                    if let Some(marker) = self.item_marker_stack.last_mut() {
+                        *marker = Some(if *checked {
+                            "☑".to_string()
+                        } else {
+                            "☐".to_string()
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn start_tag(&mut self, tag: Tag<'_>) {
+        self.start_tag_ref(&tag);
+    }
+
+    /// The shared implementation for a fresh stream and a cached replay; taking
+    /// a reference means replaying cached events does not clone every tag.
+    fn start_tag_ref(&mut self, tag: &Tag<'_>) {
         match tag {
             Tag::Paragraph => {}
             Tag::Heading { level, .. } => {
-                self.pending_heading = Some(level);
+                self.pending_heading = Some(*level);
             }
             Tag::BlockQuote(_) => {
                 self.flush_paragraph();
@@ -761,7 +816,7 @@ impl<'a> Renderer<'a> {
                 self.flush_paragraph();
                 self.in_table = true;
                 self.in_table_head = false;
-                self.table_alignments = alignments;
+                self.table_alignments = alignments.clone();
                 self.table_header.clear();
                 self.table_rows.clear();
             }
@@ -1584,7 +1639,7 @@ mod tests {
     #[test]
     #[ignore = "manual performance profile; see docs/pane-performance.md"]
     fn profile_fresh_parse_vs_cached_events() {
-        use std::time::Instant;
+        use std::time::{Duration, Instant};
 
         let unit = [
             "# Review @hx @seaglass",
@@ -1604,34 +1659,57 @@ mod tests {
             "> quoted @everyone line",
         ]
         .join("\n");
-        let source = unit.repeat(20);
         let theme = ui::Theme::light();
         let known = KnownMentions::new();
         let style = base_style();
-        let iterations = 500u32;
 
-        let before = Instant::now();
-        for _ in 0..iterations {
-            let _ =
-                render_message_markdown(&source, &known, theme.ink_soft, &style, &theme, "before");
+        fn best_of(rounds: u32, iterations: u32, mut run: impl FnMut()) -> Duration {
+            let mut best = Duration::MAX;
+            for _ in 0..rounds {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    run();
+                }
+                best = best.min(start.elapsed());
+            }
+            best / iterations
         }
-        let before = before.elapsed();
 
-        let parsed = ParsedMarkdown::parse(&source);
-        let after = Instant::now();
-        for _ in 0..iterations {
-            let _ =
-                render_parsed_markdown(&parsed, &known, theme.ink_soft, &style, &theme, "after");
+        for repeats in [20, 200] {
+            let source = unit.repeat(repeats);
+            let iterations = if repeats > 20 { 100 } else { 500 };
+            let parsed = ParsedMarkdown::parse(&source);
+            let parse = best_of(3, iterations, || {
+                std::hint::black_box(ParsedMarkdown::parse(&source));
+            });
+            let fresh = best_of(3, iterations, || {
+                std::hint::black_box(render_message_markdown(
+                    &source,
+                    &known,
+                    theme.ink_soft,
+                    &style,
+                    &theme,
+                    "before",
+                ));
+            });
+            let cached = best_of(3, iterations, || {
+                std::hint::black_box(render_parsed_markdown(
+                    &parsed,
+                    &known,
+                    theme.ink_soft,
+                    &style,
+                    &theme,
+                    "after",
+                ));
+            });
+            println!(
+                "STRM-788 {} bytes: parse {:.3} ms · fresh parse+render {:.3} ms · cached events+render {:.3} ms",
+                source.len(),
+                parse.as_secs_f64() * 1000.0,
+                fresh.as_secs_f64() * 1000.0,
+                cached.as_secs_f64() * 1000.0,
+            );
         }
-        let after = after.elapsed();
-
-        println!(
-            "STRM-788 markdown profile ({} renders of {} bytes): before {:.3} ms/frame, after {:.3} ms/frame",
-            iterations,
-            source.len(),
-            before.as_secs_f64() * 1000.0 / f64::from(iterations),
-            after.as_secs_f64() * 1000.0 / f64::from(iterations),
-        );
     }
 
     #[test]
