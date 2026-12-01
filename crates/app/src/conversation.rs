@@ -132,7 +132,8 @@ impl Conversation {
             StoreEvent::SendFailed { .. }
             | StoreEvent::ApprovalRequested
             | StoreEvent::ApprovalResolved
-            | StoreEvent::Chats => {}
+            | StoreEvent::Chats
+            | StoreEvent::Ping { .. } => {}
         });
         Self {
             store,

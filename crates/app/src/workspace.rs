@@ -172,6 +172,25 @@ impl Workspace {
         // Mention and emoji usage, so suggestions remember picks across launches.
         let usage_path = crate::agents::data_dir().join("composer_suggestions.json");
         let composer = cx.new(|cx| Composer::new(store.clone(), window, cx, Some(usage_path)));
+        // Pings grab the user's attention when the app is in the background
+        // (STRM-685): dock bounce plus an unread-mention badge. In the
+        // foreground the sidebar badge already says it all.
+        let ping_alerts = cx.subscribe_in(&store, window, |_, store, event, window, cx| {
+            match event {
+                crate::store::StoreEvent::Ping { .. } => {
+                    if !window.is_window_active() {
+                        crate::alert::ping();
+                    }
+                    crate::alert::set_badge(store.read(cx).unread_mention_count());
+                }
+                // A channel was opened or the project changed: the badge count
+                // may have moved.
+                crate::store::StoreEvent::Selected => {
+                    crate::alert::set_badge(store.read(cx).unread_mention_count());
+                }
+                _ => {}
+            }
+        });
         let pane_events =
             cx.subscribe_in(&pane, window, |this, _, event, window, cx| match event {
                 PaneEvent::Reply(reply) => this
@@ -254,6 +273,7 @@ impl Workspace {
                 picker_changed,
                 picker_events,
                 approval_events,
+                ping_alerts,
             ]
             .into_iter()
             .chain(focus_subscriptions)

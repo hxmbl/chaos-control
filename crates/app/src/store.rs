@@ -195,6 +195,12 @@ pub enum StoreEvent {
     },
     /// A permission request arrived and should be shown to the user.
     ApprovalRequested,
+    /// The local human was pinged (mentioned by someone else) in `channel`
+    /// (STRM-685). The workspace alerts when the app is in the background.
+    Ping {
+        #[allow(dead_code)]
+        channel: Id,
+    },
     /// The cross-project chat catalogue changed (STRM-737).
     Chats,
     /// The approval shown in the pane was resolved elsewhere (for example on
@@ -831,12 +837,23 @@ impl ChatStore {
             self.selected = channel;
             if let Some(c) = self.workspace.channels.iter_mut().find(|c| c.id == channel) {
                 c.unread = false;
+                c.unread_mentions = false;
             }
             cx.emit(StoreEvent::Selected);
             cx.notify();
             self.mark_main_read(cx);
             self.persist_recents(None);
         }
+    }
+
+    /// How many channels hold unread mentions of the local human — the dock
+    /// badge count (STRM-685).
+    pub fn unread_mention_count(&self) -> usize {
+        self.workspace
+            .channels
+            .iter()
+            .filter(|c| c.unread_mentions)
+            .count()
     }
 
     /// Every project with its chats, in sidebar order (the open project first,
@@ -901,6 +918,12 @@ impl ChatStore {
             .iter()
             .map(|c| (c.id, c.unread))
             .collect();
+        let unread_mentions: HashMap<Id, bool> = self
+            .workspace
+            .channels
+            .iter()
+            .map(|c| (c.id, c.unread_mentions))
+            .collect();
         let mut by_project: HashMap<String, (ct::Project, Vec<ct::Channel>)> = catalog
             .into_iter()
             .map(|(p, c)| (p.id.to_string(), (p, c)))
@@ -946,7 +969,7 @@ impl ChatStore {
                 last_opened,
             });
         }
-        self.chat_catalog = chats::build(current.as_deref(), sources, &unread);
+        self.chat_catalog = chats::build(current.as_deref(), sources, &unread, &unread_mentions);
         cx.emit(StoreEvent::Chats);
         cx.notify();
     }
@@ -1091,6 +1114,7 @@ impl ChatStore {
             ordinal: Some(channel.ordinal),
             linear_issue: None,
             unread: false,
+            unread_mentions: false,
             project_wide: false,
         });
         self.workspace.channels.sort_by_key(|c| c.ordinal);
@@ -2582,6 +2606,7 @@ impl ChatStore {
                 ordinal: Some(c.ordinal),
                 linear_issue: None,
                 unread: false,
+                unread_mentions: false,
                 project_wide: c.id == open.main.id,
             })
             .collect();
@@ -3124,6 +3149,23 @@ impl ChatStore {
                         });
                     }
                 }
+                // Mark the channel as having unread mentions if the human was
+                // mentioned, and alert them (STRM-685). The human's own
+                // messages mentioning them are never a ping.
+                if m.mentions.contains(&human) && m.author != Some(human) {
+                    if let Some(c) = self
+                        .workspace
+                        .channels
+                        .iter_mut()
+                        .find(|c| c.id == app_channel)
+                    {
+                        c.unread = true;
+                        c.unread_mentions = true;
+                    }
+                    cx.emit(StoreEvent::Ping {
+                        channel: app_channel,
+                    });
+                }
                 if !moved.is_empty() {
                     let mut rows = moved;
                     rows.push(ix);
@@ -3574,6 +3616,7 @@ mod tests {
                 ordinal: Some(1),
                 linear_issue: None,
                 unread: false,
+                unread_mentions: false,
                 project_wide: true,
             }],
             quick_links: Vec::new(),
@@ -3635,6 +3678,7 @@ mod tests {
                 ordinal: Some(1),
                 linear_issue: None,
                 unread: false,
+                unread_mentions: false,
                 project_wide: true,
             }],
             quick_links: Vec::new(),
@@ -3706,6 +3750,7 @@ mod tests {
                 ordinal: Some(1),
                 linear_issue: None,
                 unread: false,
+                unread_mentions: false,
                 project_wide: true,
             }],
             quick_links: Vec::new(),
@@ -3919,6 +3964,7 @@ mod apply_core_event_tests {
                 ordinal: Some(1),
                 linear_issue: None,
                 unread: false,
+                unread_mentions: false,
                 project_wide: true,
             }],
             quick_links: Vec::new(),
@@ -3992,6 +4038,115 @@ mod apply_core_event_tests {
             &mut state.receipts,
             &mut state.reactions,
             sink,
+        );
+    }
+
+    #[test]
+    fn human_mention_pings_but_own_and_plain_messages_do_not() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let human = ct::MemberId(1);
+        let agent = ct::MemberId(42);
+        let agent_ids: HashSet<_> = [agent].into_iter().collect();
+        let ctx = ApplyCtx {
+            main,
+            human,
+            app_channel,
+            agents: &[],
+            agent_ids: &agent_ids,
+        };
+        let mut store = store_with_main(app_channel);
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+
+        // An agent mentioning the human: one ping, and the channel counts.
+        let mut mentioned = core_msg(
+            7,
+            3,
+            MsgSpec {
+                channel: main,
+                author: Some(agent),
+                body: "hey @hx, take a look",
+                origin: ct::Origin::ChatTool,
+                reply_to: None,
+                sent_at: 1,
+            },
+        );
+        mentioned.mentions = vec![human];
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(mentioned),
+            &ctx,
+            &mut state,
+        );
+        assert!(matches!(
+            sink.events.last(),
+            Some(StoreEvent::Ping { channel }) if *channel == app_channel
+        ));
+        assert_eq!(store.unread_mention_count(), 1);
+        let channel = store
+            .workspace
+            .channels
+            .iter()
+            .find(|c| c.id == app_channel)
+            .unwrap();
+        assert!(channel.unread_mentions);
+
+        // The human's own message mentioning them is not a ping.
+        sink.events.clear();
+        let mut own = core_msg(
+            8,
+            4,
+            MsgSpec {
+                channel: main,
+                author: Some(human),
+                body: "@me, for the record",
+                origin: ct::Origin::ChatTool,
+                reply_to: None,
+                sent_at: 2,
+            },
+        );
+        own.mentions = vec![human];
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(own),
+            &ctx,
+            &mut state,
+        );
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, StoreEvent::Ping { .. }))
+        );
+
+        // A plain message without a mention is not a ping either.
+        sink.events.clear();
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(core_msg(
+                9,
+                5,
+                MsgSpec {
+                    channel: main,
+                    author: Some(agent),
+                    body: "no one in particular",
+                    origin: ct::Origin::ChatTool,
+                    reply_to: None,
+                    sent_at: 3,
+                },
+            )),
+            &ctx,
+            &mut state,
+        );
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, StoreEvent::Ping { .. }))
         );
     }
 

@@ -2,6 +2,7 @@
 
 mod agents;
 mod agents_file;
+mod alert;
 mod chats;
 mod composer;
 mod conversation;

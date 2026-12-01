@@ -57,6 +57,8 @@ pub struct Channel {
     /// Optional link to a Linear issue. Issues never become channels on their own.
     pub linear_issue: Option<Arc<str>>,
     pub unread: bool,
+    /// The local human was mentioned in unread messages.
+    pub unread_mentions: bool,
     /// The project-wide room every project has.
     pub project_wide: bool,
 }
@@ -72,6 +74,8 @@ pub struct ChatEntry {
     pub ordinal: Option<u32>,
     /// The channel has messages the local human has not read.
     pub unread: bool,
+    /// The local human was mentioned in unread messages.
+    pub unread_mentions: bool,
 }
 
 /// A project's chats in the sidebar, in the order its channels were created.
@@ -363,6 +367,7 @@ mod tests {
                 name: Arc::from("main"),
                 ordinal: Some(1),
                 unread: false,
+                unread_mentions: false,
             }],
         };
         assert_eq!(project.chat(Id(7)).map(|c| c.name.as_ref()), Some("main"));

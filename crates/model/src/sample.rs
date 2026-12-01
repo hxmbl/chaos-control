@@ -27,6 +27,7 @@ pub fn sample() -> Workspace {
         ordinal: Some(id.0),
         linear_issue: linear.then(|| s(name)),
         unread,
+        unread_mentions: false,
         project_wide: id == MAIN,
     };
     let agent = |id, name: &str, brand, state| Agent {
@@ -226,6 +227,7 @@ pub fn demo_channels(count: usize) -> impl Iterator<Item = Channel> {
             ordinal: Some(4 + i as u32),
             linear_issue: Some(name),
             unread: i % 5 == 1,
+            unread_mentions: false,
             project_wide: false,
         }
     })

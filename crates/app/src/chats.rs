@@ -44,14 +44,15 @@ pub fn project_mark(name: &str) -> Arc<str> {
 /// project by recency (newest first), then by name. A project with no chats is
 /// still returned, because it can still be selected and needs a way back.
 ///
-/// `unread` is only known for the open project's channels (the app tracks
-/// read marks for the project in the window, not the others). Channel ids are
-/// per project, so applying that map to every group would light up unrelated
-/// chats whose channel happens to have the same number.
+/// `unread` and `unread_mentions` are only known for the open project's channels
+/// (the app tracks read marks for the project in the window, not the others).
+/// Channel ids are per project, so applying that map to every group would light
+/// up unrelated chats whose channel happens to have the same number.
 pub fn build(
     current: Option<&str>,
     sources: Vec<CatalogSource>,
     unread: &HashMap<Id, bool>,
+    unread_mentions: &HashMap<Id, bool>,
 ) -> Vec<ChatProject> {
     let mut sources = sources;
     sources.sort_by(|a, b| {
@@ -81,6 +82,8 @@ pub fn build(
                         name: chat.name,
                         ordinal: chat.ordinal,
                         unread: current && unread.get(&chat.channel).copied().unwrap_or(false),
+                        unread_mentions: current
+                            && unread_mentions.get(&chat.channel).copied().unwrap_or(false),
                     })
                     .collect(),
             }
@@ -119,6 +122,7 @@ mod tests {
                 source("c", "Gamma", 100, &[]),
             ],
             &HashMap::new(),
+            &HashMap::new(),
         );
         let ids: Vec<&str> = groups.iter().map(|g| g.id.as_ref()).collect();
         assert_eq!(ids, ["b", "c", "a"]);
@@ -136,6 +140,7 @@ mod tests {
                 source("tie-b", "Tie B", 10, &[]),
                 source("tie-a", "Tie A", 10, &[]),
             ],
+            &HashMap::new(),
             &HashMap::new(),
         );
         let ids: Vec<&str> = groups.iter().map(|g| g.id.as_ref()).collect();
@@ -156,6 +161,7 @@ mod tests {
                 &[(7, "main"), (8, "design"), (9, "ops")],
             )],
             &unread,
+            &HashMap::new(),
         );
         let chats = &groups[0].chats;
         assert_eq!(
@@ -180,6 +186,7 @@ mod tests {
                 source("open", "Open", 0, &[(1, "main")]),
             ],
             &unread,
+            &HashMap::new(),
         );
         assert!(groups[0].chats[0].unread, "the open project keeps its dot");
         assert!(
@@ -193,6 +200,7 @@ mod tests {
         let groups = build(
             None,
             vec![source("empty", "Empty", 0, &[])],
+            &HashMap::new(),
             &HashMap::new(),
         );
         assert_eq!(groups.len(), 1);

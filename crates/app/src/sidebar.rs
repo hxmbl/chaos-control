@@ -161,10 +161,18 @@ impl Sidebar {
                 .when(chat.unread, |p| {
                     p.child(
                         div()
-                            .size(space::X1_5)
+                            .size(if chat.unread_mentions {
+                                space::X2
+                            } else {
+                                space::X1_5
+                            })
                             .flex_none()
                             .rounded_full()
-                            .bg(t.accent),
+                            .bg(if chat.unread_mentions {
+                                t.ink
+                            } else {
+                                t.accent
+                            }),
                     )
                 }),
         )
