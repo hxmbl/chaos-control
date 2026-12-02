@@ -180,7 +180,7 @@ impl Workspace {
         // requests for a frontmost app.
         let ping_alerts = cx.subscribe_in(&store, window, |_, store, event, window, cx| {
             match event {
-                crate::store::StoreEvent::Ping { channel } => {
+                crate::store::StoreEvent::Ping { channel, .. } => {
                     let (selected, mentions) = {
                         let store = store.read(cx);
                         (store.selected(), store.unread_mention_count())

@@ -196,11 +196,9 @@ pub enum StoreEvent {
     /// A permission request arrived and should be shown to the user.
     ApprovalRequested,
     /// The local human was pinged (mentioned by someone else) in `channel`
-    /// (STRM-685). The workspace alerts when the app is in the background.
-    Ping {
-        #[allow(dead_code)]
-        channel: Id,
-    },
+    /// (STRM-685). The workspace alerts when the app is in the background,
+    /// and the conversation pulses `message` (STRM-818).
+    Ping { channel: Id, message: Id },
     /// The cross-project chat catalogue changed (STRM-737).
     Chats,
     /// The approval shown in the pane was resolved elsewhere (for example on
@@ -3158,6 +3156,9 @@ impl ChatStore {
                     .collect();
                 seen.insert(m.id, ix);
                 by_seq.insert(m.seq, ix);
+                // Captured before the log takes ownership; a ping in this
+                // channel pulses this row (STRM-818).
+                let message_id = message.id;
                 if let Some(log) = self.logs.get_mut(&app_channel) {
                     let range = log.extend(vec![message]);
                     if !range.is_empty() {
@@ -3182,6 +3183,7 @@ impl ChatStore {
                     }
                     cx.emit(StoreEvent::Ping {
                         channel: app_channel,
+                        message: message_id,
                     });
                 }
                 if !moved.is_empty() {
@@ -4100,8 +4102,19 @@ mod apply_core_event_tests {
         );
         assert!(matches!(
             sink.events.last(),
-            Some(StoreEvent::Ping { channel }) if *channel == app_channel
+            Some(StoreEvent::Ping { channel, .. }) if *channel == app_channel
         ));
+        let pinged = store
+            .log(app_channel)
+            .and_then(|log| log.get(log.len() - 1))
+            .map(|m| m.id);
+        assert!(
+            matches!(
+                sink.events.last(),
+                Some(StoreEvent::Ping { message, .. }) if Some(*message) == pinged
+            ),
+            "the ping names the message it is about (STRM-818)"
+        );
         assert_eq!(store.unread_mention_count(), 1);
         let channel = store
             .workspace

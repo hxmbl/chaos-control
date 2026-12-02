@@ -38,6 +38,12 @@ const QUICK_REACTIONS: [&str; 6] = ["👍", "✅", "👀", "😂", "❤️", "�
 const EMPTY_MAX_W: f32 = 384.;
 /// Hover highlight fade duration for message rows.
 const HOVER_FADE: Duration = Duration::from_millis(140);
+/// How long a ping keeps pulsing its message row: two soft fades in and out
+/// (STRM-818).
+const PING_PULSE: Duration = Duration::from_millis(2400);
+/// Peak background tint of the ping pulse. Deliberately below a hover's
+/// strength: noticeable in peripheral vision, not a flash.
+const PING_PEAK_ALPHA: f32 = 0.22;
 
 #[derive(Clone)]
 struct MessageMenu {
@@ -59,6 +65,13 @@ struct HoverAnim {
     entering: bool,
 }
 
+/// A row that was pinged, pulsing its background for a moment (STRM-818).
+#[derive(Clone, Copy)]
+struct PingPulse {
+    id: Id,
+    started_at: Instant,
+}
+
 pub struct Conversation {
     store: Entity<ChatStore>,
     pane: Entity<PaneHost>,
@@ -71,6 +84,8 @@ pub struct Conversation {
     hovered: Option<Id>,
     /// Fades the message row hover highlight in and out.
     hover_anim: Option<HoverAnim>,
+    /// The pinged message's background pulse, if one is running.
+    ping: Option<PingPulse>,
     menu: Option<MessageMenu>,
     menu_focus: FocusHandle,
     this: WeakEntity<Self>,
@@ -95,6 +110,7 @@ impl Conversation {
                 this.highlighted = None;
                 this.hovered = None;
                 this.hover_anim = None;
+                this.ping = None;
                 this.menu = None;
                 cx.notify();
             }
@@ -129,6 +145,15 @@ impl Conversation {
                 cx.notify();
             }
             StoreEvent::Receipts { .. } | StoreEvent::Reactions { .. } => {}
+            StoreEvent::Ping { channel, message } if *channel == this.channel => {
+                // Pulse the pinged row so a mention is noticed even while the
+                // chat is open and focused (STRM-818).
+                this.ping = Some(PingPulse {
+                    id: *message,
+                    started_at: Instant::now(),
+                });
+                cx.notify();
+            }
             StoreEvent::SendFailed { .. }
             | StoreEvent::ApprovalRequested
             | StoreEvent::ApprovalResolved
@@ -144,6 +169,7 @@ impl Conversation {
             highlighted: None,
             hovered: None,
             hover_anim: None,
+            ping: None,
             menu: None,
             menu_focus: cx.focus_handle(),
             this: cx.entity().downgrade(),
@@ -176,6 +202,22 @@ impl Conversation {
         } else {
             anim.from * (1. - p)
         }
+    }
+
+    /// Background strength of the ping pulse on `id`, `0.` when it is not the
+    /// pulsing row or the pulse has finished.
+    fn ping_progress_for(&self, id: Id, now: Instant) -> f32 {
+        let Some(pulse) = self.ping else {
+            return 0.;
+        };
+        if pulse.id != id {
+            return 0.;
+        }
+        let t = now
+            .saturating_duration_since(pulse.started_at)
+            .as_secs_f32()
+            / PING_PULSE.as_secs_f32();
+        ping_pulse_alpha(t)
     }
 
     fn set_hovered(&mut self, next: Option<Id>, cx: &mut Context<Self>) {
@@ -362,6 +404,7 @@ impl Conversation {
             .as_ref()
             .is_some_and(|menu| menu.message_id == message_id);
         let hovered = self.hovered == Some(message_id);
+        let ping = self.ping_progress_for(message_id, Instant::now());
 
         div()
             .w_full()
@@ -403,7 +446,7 @@ impl Conversation {
                             if p > 0. && p < 1. {
                                 window.request_animation_frame();
                             }
-                            p > 0.001 && self.highlighted != Some(ix)
+                            p > 0.001 && ping <= 0.001 && self.highlighted != Some(ix)
                         },
                         |row| {
                             let p = self.hover_progress_for(message_id, Instant::now());
@@ -412,6 +455,13 @@ impl Conversation {
                             row.bg(bg)
                         },
                     )
+                    .when(ping > 0.001 && self.highlighted != Some(ix), |row| {
+                        // Soft attention pulse for a ping: two accent fades
+                        // rather than a one-shot flash (STRM-818).
+                        let mut bg = t.accent;
+                        bg.a = ping;
+                        row.bg(bg)
+                    })
                     .when(self.highlighted == Some(ix), |row| row.bg(t.selected))
                     .child(
                         div()
@@ -940,6 +990,17 @@ fn ease_out(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
 
+/// Strength of the ping pulse `t` through its run (`0.`..`1.`): two soft
+/// fades in and out, then nothing (STRM-818).
+fn ping_pulse_alpha(t: f32) -> f32 {
+    if !(0. ..1.).contains(&t) {
+        return 0.;
+    }
+    // sin²(2πt): zero at 0 and 1, peaking at 1/4 and 3/4 — two pulses.
+    let wave = (std::f32::consts::TAU * t).sin();
+    wave * wave * PING_PEAK_ALPHA
+}
+
 fn menu_item(
     id: impl Into<ElementId>,
     icon_name: IconName,
@@ -970,6 +1031,13 @@ impl Render for Conversation {
             let p = self.hover_progress_for(anim.id, Instant::now());
             if (!anim.entering && p <= 0.001) || (anim.entering && p >= 0.999) {
                 self.hover_anim = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        if let Some(pulse) = self.ping {
+            if pulse.started_at.elapsed() >= PING_PULSE {
+                self.ping = None;
             } else {
                 window.request_animation_frame();
             }
@@ -1137,4 +1205,22 @@ fn initial(name: &str, t: &ui::Theme) -> AnyElement {
         .text_color(t.ink_soft)
         .child(SharedString::from(c))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_pulse_fades_in_and_out_twice_then_stops() {
+        assert_eq!(ping_pulse_alpha(-0.1), 0.);
+        assert_eq!(ping_pulse_alpha(1.), 0.);
+        // Two peaks, at a quarter and three quarters through.
+        assert!((ping_pulse_alpha(0.25) - PING_PEAK_ALPHA).abs() < 1e-5);
+        assert!((ping_pulse_alpha(0.75) - PING_PEAK_ALPHA).abs() < 1e-5);
+        // Back to nothing between the pulses.
+        assert!(ping_pulse_alpha(0.5) < 1e-5);
+        assert!(ping_pulse_alpha(0.1) > 0.);
+        assert!(ping_pulse_alpha(0.1) < ping_pulse_alpha(0.25));
+    }
 }
