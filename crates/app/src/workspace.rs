@@ -172,16 +172,34 @@ impl Workspace {
         // Mention and emoji usage, so suggestions remember picks across launches.
         let usage_path = crate::agents::data_dir().join("composer_suggestions.json");
         let composer = cx.new(|cx| Composer::new(store.clone(), window, cx, Some(usage_path)));
-        // Pings grab the user's attention when the app is in the background
-        // (STRM-685): dock bounce plus an unread-mention badge. In the
-        // foreground the sidebar badge already says it all.
+        // Pings grab the user's attention (STRM-685): dock bounce plus an
+        // unread-mention badge. A ping in the chat you are reading, while the
+        // window is focused, is already visible — only the badge moves. A ping
+        // anywhere else, or while the app is in the background, bounces too:
+        // the dock badge alone is easy to miss, and macOS ignores attention
+        // requests for a frontmost app.
         let ping_alerts = cx.subscribe_in(&store, window, |_, store, event, window, cx| {
             match event {
-                crate::store::StoreEvent::Ping { .. } => {
-                    if !window.is_window_active() {
+                crate::store::StoreEvent::Ping { channel, .. } => {
+                    let (selected, mentions) = {
+                        let store = store.read(cx);
+                        (store.selected(), store.unread_mention_count())
+                    };
+                    if *channel == selected && window.is_window_active() {
+                        crate::debug::log(
+                            crate::debug::Level::Info,
+                            "alert",
+                            "ping: chat is selected and the window is focused; badge only",
+                        );
+                    } else {
+                        crate::debug::log(
+                            crate::debug::Level::Info,
+                            "alert",
+                            "ping: requesting dock attention",
+                        );
                         crate::alert::ping();
                     }
-                    crate::alert::set_badge(store.read(cx).unread_mention_count());
+                    crate::alert::set_badge(mentions);
                 }
                 // A channel was opened or the project changed: the badge count
                 // may have moved.

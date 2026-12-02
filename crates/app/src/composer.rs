@@ -948,7 +948,7 @@ impl Composer {
                     move |text, appearance, app| {
                         let store = store_for_highlight.read(app);
                         let mut known = KnownMentions::new();
-                        for member in store.mention_candidates() {
+                        for member in store.highlight_members() {
                             known.insert_member(
                                 member.handle.as_ref(),
                                 member.handle.as_ref(),

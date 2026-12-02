@@ -1,10 +1,14 @@
 //! Grabbing the user's attention when a chat ping arrives (STRM-685).
 //!
-//! When the local human is mentioned while the app sits in the background,
-//! the dock icon is marked to bounce (a critical attention request, which
-//! keeps bouncing until the app is activated) and badge-labelled with the
-//! number of channels holding unread mentions. The badge is cleared once
-//! those channels are read.
+//! When the local human is mentioned by someone else, the dock icon is marked
+//! to bounce (a critical attention request, which keeps bouncing until the app
+//! is activated) and badge-labelled with the number of channels holding unread
+//! mentions. The badge is cleared once those channels are read.
+//!
+//! The workspace only asks for the bounce when the ping is not already in
+//! front of the user: macOS ignores attention requests for a frontmost app, so
+//! a ping in the selected chat of a focused window is left to the chat and the
+//! badge.
 //!
 //! A user notification was considered first, but `UNUserNotificationCenter`
 //! requires a bundled `.app` with a bundle identifier, and `cargo run` is
@@ -40,6 +44,7 @@ fn ping_impl() {
     // CriticalRequest keeps bouncing until the user brings the app forward;
     // InformationalRequest bounces once, which is easy to miss.
     app.requestUserAttention(objc2_app_kit::NSRequestUserAttentionType::CriticalRequest);
+    debug::log(debug::Level::Info, "alert", "dock attention requested");
 }
 
 #[cfg(target_os = "macos")]
