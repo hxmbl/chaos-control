@@ -1004,7 +1004,7 @@ fn shown_body(store: &ChatStore, body: &Arc<str>) -> SharedString {
 /// Known mention targets for highlighting.
 fn known_mentions(store: &ChatStore) -> KnownMentions {
     let mut known = KnownMentions::new();
-    for member in store.mention_candidates() {
+    for member in store.highlight_members() {
         known.insert_member(
             member.handle.as_ref(),
             member.handle.as_ref(),

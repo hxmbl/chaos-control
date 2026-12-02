@@ -140,7 +140,7 @@ fn long_message_parts(store: &ChatStore, message: &Message) -> (SharedString, Kn
         Cow::Owned(shown) => SharedString::from(shown),
     };
     let mut known = KnownMentions::new();
-    for member in store.mention_candidates() {
+    for member in store.highlight_members() {
         known.insert_member(
             member.handle.as_ref(),
             member.handle.as_ref(),

@@ -466,6 +466,9 @@ pub struct CoreLink {
     pub confirm: Option<Confirm>,
     /// The human at this keyboard in the open project, if any.
     pub human: Option<MemberId>,
+    /// The local human's handle, so their own `@handle` is highlighted in
+    /// messages (STRM-685 follow-up). Suggestions stay agent-only.
+    pub human_handle: Option<Arc<str>>,
     pub agents: Vec<LinkedAgent>,
     /// The harnesses this run can start, for the model picker.
     pub harnesses: Vec<Harness>,
@@ -952,6 +955,7 @@ pub(crate) fn start_with_in(
         known_projects,
         confirm,
         human,
+        human_handle: Some(Arc::from(human_config.handle.as_str())),
         agents,
         harnesses,
         dormant,

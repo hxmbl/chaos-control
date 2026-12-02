@@ -2367,6 +2367,24 @@ impl ChatStore {
             .collect()
     }
 
+    /// Members whose `@handle` is highlighted in rendered messages and the
+    /// composer: linked agents plus the local human. The human is left out of
+    /// [`ChatStore::mention_candidates`] so the suggestion list never offers
+    /// people their own handle (STRM-685 follow-up).
+    pub fn highlight_members(&self) -> Vec<MentionCandidate> {
+        let mut members = self.mention_candidates();
+        if let Some(handle) = self.core.as_ref().and_then(|a| a.link.human_handle.clone())
+            && !members.iter().any(|m| m.handle == handle)
+        {
+            members.push(MentionCandidate {
+                name: handle.clone(),
+                handle,
+                nicknames: Vec::new(),
+            });
+        }
+        members
+    }
+
     /// Slash commands available to the composer. Populated by the application
     /// command registry/dispatcher (STRM-590); empty until wired.
     #[allow(dead_code)]
