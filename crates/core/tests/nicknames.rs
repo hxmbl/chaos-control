@@ -174,6 +174,59 @@ async fn a_clashing_nickname_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_humans_display_name_is_addressable_and_a_rename_replaces_it() {
+    let mut h = Harness::new().await;
+    // "Hx" differs from the handle "hx" only by case: already reachable.
+    assert!(h.core.nicknames(h.hx.id).await.unwrap().is_empty());
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+
+    // The profile display name becomes an alias, like a nickname.
+    let renamed = h.core.human("hx", "d2k", h.main).await.unwrap();
+    assert_eq!(renamed.id, h.hx.id);
+    assert_eq!(&*renamed.name, "d2k");
+    assert_eq!(names(h.core.nicknames(h.hx.id).await.unwrap()), vec!["d2k"]);
+
+    // An agent addressing the display name pings the human...
+    let ping = h
+        .core
+        .post(bot.id, h.main, "@d2k take a look", None)
+        .await
+        .unwrap();
+    assert_eq!(ping.mentions, vec![h.hx.id]);
+    // ...and the handle keeps working.
+    let ping = h.core.post(bot.id, h.main, "@hx too", None).await.unwrap();
+    assert_eq!(ping.mentions, vec![h.hx.id]);
+
+    // A name that isn't a mention token leaves no alias, and the old one goes.
+    h.core.human("hx", "D. K.", h.main).await.unwrap();
+    assert!(h.core.nicknames(h.hx.id).await.unwrap().is_empty());
+    let ping = h
+        .core
+        .post(bot.id, h.main, "@d2k gone?", None)
+        .await
+        .unwrap();
+    assert!(ping.mentions.is_empty(), "the old display name is gone too");
+    h.quiesce().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_display_name_that_is_taken_is_left_to_its_owner() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("claude", script(json!({"turns": []}))).await;
+
+    // Renaming the human to an agent's handle doesn't steal `@claude`.
+    h.core.human("hx", "claude", h.main).await.unwrap();
+    assert!(h.core.nicknames(h.hx.id).await.unwrap().is_empty());
+    let ping = h
+        .core
+        .post(h.hx.id, h.main, "@claude hi", None)
+        .await
+        .unwrap();
+    assert_eq!(ping.mentions, vec![bot.id]);
+    h.quiesce().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn everyone_words_cant_be_nicknames() {
     let mut h = Harness::new().await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;

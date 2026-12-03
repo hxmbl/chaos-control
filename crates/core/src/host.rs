@@ -1338,6 +1338,10 @@ impl Core {
     /// A human member, created if new, made a member of `channel`'s project
     /// and joined to `channel`. Calling this is the host granting that
     /// person the project (the person at the keyboard, for the app).
+    ///
+    /// The display name also reaches the member like a nickname (`@name`),
+    /// so people who read the name in the room can address them with it; the
+    /// handle keeps working either way (STRM-644 follow-up).
     pub async fn human(
         &self,
         handle: &str,
@@ -1346,6 +1350,7 @@ impl Core {
     ) -> Result<Member, String> {
         let (handle, name) = (handle.to_string(), name.to_string());
         self.with_engine(move |e, now| {
+            let previous_name = e.store().member_by_handle(&handle)?.map(|m| m.name);
             let m = e.ensure_member(MemberKind::Human, &handle, &name)?;
             let ch = e
                 .store()
@@ -1353,6 +1358,7 @@ impl Core {
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             e.join_project(&ch.project, m.id, now)?;
             e.join(channel, &m, now)?;
+            sync_human_nickname(e, &m, previous_name.as_deref(), now)?;
             Ok::<_, rusqlite::Error>(m)
         })
         .await?
@@ -2338,6 +2344,39 @@ struct Actor {
     tx: mpsc::UnboundedSender<Cmd>,
     events: mpsc::UnboundedSender<CoreEvent>,
     alive: bool,
+}
+
+/// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
+///
+/// The name is only an alias: `@handle` always works, and a name that isn't a
+/// mention token (spaces, `@everyone`) or is already someone else's handle or
+/// nickname is skipped rather than refused. A rename drops the old name's
+/// alias, since the human's nicknames all come from this path.
+fn sync_human_nickname(
+    engine: &Engine,
+    member: &Member,
+    previous_name: Option<&str>,
+    now: Millis,
+) -> rusqlite::Result<()> {
+    if let Some(previous) = previous_name
+        && !previous.eq_ignore_ascii_case(&member.name)
+        && let Ok(previous) = crate::policy::check_nickname(previous)
+        && !previous.eq_ignore_ascii_case(&member.handle)
+    {
+        engine.store().remove_nickname(member.id, &previous)?;
+    }
+    let Ok(nickname) = crate::policy::check_nickname(&member.name) else {
+        return Ok(());
+    };
+    // A name that differs from the handle only by case is already reachable
+    // through the case-insensitive handle match.
+    if nickname.eq_ignore_ascii_case(&member.handle) {
+        return Ok(());
+    }
+    if engine.store().mention_owner(&nickname)?.is_none() {
+        engine.store().add_nickname(member.id, &nickname, now)?;
+    }
+    Ok(())
 }
 
 impl Actor {

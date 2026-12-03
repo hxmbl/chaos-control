@@ -136,7 +136,13 @@ handles first, then nicknames).
   `me.nicknames` and each member's `nicknames` (omitted when none). A
   nickname added mid-session shows in `chat_context` at once and in the
   orientation of the next session.
-- Out of scope here: nicknames that adapt on their own (STRM-561).
+- **The human's display name** is kept as a nickname by `Core::human`: a
+  rename adds the new name and drops the old one, so `@d2k` reaches the
+  person at the keyboard as well as their handle. Names that aren't mention
+  tokens, or already belong to someone else's handle or nickname, are
+  skipped; `@handle` always works. The app highlights and refreshes this
+  alias like any other nickname.
+- Out of scope here: nicknames that adapt on their own for agents (STRM-561).
 
 ## ACP version negotiation
 

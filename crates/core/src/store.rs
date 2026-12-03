@@ -1292,6 +1292,9 @@ impl Store {
     pub fn member(&self, id: MemberId) -> Result<Option<Member>> {
         member_db(&self.core, id)
     }
+    pub fn member_by_handle(&self, handle: &str) -> Result<Option<Member>> {
+        member_by_handle_db(&self.core, handle)
+    }
     pub fn project(&self, id: &ProjectId) -> Result<Option<Project>> {
         project_row(&self.core, id)
     }

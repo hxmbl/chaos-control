@@ -754,13 +754,19 @@ impl ChatStore {
         };
         let core = attached.link.core.clone();
         let shown = shown.to_string();
-        cx.spawn(async move |_, _| {
-            if let Err(error) = core.human(&handle, &shown, main).await {
-                crate::debug::log(
+        cx.spawn(async move |this, cx| {
+            match core.human(&handle, &shown, main).await {
+                // Core keeps the display name as a nickname so `@name`
+                // reaches the human; refresh the cache the chat highlights
+                // mentions from (STRM-644 follow-up).
+                Ok(_) => {
+                    this.update(cx, |store, cx| store.load_nicknames(cx)).ok();
+                }
+                Err(error) => crate::debug::log(
                     crate::debug::Level::Error,
                     "profile",
                     format!("could not rename the human member: {error}"),
-                );
+                ),
             }
         })
         .detach();
@@ -2230,7 +2236,14 @@ impl ChatStore {
             return;
         };
         let core = attached.link.core.clone();
-        let members: Vec<ct::MemberId> = attached.link.agents.iter().map(|a| a.member).collect();
+        let mut members: Vec<ct::MemberId> =
+            attached.link.agents.iter().map(|a| a.member).collect();
+        // The human's display name is a nickname too, for highlighting.
+        if let Some(human) = attached.link.human
+            && !members.contains(&human)
+        {
+            members.push(human);
+        }
         cx.spawn(async move |this, cx| {
             let mut all = HashMap::new();
             for m in members {
@@ -2410,13 +2423,20 @@ impl ChatStore {
     /// people their own handle (STRM-685 follow-up).
     pub fn highlight_members(&self) -> Vec<MentionCandidate> {
         let mut members = self.mention_candidates();
-        if let Some(handle) = self.core.as_ref().and_then(|a| a.link.human_handle.clone())
+        if let Some(attached) = &self.core
+            && let Some(handle) = attached.link.human_handle.clone()
             && !members.iter().any(|m| m.handle == handle)
         {
             members.push(MentionCandidate {
                 name: handle.clone(),
                 handle,
-                nicknames: Vec::new(),
+                // The display name is a nickname in core, so `@name` is
+                // highlighted like `@handle` (STRM-644 follow-up).
+                nicknames: attached
+                    .link
+                    .human
+                    .and_then(|id| attached.nicknames.get(&id).cloned())
+                    .unwrap_or_default(),
             });
         }
         members
