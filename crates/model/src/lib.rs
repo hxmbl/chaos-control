@@ -237,6 +237,8 @@ impl Stance {
 #[derive(Clone, Debug)]
 pub struct Workspace {
     pub project: Project,
+    /// The local human's display name, used where their messages are named.
+    pub human_name: Arc<str>,
     /// Every project the picker lists, the current one included.
     pub projects: Vec<ProjectEntry>,
     pub channels: Vec<Channel>,

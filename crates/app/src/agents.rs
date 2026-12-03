@@ -96,7 +96,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
-    agents_file,
+    agents_file, profile,
     project::{self, Confirm, FileState, Known, Plan, Target},
     recents,
 };
@@ -469,6 +469,12 @@ pub struct CoreLink {
     /// The local human's handle, so their own `@handle` is highlighted in
     /// messages (STRM-685 follow-up). Suggestions stay agent-only.
     pub human_handle: Option<Arc<str>>,
+    /// The local human's display name: their profile name when set, else the
+    /// name from agents.json. Used wherever their messages are named.
+    pub human_name: Arc<str>,
+    /// The name from agents.json, kept so clearing the profile name has
+    /// something to fall back to.
+    pub human_name_fallback: Arc<str>,
     pub agents: Vec<LinkedAgent>,
     /// The harnesses this run can start, for the model picker.
     pub harnesses: Vec<Harness>,
@@ -767,6 +773,19 @@ pub(crate) fn start_with_in(
         agents: plain_agents,
         ..
     } = config;
+    // The profile is the human's identity (STRM-644); agents.json is the
+    // fallback for people who never set a name.
+    let configured_name: Arc<str> = Arc::from(human_config.name.as_str());
+    let profile_name = profile::load(&data).name.trim().to_string();
+    let human_name: Arc<str> = if profile_name.is_empty() {
+        configured_name.clone()
+    } else {
+        Arc::from(profile_name.as_str())
+    };
+    let human_config = HumanConfig {
+        handle: human_config.handle,
+        name: human_name.to_string(),
+    };
     // Started on its own so a refusal keeps its type (see `start`).
     let (core, events) = runtime.block_on(Core::start(host, Arc::new(SystemClock)))?;
     let (core, events, open, known_projects, confirm, human, agents, dormant) =
@@ -956,6 +975,8 @@ pub(crate) fn start_with_in(
         confirm,
         human,
         human_handle: Some(Arc::from(human_config.handle.as_str())),
+        human_name,
+        human_name_fallback: configured_name,
         agents,
         harnesses,
         dormant,

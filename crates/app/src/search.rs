@@ -342,7 +342,7 @@ impl Search {
                     .channel(*channel)
                     .map_or("unknown".into(), |c| c.name.clone());
                 let who = match author {
-                    Author::Human => "Hx".into(),
+                    Author::Human => ws.human_name.clone(),
                     Author::System => "Chaos Control".into(),
                     Author::Agent(id) => ws
                         .agent(*id)

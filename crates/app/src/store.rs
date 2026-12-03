@@ -728,6 +728,44 @@ impl ChatStore {
         &self.workspace
     }
 
+    /// Applies a display name from the profile editor. The room names the
+    /// human with it immediately, and core renames the human member so agents
+    /// see the same name. An empty name falls back to agents.json.
+    pub fn set_human_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref() else {
+            return;
+        };
+        let name = name.trim();
+        let shown: Arc<str> = if name.is_empty() {
+            attached.link.human_name_fallback.clone()
+        } else {
+            Arc::from(name)
+        };
+        if self.workspace.human_name == shown {
+            return;
+        }
+        self.workspace.human_name = shown.clone();
+        cx.notify();
+        let (Some(handle), Some(main)) = (
+            attached.link.human_handle.clone(),
+            attached.link.open.as_ref().map(|open| open.main.id),
+        ) else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        let shown = shown.to_string();
+        cx.spawn(async move |_, _| {
+            if let Err(error) = core.human(&handle, &shown, main).await {
+                crate::debug::log(
+                    crate::debug::Level::Error,
+                    "profile",
+                    format!("could not rename the human member: {error}"),
+                );
+            }
+        })
+        .detach();
+    }
+
     /// Recent approvals that blocked an operation, newest first (STRM-612).
     pub fn approval_notices(&self) -> &[ApprovalNotice] {
         &self.approval_notices
@@ -1554,6 +1592,7 @@ impl ChatStore {
     /// events flow in from here on. If no project is open, core runs without
     /// an active project attached.
     pub fn attach_core(&mut self, mut link: CoreLink, cx: &mut Context<Self>) {
+        self.workspace.human_name = link.human_name.clone();
         if link.open.is_none() {
             // Core running with no project opened: keep project list visible.
             self.workspace.agents.clear();
@@ -3629,6 +3668,7 @@ mod tests {
                 emoji: Arc::from("🧪"),
                 path: None,
             },
+            human_name: Arc::from("Hx"),
             projects: Vec::new(),
             channels: vec![model::Channel {
                 id: Id(1),
@@ -3691,6 +3731,7 @@ mod tests {
                 emoji: Arc::from("🧪"),
                 path: None,
             },
+            human_name: Arc::from("Hx"),
             projects: Vec::new(),
             channels: vec![model::Channel {
                 id: Id(1),
@@ -3763,6 +3804,7 @@ mod tests {
                 emoji: Arc::from("🧪"),
                 path: None,
             },
+            human_name: Arc::from("Hx"),
             projects: Vec::new(),
             channels: vec![model::Channel {
                 id: Id(1),
@@ -3977,6 +4019,7 @@ mod apply_core_event_tests {
                 emoji: Arc::from("🧪"),
                 path: None,
             },
+            human_name: Arc::from("Hx"),
             projects: Vec::new(),
             channels: vec![model::Channel {
                 id: app_channel,

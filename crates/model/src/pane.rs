@@ -366,7 +366,7 @@ impl PaneContent {
 /// Display name for a message author.
 pub fn author_name(ws: &Workspace, author: Author) -> Arc<str> {
     match author {
-        Author::Human => Arc::from("Hx"),
+        Author::Human => ws.human_name.clone(),
         Author::System => Arc::from("Chaos Control"),
         Author::Agent(id) => ws
             .agent(id)
@@ -396,6 +396,13 @@ mod tests {
             reply_to: None,
             stance: None,
         }
+    }
+
+    #[test]
+    fn human_messages_use_the_workspace_display_name() {
+        let mut ws = sample();
+        ws.human_name = Arc::from("Hex");
+        assert_eq!(&*author_name(&ws, Author::Human), "Hex");
     }
 
     #[test]

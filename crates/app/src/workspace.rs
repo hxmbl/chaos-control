@@ -538,6 +538,9 @@ impl Workspace {
                 .into(),
             self.profile.clone(),
         );
+        let name = self.profile.name.clone();
+        self.store
+            .update(cx, |store, cx| store.set_human_name(&name, cx));
         cx.notify();
     }
 

@@ -58,6 +58,7 @@ pub fn sample() -> Workspace {
             emoji: s("⭐"),
             path: Some(s("~/Projects/starpoint")),
         },
+        human_name: s("Hx"),
         projects: vec![ProjectEntry {
             name: s("Starpoint"),
             path: Some(s("~/Projects/starpoint")),

@@ -346,14 +346,17 @@ impl Conversation {
                     ),
                     None => (div().into_any_element(), model::PREVIOUS_AGENT.into()),
                 },
-                Author::Human => (
-                    div()
-                        .type_style(text::CAPTION)
-                        .font_weight(text::SEMIBOLD)
-                        .child("Hx")
-                        .into_any_element(),
-                    "Hx".into(),
-                ),
+                Author::Human => {
+                    let human = pane::author_name(store.workspace(), Author::Human);
+                    (
+                        div()
+                            .type_style(text::CAPTION)
+                            .font_weight(text::SEMIBOLD)
+                            .child(SharedString::from(human.clone()))
+                            .into_any_element(),
+                        SharedString::from(human),
+                    )
+                }
                 Author::System => (
                     div()
                         .type_style(text::CAPTION)
