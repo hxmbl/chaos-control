@@ -331,25 +331,6 @@ impl ParsedMarkdown {
 /// correctly without re-parsing.
 type MentionInfoFn<'a> = Option<&'a dyn Fn(&str) -> Option<SharedString>>;
 
-pub fn render_message_markdown(
-    source: &str,
-    known: &KnownMentions,
-    text_color: Hsla,
-    base_style: &gpui::TextStyle,
-    theme: &ui::Theme,
-    context_key: &str,
-) -> AnyElement {
-    render_message_markdown_with_mentions(
-        source,
-        known,
-        None,
-        text_color,
-        base_style,
-        theme,
-        context_key,
-    )
-}
-
 pub fn render_parsed_markdown_with_mentions(
     parsed: &ParsedMarkdown,
     known: &KnownMentions,
@@ -1632,9 +1613,10 @@ mod tests {
     fn render_ok(source: &str) {
         let theme = ui::Theme::light();
         let known = KnownMentions::new();
-        let _ = render_message_markdown(
+        let _ = render_message_markdown_with_mentions(
             source,
             &known,
+            None,
             theme.ink_soft,
             &base_style(),
             &theme,
@@ -1700,17 +1682,19 @@ mod tests {
         // path; the parse is the part that stays cached across frames.
         let theme = ui::Theme::light();
         let known = KnownMentions::new();
-        let _ = render_parsed_markdown(
+        let _ = render_parsed_markdown_with_mentions(
             &parsed,
             &known,
+            None,
             theme.ink_soft,
             &base_style(),
             &theme,
             "cached",
         );
-        let _ = render_message_markdown(
+        let _ = render_message_markdown_with_mentions(
             &source,
             &known,
+            None,
             theme.ink_soft,
             &base_style(),
             &theme,
@@ -1769,9 +1753,10 @@ mod tests {
                 std::hint::black_box(ParsedMarkdown::parse(&source));
             });
             let fresh = best_of(3, iterations, || {
-                std::hint::black_box(render_message_markdown(
+                std::hint::black_box(render_message_markdown_with_mentions(
                     &source,
                     &known,
+                    None,
                     theme.ink_soft,
                     &style,
                     &theme,
@@ -1779,9 +1764,10 @@ mod tests {
                 ));
             });
             let cached = best_of(3, iterations, || {
-                std::hint::black_box(render_parsed_markdown(
+                std::hint::black_box(render_parsed_markdown_with_mentions(
                     &parsed,
                     &known,
+                    None,
                     theme.ink_soft,
                     &style,
                     &theme,
