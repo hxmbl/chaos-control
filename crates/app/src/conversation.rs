@@ -17,7 +17,7 @@ use gpui::{
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point, SharedString,
     Subscription, WeakEntity, Window, anchored, deferred, div, list, prelude::*, px,
 };
-use model::{Author, Id, Message, PaneContent, ReplyRef, mentions, pane};
+use model::{Author, Id, Message, PaneContent, ReplyRef, pane};
 use ui::{
     ActiveTheme, Elevation, Ellipsis, IconName, Tooltip, TypeStyleExt, brand_icon, icon,
     tokens::{icon as icons, radius, size, space, text},
@@ -529,6 +529,8 @@ impl Conversation {
                             })
                             .when_some(message.reply_to.as_ref(), |d, reply| {
                                 let store = self.store.read(cx);
+                                let quote =
+                                    SharedString::from(store.shown_text(&reply.quote).into_owned());
                                 d.child(
                                     div()
                                         .flex()
@@ -547,12 +549,7 @@ impl Conversation {
                                                 reply.author,
                                             )),
                                         ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .ellipsis()
-                                                .child(truncated(reply.quote.clone())),
-                                        ),
+                                        .child(div().flex_1().ellipsis().child(truncated(quote))),
                                 )
                             })
                             .child(body)
@@ -1064,9 +1061,7 @@ impl Render for Conversation {
 
 /// A message's text as the chat draws it.
 fn shown_body(store: &ChatStore, body: &Arc<str>) -> SharedString {
-    match mentions::rewrite_former_mentions(body, |token| {
-        store.is_former_project_agent_mention(token)
-    }) {
+    match store.shown_text(body) {
         Cow::Borrowed(_) => SharedString::from(body.clone()),
         Cow::Owned(shown) => SharedString::from(shown),
     }

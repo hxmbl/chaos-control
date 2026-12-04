@@ -350,11 +350,8 @@ impl Search {
                 };
                 let minutes = sent_at / 60;
                 let time = format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60);
-                (
-                    format!("{who} in #{channel}").into(),
-                    time.into(),
-                    SharedString::from(snippet.clone()),
-                )
+                let snippet = SharedString::from(store.shown_text(snippet).into_owned());
+                (format!("{who} in #{channel}").into(), time.into(), snippet)
             }
         }
     }
