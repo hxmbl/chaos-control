@@ -7,7 +7,6 @@
 //! without touching the heights already measured.
 
 use std::{
-    borrow::Cow,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -389,11 +388,14 @@ impl Conversation {
         let this = self.this.clone();
         let this_right = self.this.clone();
         let body: AnyElement = if is_long {
-            self.render_collapsed_with(ix, &message, &display, &known, &t, window)
+            self.render_collapsed_with(ix, &message, &display, &known, &t, window, cx)
         } else {
-            crate::markdown::render_message_markdown(
+            let store = self.store.read(cx);
+            let mention_info = |id: &str| store.mention_info(id);
+            crate::markdown::render_message_markdown_with_mentions(
                 display.as_ref(),
                 &known,
+                Some(&mention_info),
                 t.ink_soft,
                 &window.text_style(),
                 &t,
@@ -842,6 +844,7 @@ impl Conversation {
 
     /// A long message's first lines, ending in "…", with "Open" to read it in
     /// full in the pane (see `model::pane::is_long` for the threshold).
+    #[allow(clippy::too_many_arguments)]
     fn render_collapsed_with(
         &self,
         ix: usize,
@@ -850,11 +853,15 @@ impl Conversation {
         known: &KnownMentions,
         t: &ui::Theme,
         window: &mut Window,
+        cx: &App,
     ) -> AnyElement {
         let preview = pane::preview(display.as_ref());
-        let preview_md = crate::markdown::render_message_markdown(
+        let store = self.store.read(cx);
+        let mention_info = |id: &str| store.mention_info(id);
+        let preview_md = crate::markdown::render_message_markdown_with_mentions(
             &preview,
             known,
+            Some(&mention_info),
             t.ink_soft,
             &window.text_style(),
             t,
@@ -1061,9 +1068,9 @@ impl Render for Conversation {
 
 /// A message's text as the chat draws it.
 fn shown_body(store: &ChatStore, body: &Arc<str>) -> SharedString {
-    match store.shown_text(body) {
-        Cow::Borrowed(_) => SharedString::from(body.clone()),
-        Cow::Owned(shown) => SharedString::from(shown),
+    match store.shown_text(body.as_ref()) {
+        std::borrow::Cow::Borrowed(_) => SharedString::from(body.clone()),
+        std::borrow::Cow::Owned(shown) => SharedString::from(shown),
     }
 }
 

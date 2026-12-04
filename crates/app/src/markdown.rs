@@ -275,9 +275,10 @@ fn is_safe_link_dest(dest: &str) -> bool {
     false
 }
 
-pub fn render_message_markdown(
+pub fn render_message_markdown_with_mentions(
     source: &str,
     known: &KnownMentions,
+    mention_info: MentionInfoFn<'_>,
     text_color: Hsla,
     base_style: &gpui::TextStyle,
     theme: &ui::Theme,
@@ -290,7 +291,14 @@ pub fn render_message_markdown(
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_TASKLISTS);
     let parser = Parser::new_ext(source, opts);
-    let mut renderer = Renderer::new(known, text_color, theme, base_style, context_key);
+    let mut renderer = Renderer::new(
+        known,
+        mention_info,
+        text_color,
+        theme,
+        base_style,
+        context_key,
+    );
     renderer.run(parser);
     renderer.finish().into_any_element()
 }
@@ -321,15 +329,25 @@ impl ParsedMarkdown {
 /// Builds elements from an already parsed message. Theme and text style are
 /// read here (not baked into [`ParsedMarkdown`]), so a theme change renders
 /// correctly without re-parsing.
-pub fn render_parsed_markdown(
+type MentionInfoFn<'a> = Option<&'a dyn Fn(&str) -> Option<SharedString>>;
+
+pub fn render_parsed_markdown_with_mentions(
     parsed: &ParsedMarkdown,
     known: &KnownMentions,
+    mention_info: MentionInfoFn<'_>,
     text_color: Hsla,
     base_style: &gpui::TextStyle,
     theme: &ui::Theme,
     context_key: &str,
 ) -> AnyElement {
-    let mut renderer = Renderer::new(known, text_color, theme, base_style, context_key);
+    let mut renderer = Renderer::new(
+        known,
+        mention_info,
+        text_color,
+        theme,
+        base_style,
+        context_key,
+    );
     renderer.run_ref(&parsed.events);
     renderer.finish().into_any_element()
 }
@@ -344,6 +362,7 @@ type ListStack = Vec<(ListState, Vec<(Option<String>, Vec<AnyElement>)>)>;
 
 struct Renderer<'a> {
     known: &'a KnownMentions,
+    mention_info: MentionInfoFn<'a>,
     text_color: Hsla,
     theme: &'a ui::Theme,
     base_style: &'a gpui::TextStyle,
@@ -375,6 +394,7 @@ struct Renderer<'a> {
 impl<'a> Renderer<'a> {
     fn new(
         known: &'a KnownMentions,
+        mention_info: MentionInfoFn<'a>,
         text_color: Hsla,
         theme: &'a ui::Theme,
         base_style: &'a gpui::TextStyle,
@@ -382,6 +402,7 @@ impl<'a> Renderer<'a> {
     ) -> Self {
         Self {
             known,
+            mention_info,
             text_color,
             theme,
             base_style,
@@ -488,11 +509,24 @@ impl<'a> Renderer<'a> {
         if full.is_empty() {
             return div().into_any_element();
         }
-        let mention_spans =
-            mention_highlight::mention_highlights(&full, self.known, self.theme.appearance);
+        let mention_hits = mention_highlight::find_mentions(&full, self.known);
+        let mention_spans: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = mention_hits
+            .iter()
+            .map(|m| {
+                let color = mention_highlight::mention_color(&m.identity, self.theme.appearance);
+                (
+                    m.range.clone(),
+                    gpui::HighlightStyle {
+                        color: Some(color),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
         let base_style = self.base_style;
-        // If no links, render as single StyledText for proper text flow.
         let has_links = spans.iter().any(|s| s.style.is_link());
+        let has_hover_mentions = self.mention_info.is_some() && !mention_hits.is_empty();
         let mut container = div().w_full().min_w_0().text_color(self.text_color);
         if let Some(level) = heading {
             let (ts, weight, color) = match level {
@@ -506,7 +540,7 @@ impl<'a> Renderer<'a> {
                 .font_weight(weight)
                 .text_color(color);
         }
-        if !has_links {
+        if !has_links && !has_hover_mentions {
             let mut runs: Vec<TextRun> = Vec::new();
             let mut offset = 0usize;
             for span in &spans {
@@ -530,44 +564,77 @@ impl<'a> Renderer<'a> {
                 .into_any_element();
         }
 
-        // With links: render segments so links can have tooltips.
+        // Segmented path: links and/or hoverable mentions need their own elements.
         container = container.flex().flex_wrap().items_baseline();
         let mut offset = 0usize;
         let mut link_idx = 0usize;
         for span in &spans {
             let start = offset;
             let end = offset + span.text.len();
-            let seg_text = &full[start..end];
-            if seg_text.is_empty() {
+            if start >= end {
                 offset = end;
                 continue;
             }
-            let mut runs: Vec<TextRun> = Vec::new();
-            self.push_styled_runs(
-                &full,
-                base_style,
-                start,
-                end,
-                span.style.clone(),
-                &mention_spans,
-                &mut runs,
-            );
-            let styled = StyledText::new(SharedString::from(seg_text.to_string())).with_runs(runs);
-            if let Some(dest) = &span.style.link_dest {
-                let is_safe = is_safe_link_dest(dest);
-                let id = ElementId::Name(format!("md-link-{start}-{link_idx}").into());
-                link_idx += 1;
-                let tip = dest.clone();
-                let mut link_el = div().id(id).tooltip(Tooltip::text(tip));
-                if is_safe {
-                    let url = dest.clone();
-                    link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
-                        cx.open_url(&url);
-                    });
+            // Split this span by mention boundaries so mentions can be hover targets.
+            let mut cuts = vec![start, end];
+            for m in &mention_hits {
+                if m.range.end <= start || m.range.start >= end {
+                    continue;
                 }
-                container = container.child(link_el.child(styled));
-            } else {
-                container = container.child(div().whitespace_normal().child(styled));
+                cuts.push(m.range.start.max(start));
+                cuts.push(m.range.end.min(end));
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                let a = w[0];
+                let b = w[1];
+                if a >= b || !full.is_char_boundary(a) || !full.is_char_boundary(b) {
+                    continue;
+                }
+                let seg_text = &full[a..b];
+                let mut runs: Vec<TextRun> = Vec::new();
+                self.push_styled_runs(
+                    &full,
+                    base_style,
+                    a,
+                    b,
+                    span.style.clone(),
+                    &mention_spans,
+                    &mut runs,
+                );
+                let styled =
+                    StyledText::new(SharedString::from(seg_text.to_string())).with_runs(runs);
+                if let Some(dest) = &span.style.link_dest {
+                    let is_safe = is_safe_link_dest(dest);
+                    let id = ElementId::Name(format!("md-link-{a}-{link_idx}").into());
+                    link_idx += 1;
+                    let tip = dest.clone();
+                    let mut link_el = div().id(id).tooltip(Tooltip::text(tip));
+                    if is_safe {
+                        let url = dest.clone();
+                        link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
+                            cx.open_url(&url);
+                        });
+                    }
+                    container = container.child(link_el.child(styled));
+                } else if let Some(hit) = mention_hits
+                    .iter()
+                    .find(|m| m.range.start == a && m.range.end == b)
+                {
+                    if let Some(info) = self.mention_info.as_ref().and_then(|f| f(&hit.identity)) {
+                        let id = ElementId::Name(
+                            format!("md-mention-{a}-{}-{}", hit.identity, link_idx).into(),
+                        );
+                        link_idx += 1;
+                        let mention_el = div().id(id).tooltip(Tooltip::text(info)).child(styled);
+                        container = container.child(mention_el);
+                    } else {
+                        container = container.child(div().whitespace_normal().child(styled));
+                    }
+                } else {
+                    container = container.child(div().whitespace_normal().child(styled));
+                }
             }
             offset = end;
         }
@@ -1546,9 +1613,10 @@ mod tests {
     fn render_ok(source: &str) {
         let theme = ui::Theme::light();
         let known = KnownMentions::new();
-        let _ = render_message_markdown(
+        let _ = render_message_markdown_with_mentions(
             source,
             &known,
+            None,
             theme.ink_soft,
             &base_style(),
             &theme,
@@ -1614,17 +1682,19 @@ mod tests {
         // path; the parse is the part that stays cached across frames.
         let theme = ui::Theme::light();
         let known = KnownMentions::new();
-        let _ = render_parsed_markdown(
+        let _ = render_parsed_markdown_with_mentions(
             &parsed,
             &known,
+            None,
             theme.ink_soft,
             &base_style(),
             &theme,
             "cached",
         );
-        let _ = render_message_markdown(
+        let _ = render_message_markdown_with_mentions(
             &source,
             &known,
+            None,
             theme.ink_soft,
             &base_style(),
             &theme,
@@ -1683,9 +1753,10 @@ mod tests {
                 std::hint::black_box(ParsedMarkdown::parse(&source));
             });
             let fresh = best_of(3, iterations, || {
-                std::hint::black_box(render_message_markdown(
+                std::hint::black_box(render_message_markdown_with_mentions(
                     &source,
                     &known,
+                    None,
                     theme.ink_soft,
                     &style,
                     &theme,
@@ -1693,9 +1764,10 @@ mod tests {
                 ));
             });
             let cached = best_of(3, iterations, || {
-                std::hint::black_box(render_parsed_markdown(
+                std::hint::black_box(render_parsed_markdown_with_mentions(
                     &parsed,
                     &known,
+                    None,
                     theme.ink_soft,
                     &style,
                     &theme,

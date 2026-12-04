@@ -241,6 +241,8 @@ pub struct ChatStore {
     approval_notices: Vec<ApprovalNotice>,
     /// Per-chat working-tree baselines, parallel to `logs` (STRM-762).
     baselines: HashMap<Id, ChatBaseline>,
+    /// Previous display names of the local human for display-only mention rewrite.
+    human_former_names: Vec<Arc<str>>,
     /// Every project with its chats, for the cross-project sidebar (STRM-737).
     chat_catalog: Vec<model::ChatProject>,
     /// Increments per catalogue request, so a slow answer cannot overwrite a
@@ -310,6 +312,9 @@ struct Attached {
     /// `@previous-agent` (STRM-561). An agent that was never in this project
     /// isn't in it: its mention stays as typed and reaches nobody.
     former_tokens: Vec<(ct::MemberId, Arc<str>)>,
+    /// Previous display names of the local human, so old @name mentions
+    /// render as the current name (display-only, STRM-561).
+    human_former_names: Vec<Arc<str>>,
     /// The project's `ping_answer_reactions` as core stores it (`None`: the
     /// default), and the last error from saving it.
     ping_answers: Option<Vec<String>>,
@@ -720,6 +725,7 @@ impl ChatStore {
             no_project_core: None,
             approval_notices: Vec::new(),
             baselines: HashMap::new(),
+            human_former_names: Vec::new(),
             chat_catalog: Vec::new(),
             chat_catalog_seq: 0,
         }
@@ -1822,6 +1828,7 @@ impl ChatStore {
             failed_at: HashMap::new(),
             agent_ids: HashSet::new(),
             former_tokens: Vec::new(),
+            human_former_names: Vec::new(),
             ping_answers: None,
             ping_answers_error: None,
             member_ping_answers: HashMap::new(),
@@ -2369,13 +2376,126 @@ impl ChatStore {
         )
     }
 
+    /// Previous human display names used for display-only mention rewriting.
+    pub fn set_human_former_names(&mut self, names: Vec<String>) {
+        self.human_former_names = names
+            .into_iter()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .map(Arc::from)
+            .collect();
+        if let Some(attached) = &mut self.core {
+            attached.human_former_names = self.human_former_names.clone();
+        }
+    }
+
+    /// Hover card info for a mention identity (lowercased handle).
+    pub fn mention_info(&self, identity: &str) -> Option<gpui::SharedString> {
+        let id = identity.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return None;
+        }
+        let Some(attached) = &self.core else {
+            return None;
+        };
+        if let Some(agent) = attached
+            .link
+            .agents
+            .iter()
+            .find(|a| a.handle.eq_ignore_ascii_case(&id))
+        {
+            let mut lines: Vec<String> = Vec::new();
+            lines.push(format!("@{}", agent.handle));
+            lines.push(agent.name.to_string());
+            if let Some(h) = &agent.harness {
+                lines.push(format!("Harness: {}", h));
+            }
+            if let Some(hid) = &agent.harness_id {
+                lines.push(format!("Provider: {}", hid));
+            }
+            if let Some(model) = &agent.model {
+                lines.push(format!("Model: {}", model));
+            }
+
+            return Some(gpui::SharedString::from(lines.join("\n")));
+        }
+        if let Some(handle) = attached.link.human_handle.as_ref()
+            && handle.eq_ignore_ascii_case(&id)
+        {
+            let mut lines = vec![
+                format!("@{}", handle),
+                self.workspace.human_name.to_string(),
+            ];
+            lines.push("Human".to_string());
+            return Some(gpui::SharedString::from(lines.join("\n")));
+        }
+        None
+    }
+
     /// Text as the chat draws it, with mentions of agents removed from this
-    /// project rewritten to `@previous-agent` (STRM-561). The stored text is
-    /// untouched, so copy and reply still use what was typed.
+    /// project rewritten to `@previous-agent` and old human display-name
+    /// mentions rewritten to the current name (display-only, STRM-561).
+    /// The stored text is untouched, so copy and reply still use what was typed.
     pub fn shown_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        model::mentions::rewrite_former_mentions(text, |token| {
+        let after_agents = model::mentions::rewrite_former_mentions(text, |token| {
             self.is_former_project_agent_mention(token)
-        })
+        });
+        self.rewrite_human_former_mentions(after_agents)
+    }
+
+    fn rewrite_human_former_mentions<'a>(&self, text: Cow<'a, str>) -> Cow<'a, str> {
+        if self.human_former_names.is_empty() {
+            return text;
+        }
+        let current = self.workspace.human_name.trim();
+        let replacement = if current.is_empty() { "You" } else { current };
+        let src = text.as_ref();
+        let mut out = String::with_capacity(src.len());
+        let mut changed = false;
+        let mut prev: Option<char> = None;
+        let mut chars = src.char_indices().peekable();
+        let mut last = 0usize;
+        while let Some((at, c)) = chars.next() {
+            let starts = c == '@' && !prev.is_some_and(|p| p.is_alphanumeric() || p == '_');
+            prev = Some(c);
+            if !starts {
+                continue;
+            }
+            let start = at + c.len_utf8();
+            let mut end = start;
+            while let Some(&(i, d)) = chars.peek() {
+                if d.is_alphanumeric() || matches!(d, '_' | '-' | '.') {
+                    end = i + d.len_utf8();
+                    prev = Some(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let raw = &src[start..end];
+            let token = raw.trim_end_matches('.');
+            if token.is_empty() {
+                continue;
+            }
+            let matched = self
+                .human_former_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(token));
+            if !matched {
+                continue;
+            }
+            out.push_str(&src[last..at]);
+            out.push('@');
+            out.push_str(replacement);
+            out.push_str(&raw[token.len()..]);
+            last = end;
+            changed = true;
+        }
+        if !changed {
+            return text;
+        }
+        out.push_str(&src[last..]);
+        Cow::Owned(out)
     }
 
     /// Every linked agent's nicknames, for Settings. `None` without core.
@@ -4967,6 +5087,7 @@ mod apply_core_event_tests {
             failed_at: HashMap::new(),
             agent_ids: HashSet::new(),
             former_tokens: Vec::new(),
+            human_former_names: Vec::new(),
             ping_answers: None,
             ping_answers_error: None,
             member_ping_answers: HashMap::new(),

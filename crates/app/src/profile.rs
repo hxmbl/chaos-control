@@ -18,12 +18,44 @@ pub struct Profile {
     /// Display name shown in chat/mentions/UI. Empty means not set.
     #[serde(default)]
     pub name: String,
+    /// Previous display names this human used. Kept so old @mentions in
+    /// messages can render as the current name (display-only, STRM-561).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_names: Vec<String>,
 }
 
 impl Profile {
     pub fn display_name(&self) -> &str {
         let name = self.name.trim();
         if name.is_empty() { "You" } else { name }
+    }
+
+    /// Records a rename, keeping the old name as a display alias.
+    pub fn rename(&mut self, new_name: String) {
+        let old = self.name.trim().to_string();
+        let new_name = new_name.trim().to_string();
+        if old == new_name {
+            self.name = new_name;
+            return;
+        }
+        if !old.is_empty()
+            && !old.eq_ignore_ascii_case(&new_name)
+            && !self
+                .previous_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&old))
+        {
+            self.previous_names.push(old);
+        }
+        // The new name is current, not "previous".
+        self.previous_names
+            .retain(|n| !n.eq_ignore_ascii_case(&new_name));
+        self.name = new_name;
+    }
+
+    /// Previous display names that should render as the current name.
+    pub fn former_names(&self) -> &[String] {
+        &self.previous_names
     }
 
     pub fn monogram(&self) -> String {

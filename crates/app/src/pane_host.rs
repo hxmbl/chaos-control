@@ -7,7 +7,6 @@
 //! (the close dot, Escape, a click outside) hands the keyboard back to
 //! whatever had it before the pane opened, while the pane fades out.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,9 +15,7 @@ use gpui::{
     AnyElement, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Pixels, SharedString,
     Subscription, Task, Window, div, prelude::*, px,
 };
-use model::{
-    Author, Brand, Message, PaneActionKind, PaneContent, ReplyRef, mentions, pane::author_name,
-};
+use model::{Author, Brand, Message, PaneActionKind, PaneContent, ReplyRef, pane::author_name};
 use ui::{
     ActiveTheme, IconName, Pane, PaneState, QuickAction, TextInput, TextInputEvent, TypeStyleExt,
     brand_icon, icon, switch,
@@ -133,11 +130,9 @@ struct MarkdownCache {
 }
 
 fn long_message_parts(store: &ChatStore, message: &Message) -> (SharedString, KnownMentions) {
-    let display = match mentions::rewrite_former_mentions(&message.body, |token| {
-        store.is_former_project_agent_mention(token)
-    }) {
-        Cow::Borrowed(_) => SharedString::from(message.body.clone()),
-        Cow::Owned(shown) => SharedString::from(shown),
+    let display = match store.shown_text(message.body.as_ref()) {
+        std::borrow::Cow::Borrowed(_) => SharedString::from(message.body.clone()),
+        std::borrow::Cow::Owned(s) => SharedString::from(s),
     };
     let mut known = KnownMentions::new();
     for member in store.highlight_members() {
@@ -445,9 +440,12 @@ impl PaneHost {
                     PANE_MARKDOWN_PARSES.fetch_add(1, Ordering::Relaxed);
                 }
                 let parsed = &self.markdown.as_ref().expect("markdown cache").parsed;
-                let body = crate::markdown::render_parsed_markdown(
+                let store = self.store.read(cx);
+                let mention_info = |id: &str| store.mention_info(id);
+                let body = crate::markdown::render_parsed_markdown_with_mentions(
                     parsed,
                     known,
+                    Some(&mention_info),
                     cx.theme().ink_soft,
                     &window.text_style(),
                     cx.theme(),
