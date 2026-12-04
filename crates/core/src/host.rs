@@ -1350,7 +1350,6 @@ impl Core {
     ) -> Result<Member, String> {
         let (handle, name) = (handle.to_string(), name.to_string());
         self.with_engine(move |e, now| {
-            let previous_name = e.store().member_by_handle(&handle)?.map(|m| m.name);
             let m = e.ensure_member(MemberKind::Human, &handle, &name)?;
             let ch = e
                 .store()
@@ -1358,7 +1357,7 @@ impl Core {
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             e.join_project(&ch.project, m.id, now)?;
             e.join(channel, &m, now)?;
-            sync_human_nickname(e, &m, previous_name.as_deref(), now)?;
+            sync_human_nickname(e, &m, now)?;
             Ok::<_, rusqlite::Error>(m)
         })
         .await?
@@ -2350,31 +2349,40 @@ struct Actor {
 ///
 /// The name is only an alias: `@handle` always works, and a name that isn't a
 /// mention token (spaces, `@everyone`) or is already someone else's handle or
-/// nickname is skipped rather than refused. A rename drops the old name's
-/// alias, since the human's nicknames all come from this path.
-fn sync_human_nickname(
-    engine: &Engine,
-    member: &Member,
-    previous_name: Option<&str>,
-    now: Millis,
-) -> rusqlite::Result<()> {
-    if let Some(previous) = previous_name
-        && !previous.eq_ignore_ascii_case(&member.name)
-        && let Ok(previous) = crate::policy::check_nickname(previous)
-        && !previous.eq_ignore_ascii_case(&member.handle)
-    {
-        engine.store().remove_nickname(member.id, &previous)?;
-    }
+/// nickname is skipped rather than refused. The old alias is dropped only once
+/// the new name is addressable, so a rename that can't produce an alias never
+/// silently loses the previous one (STRM-821).
+fn sync_human_nickname(engine: &Engine, member: &Member, now: Millis) -> rusqlite::Result<()> {
     let Ok(nickname) = crate::policy::check_nickname(&member.name) else {
+        // Not a mention token: keep the previous alias so the human stays
+        // addressable by the name they had.
         return Ok(());
     };
     // A name that differs from the handle only by case is already reachable
     // through the case-insensitive handle match.
-    if nickname.eq_ignore_ascii_case(&member.handle) {
+    let addressable = if nickname.eq_ignore_ascii_case(&member.handle) {
+        true
+    } else {
+        match engine.store().mention_owner(&nickname)? {
+            // Already someone else's handle or nickname: keep the old alias.
+            Some(owner) if owner != member.id => false,
+            Some(_) => true,
+            None => {
+                engine.store().add_nickname(member.id, &nickname, now)?;
+                true
+            }
+        }
+    };
+    if !addressable {
         return Ok(());
     }
-    if engine.store().mention_owner(&nickname)?.is_none() {
-        engine.store().add_nickname(member.id, &nickname, now)?;
+    // All of a human's nicknames come from this path, so the current display
+    // name is the only one to keep. This also drops an alias preserved across
+    // earlier renames that couldn't produce one (STRM-821).
+    for stale in engine.store().nicknames_of(member.id)? {
+        if !stale.eq_ignore_ascii_case(&nickname) && !stale.eq_ignore_ascii_case(&member.handle) {
+            engine.store().remove_nickname(member.id, &stale)?;
+        }
     }
     Ok(())
 }

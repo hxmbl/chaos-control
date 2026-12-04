@@ -197,15 +197,39 @@ async fn a_humans_display_name_is_addressable_and_a_rename_replaces_it() {
     let ping = h.core.post(bot.id, h.main, "@hx too", None).await.unwrap();
     assert_eq!(ping.mentions, vec![h.hx.id]);
 
-    // A name that isn't a mention token leaves no alias, and the old one goes.
+    // A name that isn't a mention token can't replace the alias, so the old
+    // one stays (STRM-821): the human doesn't silently lose the only friendly
+    // name that reaches them.
     h.core.human("hx", "D. K.", h.main).await.unwrap();
-    assert!(h.core.nicknames(h.hx.id).await.unwrap().is_empty());
+    assert_eq!(names(h.core.nicknames(h.hx.id).await.unwrap()), vec!["d2k"]);
     let ping = h
         .core
-        .post(bot.id, h.main, "@d2k gone?", None)
+        .post(bot.id, h.main, "@d2k still here?", None)
         .await
         .unwrap();
-    assert!(ping.mentions.is_empty(), "the old display name is gone too");
+    assert_eq!(ping.mentions, vec![h.hx.id]);
+
+    // A name owned by someone else can't replace it either.
+    h.core.human("hx", "bot", h.main).await.unwrap();
+    assert_eq!(names(h.core.nicknames(h.hx.id).await.unwrap()), vec!["d2k"]);
+    let ping = h
+        .core
+        .post(bot.id, h.main, "@d2k still here?", None)
+        .await
+        .unwrap();
+    assert_eq!(ping.mentions, vec![h.hx.id]);
+
+    // Once the name is free, the alias moves to it.
+    h.core.human("hx", "hx-2", h.main).await.unwrap();
+    assert_eq!(
+        names(h.core.nicknames(h.hx.id).await.unwrap()),
+        vec!["hx-2"]
+    );
+
+    // A rename back to the handle is addressable without a nickname, so the
+    // previous alias goes.
+    h.core.human("hx", "Hx", h.main).await.unwrap();
+    assert!(h.core.nicknames(h.hx.id).await.unwrap().is_empty());
     h.quiesce().await;
 }
 
