@@ -331,6 +331,25 @@ impl ParsedMarkdown {
 /// correctly without re-parsing.
 type MentionInfoFn<'a> = Option<&'a dyn Fn(&str) -> Option<SharedString>>;
 
+pub fn render_message_markdown(
+    source: &str,
+    known: &KnownMentions,
+    text_color: Hsla,
+    base_style: &gpui::TextStyle,
+    theme: &ui::Theme,
+    context_key: &str,
+) -> AnyElement {
+    render_message_markdown_with_mentions(
+        source,
+        known,
+        None,
+        text_color,
+        base_style,
+        theme,
+        context_key,
+    )
+}
+
 pub fn render_parsed_markdown_with_mentions(
     parsed: &ParsedMarkdown,
     known: &KnownMentions,
