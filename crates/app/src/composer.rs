@@ -1478,7 +1478,9 @@ impl Composer {
 
     fn render_reply(&self, reply: &ReplyRef, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = *cx.theme();
-        let who = SharedString::from(author_name(self.store.read(cx).workspace(), reply.author));
+        let store = self.store.read(cx);
+        let who = SharedString::from(author_name(store.workspace(), reply.author));
+        let quote = SharedString::from(store.shown_text(&reply.quote).into_owned());
         let hover = t.hover;
         div()
             .mx(space::X1)
@@ -1506,7 +1508,7 @@ impl Composer {
                 div()
                     .flex_1()
                     .text_color(t.ink_soft)
-                    .child(truncated(reply.quote.clone())),
+                    .child(truncated(quote)),
             )
             .child(
                 div()

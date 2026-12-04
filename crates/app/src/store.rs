@@ -5,6 +5,7 @@
 //! view only re-renders (or re-measures list rows) for the part it shows.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
@@ -2366,6 +2367,15 @@ impl ChatStore {
             ),
             &attached.former_tokens,
         )
+    }
+
+    /// Text as the chat draws it, with mentions of agents removed from this
+    /// project rewritten to `@previous-agent` (STRM-561). The stored text is
+    /// untouched, so copy and reply still use what was typed.
+    pub fn shown_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        model::mentions::rewrite_former_mentions(text, |token| {
+            self.is_former_project_agent_mention(token)
+        })
     }
 
     /// Every linked agent's nicknames, for Settings. `None` without core.
