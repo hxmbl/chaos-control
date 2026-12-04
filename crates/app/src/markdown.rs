@@ -275,26 +275,6 @@ fn is_safe_link_dest(dest: &str) -> bool {
     false
 }
 
-#[allow(dead_code)]
-pub fn render_message_markdown(
-    source: &str,
-    known: &KnownMentions,
-    text_color: Hsla,
-    base_style: &gpui::TextStyle,
-    theme: &ui::Theme,
-    context_key: &str,
-) -> AnyElement {
-    render_message_markdown_with_mentions(
-        source,
-        known,
-        None,
-        text_color,
-        base_style,
-        theme,
-        context_key,
-    )
-}
-
 pub fn render_message_markdown_with_mentions(
     source: &str,
     known: &KnownMentions,
@@ -349,27 +329,6 @@ impl ParsedMarkdown {
 /// Builds elements from an already parsed message. Theme and text style are
 /// read here (not baked into [`ParsedMarkdown`]), so a theme change renders
 /// correctly without re-parsing.
-#[allow(dead_code)]
-pub fn render_parsed_markdown(
-    parsed: &ParsedMarkdown,
-    known: &KnownMentions,
-    text_color: Hsla,
-    base_style: &gpui::TextStyle,
-    theme: &ui::Theme,
-    context_key: &str,
-) -> AnyElement {
-    render_parsed_markdown_with_mentions(
-        parsed,
-        known,
-        None,
-        text_color,
-        base_style,
-        theme,
-        context_key,
-    )
-}
-
-/// Like [`render_parsed_markdown`], but shows a hover card for known mentions.
 type MentionInfoFn<'a> = Option<&'a dyn Fn(&str) -> Option<SharedString>>;
 
 pub fn render_parsed_markdown_with_mentions(
