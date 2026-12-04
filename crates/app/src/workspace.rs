@@ -262,7 +262,7 @@ impl Workspace {
         let profile_path = profile::path(&data_dir);
         let loaded_profile = profile::load(&data_dir);
 
-        Self {
+        let this = Self {
             store: store.clone(),
             titlebar: cx.new(|cx| Titlebar::new(panels.clone(), search.clone(), window, cx)),
             panels,
@@ -296,7 +296,11 @@ impl Workspace {
             .into_iter()
             .chain(focus_subscriptions)
             .collect(),
-        }
+        };
+        let former = this.profile.former_names().to_vec();
+        this.store
+            .update(cx, |store, _| store.set_human_former_names(former));
+        this
     }
 }
 
@@ -529,7 +533,7 @@ impl Workspace {
             .as_ref()
             .map(|i| i.read(cx).text().to_string())
             .unwrap_or_default();
-        self.profile.name = name.trim().to_string();
+        self.profile.rename(name);
         profile::save_in_background(
             self.profile_path
                 .parent()
@@ -539,8 +543,11 @@ impl Workspace {
             self.profile.clone(),
         );
         let name = self.profile.name.clone();
-        self.store
-            .update(cx, |store, cx| store.set_human_name(&name, cx));
+        let former = self.profile.former_names().to_vec();
+        self.store.update(cx, |store, cx| {
+            store.set_human_former_names(former);
+            store.set_human_name(&name, cx);
+        });
         cx.notify();
     }
 
