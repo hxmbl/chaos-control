@@ -11,6 +11,10 @@
 //! accessibility tree yet, so assistive-tech announcement stays a follow-up;
 //! the copy is written to stand on its own until then.
 //!
+//! Repeated reports can share a [`Toast::key`]: a later toast with the same
+//! key replaces the older card and resets its timeout, so flapping states
+//! (an agent cycling offline and back) leave one line instead of a stack.
+//!
 //! Manual check (there is no UI test harness for the window yet):
 //!
 //! 1. Rename the profile to a taken name three times quickly. Three cards
@@ -90,13 +94,17 @@ impl Severity {
 }
 
 /// One notification. Build it with [`Toast::new`], then optionally add a
-/// [`Toast::body`] and a custom [`Toast::timeout`].
+/// [`Toast::body`], a custom [`Toast::timeout`] and a dedupe [`Toast::key`].
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub severity: Severity,
     pub title: SharedString,
     pub body: Option<SharedString>,
     pub timeout: Duration,
+    /// When set, a newer toast with the same key replaces this one instead of
+    /// stacking beside it. Use the transition that is being reported, not just
+    /// the agent, so different outcomes can still be seen in turn.
+    pub key: Option<SharedString>,
 }
 
 impl Toast {
@@ -106,6 +114,7 @@ impl Toast {
             title: title.into(),
             body: None,
             timeout: severity.timeout(),
+            key: None,
         }
     }
 
@@ -117,6 +126,14 @@ impl Toast {
     #[allow(dead_code)] // part of the reusable API; severity defaults cover today's callers
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Collapses repeated reports of the same thing. Showing a toast with a key
+    /// that is already on screen replaces that card and resets its timeout, so
+    /// a flapping state cannot fill the stack with duplicates.
+    pub fn key(mut self, key: impl Into<SharedString>) -> Self {
+        self.key = Some(key.into());
         self
     }
 }
@@ -138,6 +155,13 @@ struct ToastQueue {
 
 impl ToastQueue {
     fn push(&mut self, toast: Toast) -> u64 {
+        // A keyed report replaces the older card with the same key. Removing it
+        // first also gives the replacement a fresh id, so any timeout or exit
+        // task still aimed at the old card cannot touch the new one.
+        if let Some(key) = toast.key.clone() {
+            self.entries
+                .retain(|entry| entry.toast.key.as_ref() != Some(&key));
+        }
         self.next_id += 1;
         let id = self.next_id;
         self.entries.insert(
@@ -221,7 +245,9 @@ pub fn alias_not_saved(
         Some(alias) => format!("kept \"{alias}\""),
         None => format!("@{handle} still reaches you"),
     };
-    Toast::new(Severity::Warning, "Alias not saved").body(format!("{reason}, {keep}"))
+    Toast::new(Severity::Warning, "Alias not saved")
+        .body(format!("{reason}, {keep}"))
+        .key("profile-alias")
 }
 
 pub struct ToastHost {
@@ -438,6 +464,33 @@ mod tests {
     }
 
     #[test]
+    fn a_keyed_toast_replaces_the_older_one_and_moves_to_the_front() {
+        let mut queue = ToastQueue::default();
+        let first = queue.push(toast(0).key("agent:bot:state"));
+        queue.push(toast(1));
+        let replacement = queue.push(toast(2).key("agent:bot:state"));
+
+        assert_ne!(first, replacement);
+        assert_eq!(queue.entries.len(), 2);
+        assert_eq!(queue.entries[0].id, replacement);
+        assert_eq!(queue.entries[0].toast.title, "toast 2");
+        // The old id is gone, so a stale timeout or exit task is harmless.
+        assert!(!queue.close(first));
+    }
+
+    #[test]
+    fn a_replacement_reopens_a_card_that_was_already_closing() {
+        let mut queue = ToastQueue::default();
+        let first = queue.push(toast(0).key("project:p1:open"));
+        assert!(queue.close(first));
+        let replacement = queue.push(toast(1).key("project:p1:open"));
+
+        assert_eq!(queue.entries.len(), 1);
+        assert_eq!(queue.entries[0].id, replacement);
+        assert!(queue.entries[0].closing.is_none());
+    }
+
+    #[test]
     fn severity_picks_the_timeout_and_a_caller_can_override_it() {
         assert_eq!(
             Toast::new(Severity::Info, "i").timeout,
@@ -466,6 +519,10 @@ mod tests {
         let kept = alias_not_saved(AliasRefusal::Taken, Some(Arc::from("d2k")), "hx");
         assert_eq!(kept.title, "Alias not saved");
         assert_eq!(kept.severity, Severity::Warning);
+        assert_eq!(
+            kept.key.as_ref().map(ToString::to_string).as_deref(),
+            Some("profile-alias")
+        );
         assert_eq!(
             kept.body.as_ref().map(ToString::to_string).as_deref(),
             Some("Name already taken, kept \"d2k\"")

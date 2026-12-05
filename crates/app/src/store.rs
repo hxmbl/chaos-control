@@ -35,6 +35,7 @@ use crate::{
     project::{self, Confirm, Question, Target},
     project_context::{ProjectContext, ProjectLifecycle},
     recents,
+    toast::Severity,
 };
 
 /// How long after a failed probe (signed out, timed out) a harness is left
@@ -213,6 +214,15 @@ pub enum StoreEvent {
         refused: AliasRefusal,
         kept: Option<Arc<str>>,
         handle: Arc<str>,
+    },
+    /// A shell-level outcome that has no better place to live: an agent state
+    /// change, a project that failed to open, and similar. `key` lets repeated
+    /// reports of the same thing replace one another instead of stacking.
+    Notice {
+        severity: Severity,
+        title: Arc<str>,
+        body: Option<Arc<str>>,
+        key: Option<Arc<str>>,
     },
 }
 
@@ -1077,6 +1087,7 @@ impl ChatStore {
             .chain(link.agents.iter().map(|a| a.member))
             .collect();
         self.project_context.lifecycle = ProjectLifecycle::Switching;
+        let notice_key = Arc::<str>::from(format!("project:{project_id}:open"));
         cx.spawn(async move |this, cx| {
             let opened = agents::view_project(core.clone(), id, members).await;
             match opened {
@@ -1092,7 +1103,13 @@ impl ChatStore {
                 Err(e) => {
                     this.update(cx, |store, cx| {
                         store.project_context.lifecycle = ProjectLifecycle::Open;
-                        store.system_note(&format!("Could not open that project: {e}"), cx)
+                        store.system_note(&format!("Could not open that project: {e}"), cx);
+                        cx.emit(StoreEvent::Notice {
+                            severity: Severity::Error,
+                            title: Arc::from("Could not open project"),
+                            body: Some(Arc::from(e)),
+                            key: Some(notice_key),
+                        });
                     })
                     .ok();
                 }
@@ -3005,6 +3022,9 @@ impl ChatStore {
             .into_iter()
             .chain(link.agents.iter().map(|a| a.member))
             .collect();
+        let target_id = match &how {
+            Switch::Open(target, _) | Switch::Adopt(target) => target.id.clone(),
+        };
         cx.spawn(async move |this, cx| {
             let opened = match how {
                 Switch::Open(target, write_file) => {
@@ -3036,7 +3056,13 @@ impl ChatStore {
                 Err(e) => {
                     this.update(cx, |store, cx| {
                         store.project_context.lifecycle = ProjectLifecycle::Open;
-                        store.system_note(&format!("Could not open that project: {e}"), cx)
+                        store.system_note(&format!("Could not open that project: {e}"), cx);
+                        cx.emit(StoreEvent::Notice {
+                            severity: Severity::Error,
+                            title: Arc::from("Could not open project"),
+                            body: Some(Arc::from(e)),
+                            key: Some(Arc::from(format!("project:{target_id}:open"))),
+                        });
                     })
                     .ok();
                     return;
@@ -3433,7 +3459,8 @@ impl ChatStore {
                 }
                 let id = agent_id(status.agent);
                 if let Some(agent) = self.workspace.agents.iter_mut().find(|a| a.id == id) {
-                    let prev = format!("{:?}", agent.state);
+                    let previous = agent.state;
+                    let prev = format!("{previous:?}");
                     agent.state = match status.glow {
                         ct::Glow::Active => AgentState::Active,
                         ct::Glow::Sleeping => AgentState::Sleeping,
@@ -3456,6 +3483,36 @@ impl ChatStore {
                         ),
                     );
                     agent.presence = status.presence.clone();
+                    // Surface the two transitions that need the human's
+                    // attention even when the sidebar is collapsed (STRM-833).
+                    // One key per agent means a flap replaces its own card.
+                    let name = agent.name.clone();
+                    let notice = match (previous, agent.state) {
+                        (from, AgentState::Unresponsive) if from != AgentState::Unresponsive => {
+                            let why = status
+                                .presence
+                                .as_deref()
+                                .map(|why| format!("{name}: {why}"))
+                                .unwrap_or_else(|| {
+                                    format!("{name} is signed out or not responding")
+                                });
+                            Some((Severity::Warning, "Agent needs attention", why))
+                        }
+                        (AgentState::Unresponsive, AgentState::Active) => Some((
+                            Severity::Info,
+                            "Agent reconnected",
+                            format!("{name} is responding again"),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((severity, title, body)) = notice {
+                        cx.emit(StoreEvent::Notice {
+                            severity,
+                            title: Arc::from(title),
+                            body: Some(Arc::from(body)),
+                            key: Some(Arc::from(format!("agent:{name}"))),
+                        });
+                    }
                 } else {
                     crate::debug::log(
                         crate::debug::Level::Warn,
@@ -4970,6 +5027,105 @@ mod apply_core_event_tests {
         assert_eq!(a.state, AgentState::Active);
         assert_eq!(a.presence.as_deref(), Some("thinking"));
         assert_eq!(sink.notifies, 1);
+    }
+
+    #[test]
+    fn agent_state_changes_emit_one_keyed_notice_per_transition() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let mut store = store_with_main(app_channel);
+        let agent_core = ct::MemberId(5);
+        store.workspace.agents.push(model::Agent {
+            id: agent_id(agent_core),
+            name: Arc::from("bot"),
+            brand: model::Brand::OpenAi,
+            state: AgentState::Active,
+            presence: None,
+            harness: None,
+            removable: false,
+        });
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+        let no_agents = HashSet::new();
+        let ctx = ApplyCtx {
+            main,
+            human: ct::MemberId(1),
+            app_channel,
+            agents: &[],
+            agent_ids: &no_agents,
+        };
+        let status = |glow, presence: Option<&str>| {
+            CoreEvent::Agent(AgentStatus {
+                agent: agent_core,
+                channel: main,
+                glow,
+                presence: presence.map(Arc::from),
+            })
+        };
+
+        // Active -> Sleeping is routine; the sidebar already says so.
+        apply(
+            &mut store,
+            &mut sink,
+            status(ct::Glow::Sleeping, None),
+            &ctx,
+            &mut state,
+        );
+        assert!(sink.events.is_empty());
+
+        // Unresponsive is the one worth interrupting the room for.
+        sink.events.clear();
+        apply(
+            &mut store,
+            &mut sink,
+            status(ct::Glow::Unresponsive, Some("signed out")),
+            &ctx,
+            &mut state,
+        );
+        assert!(matches!(
+            sink.events.as_slice(),
+            [StoreEvent::Notice {
+                severity: Severity::Warning,
+                title,
+                body: Some(body),
+                key: Some(key),
+            }] if title.as_ref() == "Agent needs attention"
+                && body.as_ref() == "bot: signed out"
+                && key.as_ref() == "agent:bot"
+        ));
+
+        // A repeated unresponsive report must not stack a second card.
+        sink.events.clear();
+        apply(
+            &mut store,
+            &mut sink,
+            status(ct::Glow::Unresponsive, Some("still signed out")),
+            &ctx,
+            &mut state,
+        );
+        assert!(sink.events.is_empty());
+
+        // Coming back is an info notice under the same key, so it replaces
+        // the warning rather than sitting beside it.
+        sink.events.clear();
+        apply(
+            &mut store,
+            &mut sink,
+            status(ct::Glow::Active, None),
+            &ctx,
+            &mut state,
+        );
+        assert!(matches!(
+            sink.events.as_slice(),
+            [StoreEvent::Notice {
+                severity: Severity::Info,
+                title,
+                body: Some(body),
+                key: Some(key),
+            }] if title.as_ref() == "Agent reconnected"
+                && body.as_ref() == "bot is responding again"
+                && key.as_ref() == "agent:bot"
+        ));
     }
 
     #[test]
