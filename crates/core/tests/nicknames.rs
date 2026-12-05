@@ -297,7 +297,7 @@ async fn a_display_name_that_is_taken_is_left_to_its_owner() {
 async fn everyone_words_cant_be_nicknames() {
     let mut h = Harness::new().await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;
-    for word in ["everyone", "@Everyone", "here", "CHANNEL"] {
+    for word in ["everyone", "@Everyone", "all", "@All", "here", "CHANNEL"] {
         let err = h.core.add_nickname(bot.id, word).await.unwrap_err();
         assert!(err.contains("can't be nicknames"), "{word}: {err}");
     }

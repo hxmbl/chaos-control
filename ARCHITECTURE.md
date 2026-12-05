@@ -274,7 +274,7 @@ content when missing), each block with a language label and a copy button
 document. Links only with safe schemes (http, https, mailto); images
 render as `[image]` or their alt text. Known `@mentions` are highlighted
 on top of the runs (`mention_highlight.rs`): member handles and nicknames
-(the nickname coloured as its member), plus the broadcasts `@everyone`,
+(the nickname coloured as its member), plus the broadcasts `@everyone`, `@all`,
 `@here` and `@channel`; an arbitrary `@word` is untouched. Colours are
 deterministic per identity, from a 12-colour palette with light and dark
 variants.

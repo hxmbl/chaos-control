@@ -51,11 +51,10 @@ async fn six_tools_scoped_to_the_session_and_revoked_on_close() {
     let search = results[2].as_ref().unwrap();
     assert_eq!(search["hits"].as_array().unwrap().len(), 2);
     let send = results[4].as_ref().unwrap();
+    let note = send["notes"][0].as_str().unwrap();
     assert!(
-        send["notes"][0]
-            .as_str()
-            .unwrap()
-            .contains("@everyone is not available")
+        note.contains("@everyone") && note.contains("not available"),
+        "note: {note}"
     );
     assert_eq!(
         reply.mentions,

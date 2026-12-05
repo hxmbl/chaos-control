@@ -30,7 +30,7 @@ position and a voice.
   a trigger for every other agent member of the channel. A direct wake —
   an `@handle` (or one of the member's nicknames, see "Nicknames" below)
   or a reply to the agent's message — also creates a reply obligation; a
-  human's broadcast token (`@everyone`, `@here` or `@channel`) wakes but
+  human's broadcast token (`@everyone`, `@all`, `@here` or `@channel`) wakes but
   creates no obligation; everything else is a broadcast and creates none.
   Agent-authored messages still go through the hop budget and the damper.
   **Reactions never wake anyone**, not even the author of the message reacted
@@ -116,7 +116,7 @@ handles first, then nicknames).
 - **Rules.** A nickname is a whole mention token as `policy::parse_mentions`
   reads it, kept to ASCII: letters, digits, `_`, `-` and `.`, starting with a
   letter or digit, not ending in `.`, at most 32 characters
-  (`policy::check_nickname`). It may not be `everyone`, `here` or `channel`.
+  (`policy::check_nickname`). It may not be `everyone`, `all`, `here` or `channel`.
   It is unique across every handle and every nickname, case-insensitively
   and across all projects, since handles are global too. The store backs
   this up: the nickname is the table's key (`COLLATE NOCASE`) and a trigger
@@ -229,7 +229,7 @@ recent history as unread context.
 
 A direct address (an `@mention`/nickname or a reply to the agent's message,
 from anyone) creates one **reply obligation** for that trigger. A human's
-broadcast token (`@everyone`, `@here` or `@channel`) wakes but creates no
+broadcast token (`@everyone`, `@all`, `@here` or `@channel`) wakes but creates no
 obligation.
 New obligations are `open`, then exactly one of `satisfied`, `refused`,
 `ignored` or `unmet` (older rows can still say `fallback` from the removed
@@ -486,7 +486,7 @@ own sandbox and approval rules.
 - **Rate limit.** 6 agent posts per minute per agent per channel
   (`chat_send`, `chat_refuse` and `chat_dissent` all count); over it, the tool
   returns `rate_limited` with a retry time.
-- **No broadcast tokens for agents.** `@everyone`, `@here` and `@channel` are
+- **No broadcast tokens for agents.** `@everyone`, `@all`, `@here` and `@channel` are
   ignored in agent posts with a note back; a human's use wakes every agent in
   the channel without creating obligations.
 
@@ -523,7 +523,7 @@ precedence is `Unresponsive > global Sleeping > chat Sleeping`
 - **Sleeping** (global or per-chat): silent. A sleeping agent isn't notified
   on normal chat updates — it can still read the chat — but **an explicit
   ping wakes it**. A ping (`@handle`/nickname, a reply to its message, or a
-  human's `@everyone`/`@here`/`@channel`) on a sleeping agent flips it to
+  human's `@everyone`/`@all`/`@here`/`@channel`) on a sleeping agent flips it to
   `Active` (and its sleeping chat membership), clearing user-forced sleep;
   after waking it is notified on every chat. A ping whose message is dropped
   (trigger already exists, hop limit, ping-pong damp) does not wake.
@@ -642,7 +642,7 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   project is not woken, a removed agent is listed for `@previous-agent`, and
   an agent that only ever spoke elsewhere in the project still is.
 - `tests/nicknames.rs`: a nickname wakes like a handle and stops once removed,
-  clashing nicknames are refused, and the `@everyone` words can't be nicknames.
+  clashing nicknames are refused, and the `@everyone`/`@all` words can't be nicknames.
 - `tests/mcp.rs`: the chat MCP server over real localhost HTTP, and the bridge.
 - `tests/stances.rs`: refusal and dissent through the fake agent: a refusal
   closes the obligation as `refused` with no fallback and no retry, records

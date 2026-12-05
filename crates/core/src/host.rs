@@ -1696,7 +1696,7 @@ impl Core {
     }
 
     /// Gives `member` a nickname. Refused (with a message saying why) when
-    /// it is not a mention token, is @everyone/@here/@channel, or already
+    /// it is not a mention token, is @everyone/@all/@here/@channel, or already
     /// reaches someone as a handle or nickname. Returns its nicknames now.
     pub async fn add_nickname(
         &self,
