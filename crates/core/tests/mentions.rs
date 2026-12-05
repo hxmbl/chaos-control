@@ -178,3 +178,42 @@ async fn an_agent_that_only_spoke_in_another_channel_of_this_project_is_listed()
     assert_eq!(triggers_for(&h, gemini.id).await, 0);
     assert!(h.prompts("gemini").is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_is_an_alias_for_everyone() {
+    let mut h = Harness::new().await;
+    let a = h
+        .agent(
+            "alice",
+            script(json!({"turns": [{"steps": []}, {"steps": []}]})),
+        )
+        .await;
+    let b = h
+        .agent(
+            "bob",
+            script(json!({"turns": [{"steps": []}, {"steps": []}]})),
+        )
+        .await;
+
+    let everyone = h.say("@everyone hello").await;
+    assert!(
+        everyone.mentions.is_empty(),
+        "@everyone is a broadcast, not a member mention"
+    );
+    h.quiesce().await;
+    let a_after_everyone = triggers_for(&h, a.id).await;
+    let b_after_everyone = triggers_for(&h, b.id).await;
+    assert!(a_after_everyone > 0, "alice woken by @everyone");
+    assert!(b_after_everyone > 0, "bob woken by @everyone");
+
+    let all = h.say("@all hello again").await;
+    assert!(
+        all.mentions.is_empty(),
+        "@all is a broadcast, not a member mention"
+    );
+    h.quiesce().await;
+    let a_after_all = triggers_for(&h, a.id).await;
+    let b_after_all = triggers_for(&h, b.id).await;
+    assert!(a_after_all > a_after_everyone, "alice woken by @all");
+    assert!(b_after_all > b_after_everyone, "bob woken by @all");
+}

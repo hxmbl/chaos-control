@@ -2380,7 +2380,7 @@ impl ChatStore {
     /// `@previous-agent` (STRM-561). Agents are invited to a project, not a
     /// channel. A linked agent's handle or nickname never is, nor is an
     /// agent that was never in this project (its mention stays as typed and
-    /// wakes nobody), a human, `@everyone` or a typo.
+    /// wakes nobody), a human, `@everyone`/`@all` or a typo.
     pub fn is_former_project_agent_mention(&self, token: &str) -> bool {
         let Some(attached) = &self.core else {
             return false;
@@ -2611,7 +2611,7 @@ impl ChatStore {
 
     /// Applies the Settings nickname field (`@handle cody -cx`; see
     /// [`parse_nickname_input`]) to that agent, in order. Core validates
-    /// each one (a mention token, not @everyone, nobody's handle or nickname
+    /// each one (a mention token, not @everyone/@all, nobody's handle or nickname
     /// yet); the first refusal stops the rest and is kept for the pane to
     /// show. Returns whether anything was started.
     pub fn edit_nicknames(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
@@ -4128,7 +4128,7 @@ mod tests {
         assert!(!is_former("cl"));
         assert!(!is_former("cx"));
         // An agent from another project (core never lists it for this one), a
-        // human, @everyone and typos stay as typed.
+        // human, @everyone/@all and typos stay as typed.
         assert!(!is_former("devin"));
         assert!(!is_former("everyone"));
         assert!(!is_former("hx"));

@@ -532,7 +532,7 @@ ALTER TABLE model_members ADD COLUMN ping_answer_reactions TEXT;
     // it exactly like `@handle`. A nickname is unique among nicknames (the
     // key, case-insensitive) and may not be anyone's handle (the trigger;
     // a handle created later wins and takes the nickname away, see
-    // `ensure_member`). Its shape (a mention token, not @everyone) is
+    // `ensure_member`). Its shape (a mention token, not @everyone/@all) is
     // checked by `policy::check_nickname` before it is written.
     r#"
 CREATE TABLE member_nicknames (

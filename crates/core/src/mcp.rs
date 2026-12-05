@@ -223,7 +223,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_set_wake_preference",
-            "Set whether you receive normal (non-mention/reply/everyone) broadcast messages. true = receive normal messages (default behavior when active); false = only wake on explicit pings (mentions, replies to you, @everyone).",
+            "Set whether you receive normal (non-mention/reply/everyone) broadcast messages. true = receive normal messages (default behavior when active); false = only wake on explicit pings (mentions, replies to you, @everyone/@all).",
             schema(
                 json!({"type": "object", "required": ["normal_messages"], "properties": {
                     "normal_messages": {"type": "boolean"}
@@ -480,7 +480,7 @@ pub fn call_tool(
                 "ping_answer_reactions": engine.ping_answers(scope.agent, scope.channel).to_list(),
                 "recent_reactions": engine.store().recent_reactions(scope.channel, 10)?
                     .iter().map(|r| recent_reaction_view(engine, r)).collect::<Vec<_>>(),
-                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone.",
+                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
             }))
         }
         "chat_read" => {

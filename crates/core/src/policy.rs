@@ -182,7 +182,7 @@ pub fn parse_mentions(body: &str) -> Vec<String> {
     out
 }
 
-pub const EVERYONE: &[&str] = &["everyone", "here", "channel"];
+pub const EVERYONE: &[&str] = &["everyone", "all", "here", "channel"];
 
 /// Longest nickname, in characters.
 pub const MAX_NICKNAME_CHARS: usize = 32;
@@ -196,7 +196,7 @@ pub enum NicknameShape {
     /// Not a whole mention token: ASCII letters, digits, `_`, `-` and `.`,
     /// starting with a letter or digit and not ending in `.`.
     NotAToken,
-    /// `everyone`, `here` or `channel`.
+    /// `everyone`, `all`, `here` or `channel`.
     Reserved,
 }
 
@@ -211,7 +211,7 @@ impl std::fmt::Display for NicknameShape {
                 "a nickname is letters, digits, _, - and . (starting with a letter or digit, not ending in .)",
             ),
             NicknameShape::Reserved => {
-                f.write_str("@everyone, @here and @channel can't be nicknames")
+                f.write_str("@everyone, @all, @here and @channel can't be nicknames")
             }
         }
     }

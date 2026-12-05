@@ -5,7 +5,7 @@
 //! `_`, `-` or `.`, with trailing dots treated as punctuation. Only known
 //! project members (linked agents' handles and nicknames, matched
 //! case-insensitively) and supported broadcast targets (`@everyone`,
-//! `@here`, `@channel`) are highlighted; arbitrary `@text` is left alone.
+//! `@all`, `@here`, `@channel`) are highlighted; arbitrary `@text` is left alone.
 //! Colors are deterministic for a member's stable identity and come from a
 //! curated, theme-aware palette.
 
@@ -15,7 +15,7 @@ use gpui::{HighlightStyle, Hsla, rgb};
 use ui::Appearance;
 
 /// Broadcast mention targets supported by core.
-const BROADCASTS: &[&str] = &["everyone", "here", "channel"];
+const BROADCASTS: &[&str] = &["everyone", "all", "here", "channel"];
 
 /// Known mention tokens and the stable identity each one colors by.
 /// Nicknames map to their member's handle so they share a color.

@@ -162,7 +162,7 @@ pub fn compose(
             let how = match t.reason {
                 WakeReason::Mention => "mentioned you",
                 WakeReason::ReplyToMe => "replied to you",
-                WakeReason::Everyone => "pinged @everyone",
+                WakeReason::Everyone => "pinged @everyone/@all",
                 WakeReason::Broadcast => "posted a message",
             };
             format!("{} {how}", author_label(store, m))
@@ -293,7 +293,7 @@ How this room works:\n\
 - Reactions (chat_react) are quiet: they wake and notify nobody, including the author. Use one when a reply would be noise. You see others' reactions on the messages in your next prompt.\n\
 - You hear about all messages, even those that don't directly mention or reply to you. Reply to what was asked, briefly. If someone else is already on it, add only what's new or stay quiet.\n\
 - You are a peer, not a worker. You may say no with chat_refuse or disagree with chat_dissent, giving your reason; either answers the message, nothing is retried, and nobody overrules you. Whoever wants it done can do it themselves.\n\
-- Mention others with @handle only when you need them. @everyone is not available to agents.\n",
+- Mention others with @handle only when you need them. @everyone/@all is not available to agents.\n",
         if members.is_empty() {
             "just you".to_string()
         } else {

@@ -177,7 +177,7 @@ impl From<rusqlite::Error> for SettingError {
 /// Why a nickname was not added or removed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NicknameError {
-    /// Its shape: not a mention token, too long, or an @everyone word.
+    /// Its shape: not a mention token, too long, or an @everyone/@all word.
     Invalid(policy::NicknameShape),
     /// Someone's handle or nickname already (`by` is that member's handle;
     /// it may be the member's own handle, or already its nickname).
@@ -644,8 +644,8 @@ impl Engine {
         })
     }
 
-    /// Mentions that resolve to channel members. `@everyone`/`@here` from a
-    /// human wakes every agent in the channel; from an agent it is ignored.
+    /// Mentions that resolve to channel members. `@everyone`/`@all`/`@here`/`@channel`
+    /// from a human wakes every agent in the channel; from an agent it is ignored.
     fn resolve_mentions(
         &self,
         channel: ChannelId,
@@ -664,7 +664,7 @@ impl Engine {
                     everyone = true;
                 } else {
                     notes.push(Arc::from(
-                        "@everyone is not available to agents; mention members by handle.",
+                        "@everyone/@all is not available to agents; mention members by handle.",
                     ));
                 }
                 continue;
@@ -701,7 +701,7 @@ impl Engine {
     }
 
     /// Gives `member` a nickname that `@` reaches like its handle. Refused
-    /// when it isn't a whole mention token, is an `@everyone` word, or is
+    /// when it isn't a whole mention token, is an `@everyone`/`@all` word, or is
     /// anyone's handle or nickname already (case-insensitive, all members,
     /// not just one channel's). Returns the member's nicknames now.
     pub fn add_nickname(
