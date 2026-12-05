@@ -4439,6 +4439,114 @@ mod apply_core_event_tests {
     }
 
     #[test]
+    fn pinged_reply_pulses_the_reply_itself_not_its_parent() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let human = ct::MemberId(1);
+        let agent = ct::MemberId(42);
+        let agent_ids: HashSet<_> = [agent].into_iter().collect();
+        let ctx = ApplyCtx {
+            main,
+            human,
+            app_channel,
+            agents: &[],
+            agent_ids: &agent_ids,
+        };
+        let mut store = store_with_main(app_channel);
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+
+        // The parent message itself does not ping.
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(core_msg(
+                1,
+                1,
+                MsgSpec {
+                    channel: main,
+                    author: Some(human),
+                    body: "parent",
+                    origin: ct::Origin::Composer,
+                    reply_to: None,
+                    sent_at: 1000,
+                },
+            )),
+            &ctx,
+            &mut state,
+        );
+        sink.events.clear();
+        let parent_id = store
+            .log(app_channel)
+            .and_then(|log| log.get(log.len().saturating_sub(1)))
+            .map(|m| m.id);
+
+        // A pinged reply pulses the reply's own row, not the parent it quotes.
+        let mut pinged_reply = core_msg(
+            2,
+            2,
+            MsgSpec {
+                channel: main,
+                author: Some(agent),
+                body: "answering you @hx",
+                origin: ct::Origin::ChatTool,
+                reply_to: Some(ct::MessageId(1)),
+                sent_at: 2000,
+            },
+        );
+        pinged_reply.mentions = vec![human];
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(pinged_reply),
+            &ctx,
+            &mut state,
+        );
+        let pinged_reply_id = store
+            .log(app_channel)
+            .and_then(|log| log.get(log.len().saturating_sub(1)))
+            .map(|m| m.id);
+        assert!(
+            matches!(
+                sink.events.last(),
+                Some(StoreEvent::Ping { channel, message })
+                    if *channel == app_channel
+                        && Some(*message) == pinged_reply_id
+                        && Some(*message) != parent_id
+            ),
+            "a pinged reply pulses the reply's own message id, not its parent"
+        );
+
+        // A reply without a ping does not pulse.
+        sink.events.clear();
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(core_msg(
+                3,
+                3,
+                MsgSpec {
+                    channel: main,
+                    author: Some(agent),
+                    body: "following up",
+                    origin: ct::Origin::ChatTool,
+                    reply_to: Some(ct::MessageId(1)),
+                    sent_at: 3000,
+                },
+            )),
+            &ctx,
+            &mut state,
+        );
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, StoreEvent::Ping { .. })),
+            "a reply without a ping does not pulse"
+        );
+    }
+
+    #[test]
     fn blocked_approval_outcomes_are_kept_for_the_sidebar() {
         use chaos_core::approval::{ApprovalId, ApprovalOutcome};
 

@@ -207,17 +207,7 @@ impl Conversation {
     /// Background strength of the ping pulse on `id`, `0.` when it is not the
     /// pulsing row or the pulse has finished.
     fn ping_progress_for(&self, id: Id, now: Instant) -> f32 {
-        let Some(pulse) = self.ping else {
-            return 0.;
-        };
-        if pulse.id != id {
-            return 0.;
-        }
-        let t = now
-            .saturating_duration_since(pulse.started_at)
-            .as_secs_f32()
-            / PING_PULSE.as_secs_f32();
-        ping_pulse_alpha(t)
+        ping_alpha_for(self.ping, id, now)
     }
 
     fn set_hovered(&mut self, next: Option<Id>, cx: &mut Context<Self>) {
@@ -998,6 +988,24 @@ fn ease_out(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
 
+/// Background strength of the ping pulse on `id`, `0.` when `pulse` names a
+/// different message or the pulse has finished. Keyed on the message's own
+/// identity, so a pinged reply pulses itself, not its quoted parent or any
+/// other row in the reply chain (STRM-818, STRM-834).
+fn ping_alpha_for(pulse: Option<PingPulse>, id: Id, now: Instant) -> f32 {
+    let Some(pulse) = pulse else {
+        return 0.;
+    };
+    if pulse.id != id {
+        return 0.;
+    }
+    let t = now
+        .saturating_duration_since(pulse.started_at)
+        .as_secs_f32()
+        / PING_PULSE.as_secs_f32();
+    ping_pulse_alpha(t)
+}
+
 /// Strength of the ping pulse `t` through its run (`0.`..`1.`): two soft
 /// fades in and out, then nothing (STRM-818).
 fn ping_pulse_alpha(t: f32) -> f32 {
@@ -1228,5 +1236,26 @@ mod tests {
         assert!(ping_pulse_alpha(0.5) < 1e-5);
         assert!(ping_pulse_alpha(0.1) > 0.);
         assert!(ping_pulse_alpha(0.1) < ping_pulse_alpha(0.25));
+    }
+
+    #[test]
+    fn pinged_reply_pulses_its_own_row_not_parent_or_others() {
+        let started_at = Instant::now();
+        let pulse = Some(PingPulse {
+            id: Id(7),
+            started_at,
+        });
+        // A quarter through the run the first peak hits the pinged row...
+        let at_peak = started_at + Duration::from_millis(600);
+        // ...keyed on the message's own id (a pinged reply pulses itself)...
+        assert!(ping_alpha_for(pulse, Id(7), at_peak) > 0.);
+        // ...not the parent it quotes, nor any other message in the chain.
+        assert_eq!(ping_alpha_for(pulse, Id(1), at_peak), 0.);
+        assert_eq!(ping_alpha_for(pulse, Id(8), at_peak), 0.);
+        // No ping running, nothing pulses.
+        assert_eq!(ping_alpha_for(None, Id(7), at_peak), 0.);
+        // After the run finishes, the row is quiet again.
+        let after = started_at + PING_PULSE + Duration::from_millis(1);
+        assert_eq!(ping_alpha_for(pulse, Id(7), after), 0.);
     }
 }
