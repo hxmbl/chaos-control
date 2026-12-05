@@ -197,7 +197,7 @@ impl Http {
         if !status.is_success() {
             let detail = resp.text().await.unwrap_or_default();
             return Err(AgentError::new(
-                AgentErrorKind::Protocol,
+                http_error_kind(status),
                 format!("GET {path} failed ({status}): {detail}"),
             ));
         }
@@ -226,7 +226,7 @@ impl Http {
         if !status.is_success() {
             let detail = resp.text().await.unwrap_or_default();
             return Err(AgentError::new(
-                AgentErrorKind::Protocol,
+                http_error_kind(status),
                 format!("{method} {path} failed ({status}): {detail}"),
             ));
         }
@@ -245,6 +245,21 @@ impl Http {
 
 fn transport_error(e: reqwest::Error) -> AgentError {
     AgentError::new(AgentErrorKind::Transport, e.to_string())
+}
+
+/// Maps an HTTP status to a failure kind without reading provider prose.
+///
+/// A rejected model/request is a configuration problem: retrying the same
+/// request cannot succeed. Auth and quota/overload/transport statuses keep
+/// the existing auth and bounded-backoff paths.
+fn http_error_kind(status: reqwest::StatusCode) -> AgentErrorKind {
+    match status.as_u16() {
+        401 | 403 => AgentErrorKind::Auth,
+        400 | 422 => AgentErrorKind::Configuration,
+        408 | 425 | 429 => AgentErrorKind::Transport,
+        code if code >= 500 => AgentErrorKind::Transport,
+        _ => AgentErrorKind::Protocol,
+    }
 }
 
 /// Checks if a file is executable (Unix: has execute bit; Windows: any file).
@@ -1391,6 +1406,28 @@ mod tests {
             session: Some(session.into()),
             ..EventMapper::default()
         }
+    }
+
+    #[test]
+    fn http_status_separates_configuration_from_transient_failures() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            http_error_kind(StatusCode::UNAUTHORIZED),
+            AgentErrorKind::Auth
+        );
+        assert_eq!(
+            http_error_kind(StatusCode::UNPROCESSABLE_ENTITY),
+            AgentErrorKind::Configuration
+        );
+        assert_eq!(
+            http_error_kind(StatusCode::TOO_MANY_REQUESTS),
+            AgentErrorKind::Transport,
+            "quota/rate limits stay on the bounded-backoff path"
+        );
+        assert_eq!(
+            http_error_kind(StatusCode::SERVICE_UNAVAILABLE),
+            AgentErrorKind::Transport
+        );
     }
 
     #[test]

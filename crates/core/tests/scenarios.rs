@@ -790,6 +790,80 @@ async fn agent_crash_and_restart_goes_red_after_three_failures() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configuration_error_goes_red_immediately_without_retrying() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [{"steps": [
+                {"error_code": {"code": -32602, "message": "model gpt-9 is not available"}}
+            ]}]})),
+        )
+        .await;
+    h.say("@bot hello").await;
+    h.quiesce().await;
+
+    let st = h.core.status(bot.id, h.main).await.unwrap();
+    assert_eq!(st.glow, Glow::Unresponsive);
+    let presence = st.presence.expect("reason");
+    assert!(presence.contains("configuration error"), "{presence}");
+    assert!(presence.contains("model gpt-9"), "{presence}");
+    assert_eq!(
+        h.prompts("bot").len(),
+        1,
+        "a permanent configuration error is surfaced, not retried"
+    );
+
+    h.advance(10 * 60 * 1000).await;
+    h.quiesce().await;
+    assert_eq!(
+        h.prompts("bot").len(),
+        1,
+        "no automatic retry loop after a configuration error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_specific_error_mode_does_not_block_other_channels() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent("bot", script(json!({"turns": [{"steps": []}]})))
+        .await;
+    let second = h.core.channel(&project_id(), "second").await.unwrap();
+    h.core.join(bot.id, second.id).await.unwrap();
+
+    // The harness is missing in #main only.
+    h.core
+        .with_engine(move |e, _| {
+            e.set_probe(
+                bot.id,
+                h.main,
+                &chaos_core::adapter::Probe::Missing {
+                    why: std::sync::Arc::from("command not found"),
+                },
+            );
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.core.status(bot.id, h.main).await.unwrap().glow,
+        Glow::Unresponsive
+    );
+    assert_ne!(
+        h.core.status(bot.id, second.id).await.unwrap().glow,
+        Glow::Unresponsive,
+        "a failure in one chat is not agent-wide"
+    );
+
+    // A ping in the healthy chat still reaches the agent.
+    h.core
+        .post(h.hx.id, second.id, "@bot are you there?", None)
+        .await
+        .unwrap();
+    h.wait_prompts("bot", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn untargeted_messages_wake_agents() {
     let mut h = Harness::new().await;
     let bot = h

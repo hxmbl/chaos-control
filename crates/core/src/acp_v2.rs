@@ -495,13 +495,10 @@ async fn run(
                                 if let Some(v2::StopReason::Error(e)) = &idle.stop_reason {
                                     let error = match e.error.as_deref() {
                                         Some(err) => {
-                                            let kind = if crate::acp::auth_like(&err.message)
-                                                || i32::from(err.code) == -32000
-                                            {
-                                                AgentErrorKind::Auth
-                                            } else {
-                                                AgentErrorKind::Protocol
-                                            };
+                                            let kind = crate::acp::kind_for(
+                                                i32::from(err.code),
+                                                &err.message,
+                                            );
                                             AgentError::new(kind, err.message.clone())
                                         }
                                         None => {
