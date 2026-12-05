@@ -37,7 +37,11 @@ for arg in "$@"; do
 done
 
 echo "==> building chaos-control ($PROFILE)"
-cargo build -p chaos-control "${CARGO_FLAGS[@]}"
+LOCKED_FLAG=()
+if [[ -f "$ROOT/Cargo.lock" ]]; then
+  LOCKED_FLAG=(--locked)
+fi
+cargo build -p chaos-control "${LOCKED_FLAG[@]}" "${CARGO_FLAGS[@]}"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 APP_NAME="Chaos Control (Dev)"
