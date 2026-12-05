@@ -272,6 +272,9 @@ struct Rt {
     activity: Option<Arc<str>>,
     /// Last runtime note (hop limit, finished silently).
     note: Option<Arc<str>>,
+    /// Chat notice posted for the current failure episode, so an identical
+    /// failure does not spam the room. Cleared when a turn completes.
+    notified_failure: Option<Arc<str>>,
     idle_since: Option<Millis>,
     /// Messages the agent posted during the in-flight turn.
     sent_in_turn: Vec<(MessageId, Arc<str>)>,
@@ -1938,7 +1941,9 @@ impl Engine {
         }
         let rt = self.rt.entry((agent, channel)).or_default();
         let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
-        rt.failures = 0;
+        // Delivery succeeded, so stop waiting to retry the batch. The failure
+        // count is cleared only when a turn completes: an accepted turn whose
+        // model then fails is still a failure (STRM-772).
         rt.retry_at = None;
         self.publish_status(agent, channel);
         chaos_log::log_with(
@@ -1984,6 +1989,11 @@ impl Engine {
             let mut retry_log = None;
             let (retry_at, red_reason) = if kind == AgentErrorKind::Auth {
                 let red = format!("needs sign-in: {error}");
+                rt.red = Some(Arc::from(red.clone()));
+                rt.retry_at = None;
+                (None, Some(red))
+            } else if kind == AgentErrorKind::Configuration {
+                let red = format!("configuration error: {error}; fix it, then mention it to retry");
                 rt.red = Some(Arc::from(red.clone()));
                 rt.retry_at = None;
                 (None, Some(red))
@@ -2082,12 +2092,30 @@ impl Engine {
             .map(|m| m.handle)
             .unwrap_or_else(|| Arc::from("agent"));
         let auth = err.kind == AgentErrorKind::Auth;
+        let configuration = err.kind == AgentErrorKind::Configuration;
         let note = if auth {
             format!("@{handle} needs to be signed in on this machine ({error}).")
+        } else if configuration {
+            format!(
+                "@{handle} has a configuration problem ({error}). Fix it, then mention it again to retry."
+            )
         } else {
             format!("@{handle} stopped before finishing ({error}). Mention it again to retry.")
         };
-        let _ = self.system_note(now, channel, &note);
+        // One notice per failure episode: repeated identical failures stay in
+        // the roster/log, not in chat. A completed turn clears this.
+        let notify = {
+            let rt = self.rt.entry((agent, channel)).or_default();
+            if rt.notified_failure.as_deref() == Some(note.as_str()) {
+                false
+            } else {
+                rt.notified_failure = Some(Arc::from(note.clone()));
+                true
+            }
+        };
+        if notify {
+            let _ = self.system_note(now, channel, &note);
+        }
         let max = self.policy.max_failures;
         let (failures, dispatch_ms, retry_at, red_reason, retry_log) = {
             let rt = self.rt.entry((agent, channel)).or_default();
@@ -2099,6 +2127,10 @@ impl Engine {
             let mut retry_log = None;
             let (retry_at, red_reason) = if auth {
                 let red = format!("needs sign-in: {error}");
+                rt.red = Some(Arc::from(red.clone()));
+                (None, Some(red))
+            } else if configuration {
+                let red = format!("configuration error: {error}; fix it, then mention it to retry");
                 rt.red = Some(Arc::from(red.clone()));
                 (None, Some(red))
             } else if failures >= max {
@@ -2248,6 +2280,14 @@ impl Engine {
         rt.status = None;
         rt.idle_since = Some(now);
         rt.turn_started = None;
+        if *outcome == TurnOutcome::Completed {
+            // A working turn recovered the agent: clear the failure episode so
+            // a later new failure is counted and announced again.
+            rt.failures = 0;
+            rt.retry_at = None;
+            rt.red = None;
+            rt.notified_failure = None;
+        }
         let level = match outcome {
             TurnOutcome::Completed => LogLevel::Info,
             TurnOutcome::Cancelled

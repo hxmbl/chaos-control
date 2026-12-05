@@ -331,6 +331,68 @@ async fn v2_error_stop_after_acceptance_is_not_retried() {
     assert!(h.by(bot.id).await.is_empty());
 }
 
+async fn failure_notes(h: &Harness) -> Vec<String> {
+    h.history()
+        .await
+        .into_iter()
+        .filter(|m| m.origin == Origin::System)
+        .map(|m| m.body.to_string())
+        .collect()
+}
+
+/// One chat notice per failure episode: an identical failure after accept is
+/// not repeated, a materially different one is, and a completed turn re-arms
+/// the notice for a later new failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_identical_failures_post_one_notice_and_recovery_rearms_it() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            v2(json!([
+                {"steps": [{"text": "Starting."}, {"error": "model overloaded"}]},
+                {"steps": [{"text": "Starting."}, {"error": "model overloaded"}]},
+                {"steps": [{"text": "Starting."}, {"error": "model overloaded"}]},
+                {"steps": [{"text": "Starting."}, {"error": "quota exhausted"}]},
+                {"steps": [send_reply("back")]},
+                {"steps": [{"text": "Starting."}, {"error": "model overloaded"}]}
+            ])),
+        )
+        .await;
+
+    h.say("@bot one").await;
+    h.until("first failure", batches_in("failed", 1)).await;
+    h.advance(2_000).await; // past the first backoff
+    h.say("@bot two").await;
+    h.until("second failure", batches_in("failed", 2)).await;
+    let notes = failure_notes(&h).await;
+    assert_eq!(notes.len(), 1, "identical failure is not repeated");
+    assert!(notes[0].contains("model overloaded"), "{}", notes[0]);
+
+    // Third identical failure turns it red; the notice is still not repeated.
+    h.advance(6_000).await; // past the second backoff
+    h.say("@bot three").await;
+    h.until("third failure", batches_in("failed", 3)).await;
+    assert_eq!(failure_notes(&h).await.len(), 1);
+
+    // A ping retries once; a materially different error is announced.
+    h.say("@bot four").await;
+    h.until("fourth failure", batches_in("failed", 4)).await;
+    let notes = failure_notes(&h).await;
+    assert_eq!(notes.len(), 2);
+    assert!(notes[1].contains("quota exhausted"), "{}", notes[1]);
+
+    // A completed turn ends the episode, so a new failure is announced again.
+    h.say("@bot five").await;
+    h.wait_message("reply", Some(bot.id)).await;
+    h.quiesce().await; // the completed turn must settle before the next one
+    h.say("@bot six").await;
+    h.until("sixth failure", batches_in("failed", 5)).await;
+    let notes = failure_notes(&h).await;
+    assert_eq!(notes.len(), 3, "recovery re-arms the notice");
+    assert!(notes[2].contains("model overloaded"), "{}", notes[2]);
+}
+
 /// The binary over real stdio, raw v2 JSON-RPC (the way the ACP TCK's v2
 /// suite drives it), and the same binary still answering a v1 `initialize`.
 #[test]

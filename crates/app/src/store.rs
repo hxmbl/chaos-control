@@ -3408,16 +3408,28 @@ impl ChatStore {
                         .agent_statuses
                         .insert((status.agent, status.channel), status.clone());
                 }
-                let id = agent_id(status.agent);
-                if let Some(agent) = self.workspace.agents.iter_mut().find(|a| a.id == id) {
-                    let prev = format!("{:?}", agent.state);
-                    agent.state = match status.glow {
+                let aggregated = self.core.as_ref().and_then(|attached| {
+                    let statuses: Vec<_> = attached
+                        .agent_statuses
+                        .iter()
+                        .filter(|((agent, _), _)| *agent == status.agent)
+                        .map(|(_, s)| s.clone())
+                        .collect();
+                    aggregate_agent_status(&statuses)
+                });
+                let (state, presence) = aggregated.unwrap_or_else(|| {
+                    let state = match status.glow {
                         ct::Glow::Active => AgentState::Active,
                         ct::Glow::Sleeping => AgentState::Sleeping,
                         ct::Glow::Unresponsive => AgentState::Unresponsive,
                     };
-                    let presence = status
-                        .presence
+                    (state, status.presence.clone())
+                });
+                let id = agent_id(status.agent);
+                if let Some(agent) = self.workspace.agents.iter_mut().find(|a| a.id == id) {
+                    let prev = format!("{:?}", agent.state);
+                    agent.state = state;
+                    let presence_note = presence
                         .as_ref()
                         .map(|p| format!(" ({})", p))
                         .unwrap_or_default();
@@ -3429,10 +3441,10 @@ impl ChatStore {
                             agent.name,
                             prev.to_lowercase(),
                             agent.state,
-                            presence
+                            presence_note
                         ),
                     );
-                    agent.presence = status.presence.clone();
+                    agent.presence = presence;
                 } else {
                     crate::debug::log(
                         crate::debug::Level::Warn,
@@ -3672,6 +3684,35 @@ fn former_project_agent_mention<'a>(
 
 fn agent_id(member: ct::MemberId) -> Id {
     Id(CORE_AGENT_BASE.saturating_add(member.0 as u32))
+}
+
+/// The roster state for one agent across every channel it is in.
+///
+/// Unresponsive wins over Active, which wins over Sleeping: a healthy status
+/// from one chat must not erase a failure reported by another. The presence
+/// line comes from the most severe status that has one, so the tooltip keeps
+/// the failure reason instead of whichever channel reported last.
+fn aggregate_agent_status(
+    statuses: &[chaos_core::engine::AgentStatus],
+) -> Option<(AgentState, Option<Arc<str>>)> {
+    fn rank(glow: ct::Glow) -> u8 {
+        match glow {
+            ct::Glow::Unresponsive => 2,
+            ct::Glow::Active => 1,
+            ct::Glow::Sleeping => 0,
+        }
+    }
+    let best = statuses.iter().map(|s| rank(s.glow)).max()?;
+    let presence = statuses
+        .iter()
+        .filter(|s| rank(s.glow) == best)
+        .find_map(|s| s.presence.clone());
+    let state = match best {
+        2 => AgentState::Unresponsive,
+        1 => AgentState::Active,
+        _ => AgentState::Sleeping,
+    };
+    Some((state, presence))
 }
 
 fn core_message_id(id: Id) -> Option<ct::MessageId> {
@@ -4947,6 +4988,42 @@ mod apply_core_event_tests {
         assert_eq!(a.state, AgentState::Active);
         assert_eq!(a.presence.as_deref(), Some("thinking"));
         assert_eq!(sink.notifies, 1);
+    }
+
+    #[test]
+    fn unresponsive_status_beats_a_healthy_channel_regardless_of_order() {
+        let agent = ct::MemberId(5);
+        let main = ct::ChannelId(1);
+        let other = ct::ChannelId(2);
+        let red = AgentStatus {
+            agent,
+            channel: main,
+            glow: ct::Glow::Unresponsive,
+            presence: Some(Arc::from("needs sign-in: expired")),
+        };
+        let green = AgentStatus {
+            agent,
+            channel: other,
+            glow: ct::Glow::Active,
+            presence: Some(Arc::from("working")),
+        };
+
+        for order in [[red.clone(), green.clone()], [green.clone(), red.clone()]] {
+            let (state, presence) = aggregate_agent_status(&order).unwrap();
+            assert_eq!(state, AgentState::Unresponsive);
+            assert_eq!(presence.as_deref(), Some("needs sign-in: expired"));
+        }
+
+        // With nothing red, Active dominates Sleeping and keeps a presence.
+        let sleeping = AgentStatus {
+            agent,
+            channel: main,
+            glow: ct::Glow::Sleeping,
+            presence: None,
+        };
+        let (state, presence) = aggregate_agent_status(&[sleeping, green]).unwrap();
+        assert_eq!(state, AgentState::Active);
+        assert_eq!(presence.as_deref(), Some("working"));
     }
 
     #[test]

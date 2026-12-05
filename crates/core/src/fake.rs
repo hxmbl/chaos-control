@@ -116,6 +116,9 @@ pub enum Step {
     /// first step, a JSON-RPC error answers the prompt (not accepted);
     /// later, the turn ends `idle` with an `error` stop reason.
     Error(String),
+    /// Like [`Step::Error`], with a specific JSON-RPC error code (for example
+    /// `-32602` for a configuration/model error).
+    ErrorCode { code: i32, message: String },
     /// Exit (binary) or drop the connection (in-process) without answering.
     Exit,
 }
@@ -532,7 +535,7 @@ impl FakeAgent {
         };
         let stop = match ending {
             Ending::Stop(stop) => stop,
-            Ending::Error(msg) => return wire.fail(msg),
+            Ending::Error { code, message } => return wire.fail(code, message),
             Ending::Dropped => return,
             Ending::Done => match turn.stop.as_deref() {
                 Some("cancelled") => Stop::Cancelled,
@@ -600,7 +603,13 @@ impl FakeAgent {
                     }
                 }
                 Step::SleepMs(ms) => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
-                Step::Error(msg) => return Ending::Error(msg),
+                Step::Error(msg) => {
+                    return Ending::Error {
+                        code: -32603,
+                        message: msg,
+                    };
+                }
+                Step::ErrorCode { code, message } => return Ending::Error { code, message },
                 Step::Exit => {
                     if self.is_binary {
                         std::process::exit(3);
@@ -621,7 +630,10 @@ enum Ending {
     /// Ran every step; answer with the turn's scripted stop reason.
     Done,
     Stop(Stop),
-    Error(String),
+    Error {
+        code: i32,
+        message: String,
+    },
     /// Exited or dropped the connection without answering.
     Dropped,
 }
@@ -924,11 +936,11 @@ impl Wire {
     }
 
     /// Ends the turn with a scripted error.
-    fn fail(self, msg: String) {
+    fn fail(self, code: i32, msg: String) {
         match self {
             Wire::V1 { responder, .. } => {
                 if let Some(r) = responder {
-                    let _ = r.respond_with_error(acp::Error::new(-32603, msg));
+                    let _ = r.respond_with_error(acp::Error::new(code, msg));
                 }
             }
             Wire::V2 { cx, session, .. } => Self::v2_update(
@@ -936,7 +948,7 @@ impl Wire {
                 &session,
                 v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
                     v2::IdleStateUpdate::new().stop_reason(v2::StopReason::Error(
-                        v2::ErrorStopReason::new().error(v2::Error::new(-32603, msg)),
+                        v2::ErrorStopReason::new().error(v2::Error::new(code, msg)),
                     )),
                 )),
             ),

@@ -524,9 +524,19 @@ pub(crate) fn auth_like(message: &str) -> bool {
 }
 
 pub(crate) fn error_kind(e: &acp::Error) -> AgentErrorKind {
-    let text = format!("{e}");
-    if auth_like(&text) || i32::from(e.code) == -32000 {
+    kind_for(i32::from(e.code), &format!("{e}"))
+}
+
+/// Classifies an ACP error by its JSON-RPC code, with the message only as a
+/// fallback (some agents report sign-in problems with their own code).
+pub(crate) fn kind_for(code: i32, message: &str) -> AgentErrorKind {
+    if code == -32000 || auth_like(message) {
+        // ACP reserves -32000 for "authentication required".
         AgentErrorKind::Auth
+    } else if code == -32602 {
+        // Invalid params: a model/configuration choice the agent cannot use.
+        // Retrying the same request cannot succeed, so surface it promptly.
+        AgentErrorKind::Configuration
     } else {
         AgentErrorKind::Protocol
     }

@@ -217,6 +217,10 @@ pub enum AgentErrorKind {
     Protocol,
     /// The connection broke.
     Transport,
+    /// Permanent configuration problem (for example the selected model is
+    /// unavailable). Retrying the same request will not help, so surface it
+    /// immediately instead of waiting for the failure threshold.
+    Configuration,
 }
 
 #[derive(Clone, Debug)]
