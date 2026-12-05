@@ -32,3 +32,12 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[patch.crates-io]
+# STRM-381: grid 0.18.0 (transitive via taffy 0.9.0 <- gpui 0.2.2) is
+# affected by GHSA-38c5-483c-4qqp / CVE-2026-42199 (expand_rows overflow).
+# Upstream fix is grid 1.0.1 (becheran/grid@be213bd3). gpui 0.2.2 pins
+# taffy =0.9.0 which requires grid ^0.18.0, so we backport the fix onto
+# vendored grid 0.18.0 (MetalSharp-style) instead of vendoring taffy.
+# Remove when gpui/taffy resolves to grid >=1.0.1.
+grid = { path = "vendor/grid" }
