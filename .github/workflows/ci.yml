@@ -105,3 +105,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
+      - name: Bundle dev app
+        run: scripts/dev-app --no-launch
