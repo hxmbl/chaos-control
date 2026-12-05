@@ -1878,7 +1878,7 @@ impl ChatStore {
             _events: task,
         });
         // Probe the harnesses without a fresh cached list, in the background.
-        self.refresh_models(cx);
+        self.refresh_models(false, cx);
         self.load_ping_answers(cx);
         self.load_nicknames(cx);
         self.load_former_project_agents(cx);
@@ -1971,7 +1971,7 @@ impl ChatStore {
     /// core's own tokio runtime (`Core::probe_models`), and its answer is
     /// written to the cache and lands in the picker. A harness whose probe
     /// failed is left alone for `PROBE_RETRY`.
-    pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_models(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
         let Some(attached) = &mut self.core else {
             return;
         };
@@ -2016,7 +2016,7 @@ impl ChatStore {
                     }
                     match found {
                         Ok(cached) => store.set_models(id, cached.models(), cx),
-                        Err(e) => store.note_models(id, Some(short_reason(&e)), cx),
+                        Err(e) => store.note_models(id, Some(short_reason(&e)), user_initiated, cx),
                     }
                 })
                 .ok();
@@ -2041,15 +2041,31 @@ impl ChatStore {
     }
 
     /// Discovery for `id` ended without a list (`why` when it failed).
-    fn note_models(&mut self, id: &str, why: Option<Arc<str>>, cx: &mut impl EventSink) {
-        if let Some(entry) = self
+    fn note_models(
+        &mut self,
+        id: &str,
+        why: Option<Arc<str>>,
+        user_initiated: bool,
+        cx: &mut impl EventSink,
+    ) {
+        let Some(entry) = self
             .core
             .as_mut()
             .and_then(|a| a.models.values_mut().find(|m| m.harness.id == id))
-        {
-            entry.note = why;
-            cx.notify();
+        else {
+            return;
+        };
+        entry.note = why.clone();
+        if user_initiated && let Some(why) = why {
+            let name = entry.harness.name;
+            cx.emit(StoreEvent::Notice {
+                severity: Severity::Warning,
+                title: Arc::from(format!("{name} models unavailable")),
+                body: Some(why),
+                key: Some(Arc::from(format!("harness:{id}:discover"))),
+            });
         }
+        cx.notify();
     }
 
     /// Adds the member running `model` on `harness` to this project. It
@@ -2964,7 +2980,16 @@ impl ChatStore {
                 }
                 cx.notify();
             }
-            Err(error) => self.system_note(&format!("Could not resolve approval: {error}"), cx),
+            Err(error) => {
+                let body = format!("Could not resolve approval: {error}");
+                self.system_note(&body, cx);
+                cx.emit(StoreEvent::Notice {
+                    severity: Severity::Error,
+                    title: Arc::from("Approval failed"),
+                    body: Some(Arc::from(body)),
+                    key: Some(Arc::from(format!("approval:{}", id.as_str()))),
+                });
+            }
         }
     }
 
@@ -3579,6 +3604,19 @@ impl ChatStore {
                             outcome.error.as_deref().unwrap_or("none")
                         ),
                     );
+                    if outcome.state == ApprovalOutcomeState::Failed {
+                        cx.emit(StoreEvent::Notice {
+                            severity: Severity::Error,
+                            title: Arc::from("Approval failed"),
+                            body: outcome.error.clone().or_else(|| {
+                                Some(Arc::from("The approval could not be completed."))
+                            }),
+                            key: Some(Arc::from(format!(
+                                "approval:{}",
+                                outcome.cc_request_id.as_str()
+                            ))),
+                        });
+                    }
                     self.approval_notices.insert(
                         0,
                         ApprovalNotice {

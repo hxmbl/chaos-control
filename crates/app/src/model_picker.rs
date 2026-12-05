@@ -127,7 +127,7 @@ impl ModelPicker {
         self.choosing = None;
         self.input.update(cx, |i, cx| i.clear(cx));
         window.focus(&self.input.focus_handle(cx));
-        self.store.update(cx, |s, cx| s.refresh_models(cx));
+        self.store.update(cx, |s, cx| s.refresh_models(true, cx));
         cx.notify();
     }
 
