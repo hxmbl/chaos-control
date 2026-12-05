@@ -157,6 +157,7 @@ impl Conversation {
             | StoreEvent::ApprovalRequested
             | StoreEvent::ApprovalResolved
             | StoreEvent::Chats
+            | StoreEvent::AliasNotSaved { .. }
             | StoreEvent::Ping { .. } => {}
         });
         Self {

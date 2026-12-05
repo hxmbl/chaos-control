@@ -3,7 +3,7 @@
 
 mod common;
 
-use chaos_core::{mcp, types::*};
+use chaos_core::{host::AliasRefusal, mcp, types::*};
 use common::*;
 use serde_json::{Value, json};
 
@@ -230,6 +230,49 @@ async fn a_humans_display_name_is_addressable_and_a_rename_replaces_it() {
     // previous alias goes.
     h.core.human("hx", "Hx", h.main).await.unwrap();
     assert!(h.core.nicknames(h.hx.id).await.unwrap().is_empty());
+    h.quiesce().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_reports_the_alias_it_kept_or_refused() {
+    let mut h = Harness::new().await;
+    // Someone else's handle, so a rename to it can be refused as taken.
+    let _bot = h.agent("bot", script(json!({"turns": []}))).await;
+
+    // The handle already reaches the human, so "Hx" needs no nickname.
+    let identity = h.core.human_with_alias("hx", "Hx", h.main).await.unwrap();
+    assert_eq!(identity.alias, None);
+    assert_eq!(identity.refused, None);
+
+    // A plain rename becomes the alias.
+    let identity = h.core.human_with_alias("hx", "d2k", h.main).await.unwrap();
+    assert_eq!(identity.alias.as_deref(), Some("d2k"));
+    assert_eq!(identity.refused, None);
+
+    // A name that isn't a mention token is reported, with the kept alias.
+    let identity = h
+        .core
+        .human_with_alias("hx", "D. K.", h.main)
+        .await
+        .unwrap();
+    assert_eq!(identity.alias.as_deref(), Some("d2k"));
+    assert_eq!(identity.refused, Some(AliasRefusal::NotAToken));
+
+    // So is a name somebody else already answers to.
+    let identity = h.core.human_with_alias("hx", "bot", h.main).await.unwrap();
+    assert_eq!(identity.alias.as_deref(), Some("d2k"));
+    assert_eq!(identity.refused, Some(AliasRefusal::Taken));
+
+    // A refused name on a person with no older alias reports just the handle.
+    let identity = h.core.human_with_alias("hx", "Hx", h.main).await.unwrap();
+    assert_eq!(identity.alias, None);
+    let identity = h
+        .core
+        .human_with_alias("hx", "still not a token", h.main)
+        .await
+        .unwrap();
+    assert_eq!(identity.alias, None);
+    assert_eq!(identity.refused, Some(AliasRefusal::NotAToken));
     h.quiesce().await;
 }
 

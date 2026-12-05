@@ -27,6 +27,7 @@ mod settings;
 mod sidebar;
 mod store;
 mod titlebar;
+mod toast;
 mod workspace;
 
 use gpui::{

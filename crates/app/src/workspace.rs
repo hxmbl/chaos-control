@@ -26,8 +26,9 @@ use crate::{
     right_sidebar::RightSidebar,
     search::{FocusSearch, PILL_HEIGHT, Search, SearchEvent},
     sidebar::Sidebar,
-    store::ChatStore,
+    store::{ChatStore, StoreEvent},
     titlebar::Titlebar,
+    toast::{self, ToastHost},
 };
 
 /// The sidebars start just under the titlebar.
@@ -90,6 +91,8 @@ pub struct Workspace {
     model_picker: Entity<ModelPicker>,
     conversation: Entity<Conversation>,
     composer: Entity<Composer>,
+    /// Transient notifications, installed as the app-wide toast target.
+    toasts: Entity<ToastHost>,
     /// The composer's height on the last paint, which sets the clearance
     /// under the conversation (see [`composer_clearance`]).
     composer_height: Pixels,
@@ -240,6 +243,22 @@ impl Workspace {
         // The model picker draws in the pane layer; Agent Status opens it.
         let model_picker = cx.new(|cx| ModelPicker::new(store.clone(), window, cx));
         let picker_changed = cx.observe(&model_picker, |_, _, cx| cx.notify());
+
+        // Transient notifications live over the room and below the profile
+        // editor and search; the store reports profile aliases that couldn't be
+        // saved (STRM-833).
+        let toasts = cx.new(|_| ToastHost::new());
+        toast::init(&toasts, cx);
+        let alias_notices = cx.subscribe(&store, |_, _, event, cx| {
+            if let StoreEvent::AliasNotSaved {
+                refused,
+                kept,
+                handle,
+            } = event
+            {
+                toast::show(cx, toast::alias_not_saved(*refused, kept.clone(), handle));
+            }
+        });
         let picker_events =
             cx.subscribe_in(
                 &model_picker,
@@ -275,6 +294,7 @@ impl Workspace {
                 .new(|cx| Conversation::new(store.clone(), pane.clone(), composer.clone(), cx)),
             pane,
             composer,
+            toasts,
             composer_height: COMPOSER_ONE_LINE,
             side_focus,
             profile: loaded_profile,
@@ -292,6 +312,7 @@ impl Workspace {
                 picker_events,
                 approval_events,
                 ping_alerts,
+                alias_notices,
             ]
             .into_iter()
             .chain(focus_subscriptions)
@@ -439,6 +460,10 @@ impl Render for Workspace {
                             cx,
                         ))
                     })
+                    // Toasts sit over the room but under the profile editor and
+                    // search, and outside the pane so they never reflow it
+                    // (STRM-833).
+                    .child(self.toasts.clone())
                     .children(self.profile_editor_overlay(right, window, cx)),
             )
             // Edge hover zones: watch every pointer move (capture phase, so
