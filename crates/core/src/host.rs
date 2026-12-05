@@ -128,6 +128,46 @@ pub struct AgentSpec {
     pub ping_answers: Option<PingAnswers>,
 }
 
+/// Why a human's display name couldn't also become their `@` alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasRefusal {
+    /// The name is empty.
+    Empty,
+    /// The name is longer than a mention token may be.
+    TooLong,
+    /// The name isn't a whole mention token (it has spaces, punctuation, ...).
+    NotAToken,
+    /// The name is one of the broadcast words (`everyone`, `here`, `channel`).
+    Reserved,
+    /// Someone else's handle or nickname already reaches this name.
+    Taken,
+}
+
+impl From<crate::policy::NicknameShape> for AliasRefusal {
+    fn from(shape: crate::policy::NicknameShape) -> Self {
+        match shape {
+            crate::policy::NicknameShape::Empty => AliasRefusal::Empty,
+            crate::policy::NicknameShape::TooLong => AliasRefusal::TooLong,
+            crate::policy::NicknameShape::NotAToken => AliasRefusal::NotAToken,
+            crate::policy::NicknameShape::Reserved => AliasRefusal::Reserved,
+        }
+    }
+}
+
+/// The member and how their display name reaches people after a rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HumanIdentity {
+    pub member: Member,
+    /// The nickname that currently stands in for the display name, when it is
+    /// not the handle. On a refusal this is the alias kept from an earlier
+    /// name, if there was one.
+    pub alias: Option<Arc<str>>,
+    /// `Some` when this display name couldn't become an alias. The name is
+    /// still saved; `@handle` always works and `alias` (when present) is the
+    /// older token that was kept.
+    pub refused: Option<AliasRefusal>,
+}
+
 // ---------- handle ----------
 
 type EngineFn = Box<dyn FnOnce(&mut Engine, Millis) + Send>;
@@ -1348,6 +1388,18 @@ impl Core {
         name: &str,
         channel: ChannelId,
     ) -> Result<Member, String> {
+        Ok(self.human_with_alias(handle, name, channel).await?.member)
+    }
+
+    /// Same as [`Core::human`], but also reports whether the display name
+    /// became an `@` alias. Callers that rename a person use this to explain a
+    /// name that can't be addressed (STRM-833).
+    pub async fn human_with_alias(
+        &self,
+        handle: &str,
+        name: &str,
+        channel: ChannelId,
+    ) -> Result<HumanIdentity, String> {
         let (handle, name) = (handle.to_string(), name.to_string());
         self.with_engine(move |e, now| {
             let m = e.ensure_member(MemberKind::Human, &handle, &name)?;
@@ -1357,8 +1409,12 @@ impl Core {
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             e.join_project(&ch.project, m.id, now)?;
             e.join(channel, &m, now)?;
-            sync_human_nickname(e, &m, now)?;
-            Ok::<_, rusqlite::Error>(m)
+            let (alias, refused) = sync_human_nickname(e, &m, now)?;
+            Ok::<_, rusqlite::Error>(HumanIdentity {
+                member: m,
+                alias,
+                refused,
+            })
         })
         .await?
         .map_err(|e| e.to_string())
@@ -2352,29 +2408,35 @@ struct Actor {
 /// nickname is skipped rather than refused. The old alias is dropped only once
 /// the new name is addressable, so a rename that can't produce an alias never
 /// silently loses the previous one (STRM-821).
-fn sync_human_nickname(engine: &Engine, member: &Member, now: Millis) -> rusqlite::Result<()> {
-    let Ok(nickname) = crate::policy::check_nickname(&member.name) else {
-        // Not a mention token: keep the previous alias so the human stays
-        // addressable by the name they had.
-        return Ok(());
+///
+/// Returns the alias now standing in for the display name and, when the name
+/// itself couldn't be used, why. A refusal keeps the previous alias, if any,
+/// and reports it so the UI can say which `@name` still works (STRM-833).
+fn sync_human_nickname(
+    engine: &Engine,
+    member: &Member,
+    now: Millis,
+) -> rusqlite::Result<(Option<Arc<str>>, Option<AliasRefusal>)> {
+    let previous = engine.store().nicknames_of(member.id)?.into_iter().next();
+    let nickname = match crate::policy::check_nickname(&member.name) {
+        Ok(nickname) => nickname,
+        Err(shape) => {
+            // Not a mention token: keep the previous alias so the human stays
+            // addressable by the name they had.
+            return Ok((previous, Some(shape.into())));
+        }
     };
     // A name that differs from the handle only by case is already reachable
     // through the case-insensitive handle match.
-    let addressable = if nickname.eq_ignore_ascii_case(&member.handle) {
-        true
-    } else {
+    if !nickname.eq_ignore_ascii_case(&member.handle) {
         match engine.store().mention_owner(&nickname)? {
             // Already someone else's handle or nickname: keep the old alias.
-            Some(owner) if owner != member.id => false,
-            Some(_) => true,
-            None => {
-                engine.store().add_nickname(member.id, &nickname, now)?;
-                true
+            Some(owner) if owner != member.id => {
+                return Ok((previous, Some(AliasRefusal::Taken)));
             }
+            Some(_) => {}
+            None => engine.store().add_nickname(member.id, &nickname, now)?,
         }
-    };
-    if !addressable {
-        return Ok(());
     }
     // All of a human's nicknames come from this path, so the current display
     // name is the only one to keep. This also drops an alias preserved across
@@ -2384,7 +2446,9 @@ fn sync_human_nickname(engine: &Engine, member: &Member, now: Millis) -> rusqlit
             engine.store().remove_nickname(member.id, &stale)?;
         }
     }
-    Ok(())
+    // The handle itself reaches the person; no nickname is needed for it.
+    let alias = (!nickname.eq_ignore_ascii_case(&member.handle)).then(|| Arc::from(nickname));
+    Ok((alias, None))
 }
 
 impl Actor {

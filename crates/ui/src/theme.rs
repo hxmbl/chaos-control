@@ -1,7 +1,8 @@
 //! Calm palette from the wireframe: generous radii on a warm off-white, with
 //! separation from background steps rather than outlines. Colour carries
-//! meaning only: `accent` is "you / unread / on", `status_*` is agent state.
-//! Dark mode follows the OS appearance. Sizes live in [`crate::tokens`].
+//! meaning only: `accent` is "you / unread / on", `status_*` is agent state and
+//! `notice_*` is the severity of a transient notification. Dark mode follows
+//! the OS appearance. Sizes live in [`crate::tokens`].
 
 use gpui::{App, BoxShadow, Global, Hsla, WindowAppearance, point, px, rgb};
 use model::AgentState;
@@ -51,6 +52,11 @@ pub struct Theme {
     pub status_active: Hsla,
     pub status_sleeping: Hsla,
     pub status_unresponsive: Hsla,
+    /// Notification severity, carried by the icon and its label; never the
+    /// only signal. Amber warning sits between the agent-state green and red.
+    pub notice_info: Hsla,
+    pub notice_warning: Hsla,
+    pub notice_error: Hsla,
     pub selection: Hsla,
     shadow_near: Hsla,
     shadow_far: Hsla,
@@ -80,6 +86,9 @@ impl Theme {
             status_active: c(0x22b35e),
             status_sleeping: c(0x3b82f6),
             status_unresponsive: c(0xef4444),
+            notice_info: c(0x2563eb),
+            notice_warning: c(0xb45309),
+            notice_error: c(0xdc2626),
             selection: c(0x6e56cf).opacity(0.22),
             shadow_near: c(0x1f1e1c).opacity(0.04),
             shadow_far: c(0x1f1e1c).opacity(0.12),
@@ -105,6 +114,9 @@ impl Theme {
             status_active: c(0x3ddc84),
             status_sleeping: c(0x60a5fa),
             status_unresponsive: c(0xff5c5c),
+            notice_info: c(0x60a5fa),
+            notice_warning: c(0xf59e0b),
+            notice_error: c(0xf87171),
             selection: c(0x9b87f5).opacity(0.3),
             shadow_near: c(0x000000).opacity(0.3),
             shadow_far: c(0x000000).opacity(0.5),

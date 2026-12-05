@@ -16,6 +16,7 @@ use chaos_core::{
     approval::{ApprovalChoices, ApprovalId, ApprovalOutcomeState, ApprovalRequest},
     engine::CoreEvent,
     harness::{self, Catalog, HarnessModels, ModelInfo, ModelSource},
+    host::AliasRefusal,
     model_cache::{self, CachedModels, Freshness},
     types as ct,
 };
@@ -205,6 +206,14 @@ pub enum StoreEvent {
     /// The approval shown in the pane was resolved elsewhere (for example on
     /// disconnect): advance to the next queued request or close the pane.
     ApprovalResolved,
+    /// A profile rename was saved, but the new display name couldn't become
+    /// an `@` alias (STRM-833). `kept` is the older alias that still reaches
+    /// the human, when there was one.
+    AliasNotSaved {
+        refused: AliasRefusal,
+        kept: Option<Arc<str>>,
+        handle: Arc<str>,
+    },
 }
 
 /// Someone who has read up to a message (Slack/iMessage-style read marks).
@@ -762,12 +771,26 @@ impl ChatStore {
         let core = attached.link.core.clone();
         let shown = shown.to_string();
         cx.spawn(async move |this, cx| {
-            match core.human(&handle, &shown, main).await {
+            match core.human_with_alias(&handle, &shown, main).await {
                 // Core keeps the display name as a nickname so `@name`
                 // reaches the human; refresh the cache the chat highlights
-                // mentions from (STRM-644 follow-up).
-                Ok(_) => {
-                    this.update(cx, |store, cx| store.load_nicknames(cx)).ok();
+                // mentions from (STRM-644 follow-up), and say so when the
+                // name couldn't become an alias (STRM-833).
+                Ok(identity) => {
+                    let refused = identity.refused;
+                    let kept = identity.alias;
+                    let handle = identity.member.handle;
+                    this.update(cx, |store, cx| {
+                        if let Some(refused) = refused {
+                            cx.emit(StoreEvent::AliasNotSaved {
+                                refused,
+                                kept,
+                                handle,
+                            });
+                        }
+                        store.load_nicknames(cx);
+                    })
+                    .ok();
                 }
                 Err(error) => crate::debug::log(
                     crate::debug::Level::Error,
