@@ -3608,10 +3608,9 @@ impl ChatStore {
                         cx.emit(StoreEvent::Notice {
                             severity: Severity::Error,
                             title: Arc::from("Approval failed"),
-                            body: outcome
-                                .error
-                                .clone()
-                                .or_else(|| Some(Arc::from("The approval could not be completed."))),
+                            body: outcome.error.clone().or_else(|| {
+                                Some(Arc::from("The approval could not be completed."))
+                            }),
                             key: Some(Arc::from(format!(
                                 "approval:{}",
                                 outcome.cc_request_id.as_str()
