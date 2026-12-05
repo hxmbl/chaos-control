@@ -245,19 +245,34 @@ impl Workspace {
         let picker_changed = cx.observe(&model_picker, |_, _, cx| cx.notify());
 
         // Transient notifications live over the room and below the profile
-        // editor and search; the store reports profile aliases that couldn't be
-        // saved (STRM-833).
+        // editor and search; the store reports aliases that couldn't be saved
+        // (STRM-833) and shell-level outcomes such as agent state changes.
         let toasts = cx.new(|_| ToastHost::new());
         toast::init(&toasts, cx);
-        let alias_notices = cx.subscribe(&store, |_, _, event, cx| {
-            if let StoreEvent::AliasNotSaved {
+        let notices = cx.subscribe(&store, |_, _, event, cx| match event {
+            StoreEvent::AliasNotSaved {
                 refused,
                 kept,
                 handle,
-            } = event
-            {
+            } => {
                 toast::show(cx, toast::alias_not_saved(*refused, kept.clone(), handle));
             }
+            StoreEvent::Notice {
+                severity,
+                title,
+                body,
+                key,
+            } => {
+                let mut toast = toast::Toast::new(*severity, title.to_string());
+                if let Some(body) = body {
+                    toast = toast.body(body.to_string());
+                }
+                if let Some(key) = key {
+                    toast = toast.key(key.to_string());
+                }
+                toast::show(cx, toast);
+            }
+            _ => {}
         });
         let picker_events =
             cx.subscribe_in(
@@ -312,7 +327,7 @@ impl Workspace {
                 picker_events,
                 approval_events,
                 ping_alerts,
-                alias_notices,
+                notices,
             ]
             .into_iter()
             .chain(focus_subscriptions)
