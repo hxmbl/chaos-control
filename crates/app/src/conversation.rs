@@ -491,6 +491,12 @@ impl Conversation {
                         div()
                             .flex_1()
                             .min_w_0()
+                            // Reserve a right rail for the hover action bar
+                            // (absolute at the row's bottom-right): its width
+                            // plus a gap, always — not just while hovered — so
+                            // the bar only ever sits over empty space and
+                            // appears without reflowing the message (STRM-761).
+                            .pr(hover_action_clearance())
                             .flex()
                             .flex_col()
                             .when(show_header, |d| {
@@ -988,6 +994,21 @@ fn ease_out(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
 
+/// Width of the hover action bar: three small buttons (Reply, Copy, More),
+/// the gaps between them and the bar's own padding (STRM-761).
+fn hover_action_bar_width() -> Pixels {
+    size::BUTTON_SM * 3. + space::X1 * 2. + space::X0_5 * 2.
+}
+
+/// Right-hand space the message content column keeps clear of hover actions:
+/// the bar's width plus a gap between the text and the bar. The bar is
+/// absolutely positioned at the row's bottom-right, so reserving this rail
+/// unconditionally is what keeps it off the message text, reaction chips
+/// and read marks without any layout shift when it appears (STRM-761).
+fn hover_action_clearance() -> Pixels {
+    hover_action_bar_width() + space::X2
+}
+
 /// Background strength of the ping pulse on `id`, `0.` when `pulse` names a
 /// different message or the pulse has finished. Keyed on the message's own
 /// identity, so a pinged reply pulses itself, not its quoted parent or any
@@ -1224,6 +1245,19 @@ fn initial(name: &str, t: &ui::Theme) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_action_clearance_covers_the_bar_plus_a_gap() {
+        // 3 buttons at BUTTON_SM, 2 gaps and the bar's padding.
+        assert_eq!(hover_action_bar_width(), px(96.));
+        // ...plus a gap, so the reserved rail swallows the whole bar
+        // without the text touching it (STRM-761).
+        assert_eq!(hover_action_clearance(), px(104.));
+        assert_eq!(
+            hover_action_clearance() - hover_action_bar_width(),
+            space::X2
+        );
+    }
 
     #[test]
     fn ping_pulse_fades_in_and_out_twice_then_stops() {
