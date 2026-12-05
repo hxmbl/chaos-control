@@ -380,6 +380,11 @@ pub struct Settings {
     /// Experiment: search results open in the pane instead of the dropdown.
     /// Off by default.
     pub search_in_pane: bool,
+    /// The terminal command to use when opening the workspace in a terminal.
+    /// On macOS, common values are "Terminal.app", "iTerm", "Warp", etc.
+    /// On Linux, this might be a command like "gnome-terminal", "konsole", etc.
+    /// The terminal will be spawned with the project directory as its working directory.
+    pub terminal: Option<Arc<str>>,
 }
 
 #[cfg(test)]
