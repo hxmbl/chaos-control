@@ -641,6 +641,26 @@ type MentionScore = (
     u64, // age (smaller = more recent)
 );
 
+/// Broadcast mention targets offered alongside individual members in the
+/// composer's mention autocomplete (STRM-838). Selecting either inserts the
+/// plain mention text; `@all` is an alias for `@everyone` (STRM-837) and both
+/// already highlight and notify in core. They are suggestions only — they are
+/// not added to member lists (e.g. `ChatStore::highlight_members`).
+fn broadcast_mention_candidates() -> Vec<MentionCandidate> {
+    vec![
+        MentionCandidate {
+            handle: "all".into(),
+            name: "all".into(),
+            nicknames: Vec::new(),
+        },
+        MentionCandidate {
+            handle: "everyone".into(),
+            name: "everyone".into(),
+            nicknames: Vec::new(),
+        },
+    ]
+}
+
 fn filter_mentions(
     candidates: &[MentionCandidate],
     query: &str,
@@ -1205,7 +1225,9 @@ impl Composer {
             }
             return false;
         };
-        let candidates = self.store.read(cx).mention_candidates();
+        let mut candidates = self.store.read(cx).mention_candidates();
+        // Broadcast targets are offered alongside individual members (STRM-838).
+        candidates.extend(broadcast_mention_candidates());
         let matches = filter_mentions(&candidates, &query, &self.mention_usage, now_secs());
         if matches.is_empty() {
             let changed = self.mention.take().is_some();
@@ -2054,6 +2076,45 @@ mod tests {
         assert_eq!(cx.first().map(|c| c.handle.as_ref()), Some("claude"));
         assert_eq!(filter_mentions(&candidates, "", &usage, 0).len(), 2);
         assert!(filter_mentions(&candidates, "zzz", &usage, 0).is_empty());
+    }
+
+    #[test]
+    fn mention_autocomplete_offers_all_and_everyone() {
+        let usage = std::collections::HashMap::new();
+        // What `refresh_mention` feeds `filter_mentions`: members + broadcasts.
+        let mut candidates = vec![MentionCandidate {
+            handle: "claude".into(),
+            name: "Claude Code".into(),
+            nicknames: vec![],
+        }];
+        candidates.extend(broadcast_mention_candidates());
+
+        let has = |matches: &[MentionCandidate], handle: &str| {
+            matches.iter().any(|c| c.handle.as_ref() == handle)
+        };
+
+        // Typing `@` suggests both entries alongside individual members.
+        let all = filter_mentions(&candidates, "", &usage, 0);
+        assert!(has(&all, "all"), "typing `@` shows @all");
+        assert!(has(&all, "everyone"), "typing `@` shows @everyone");
+        assert!(has(&all, "claude"), "individual members are kept");
+
+        // Typing a prefix narrows the list to the matching entries.
+        let al = filter_mentions(&candidates, "al", &usage, 0);
+        assert!(has(&al, "all"), "`@al` shows @all");
+        assert!(!has(&al, "everyone"), "`@al` hides @everyone");
+        let ev = filter_mentions(&candidates, "ev", &usage, 0);
+        assert!(has(&ev, "everyone"), "`@ev` shows @everyone");
+        assert!(!has(&ev, "all"), "`@ev` hides @all");
+
+        // Broadcast entries are synthetic; they never shadow a real member.
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|c| c.handle.as_ref() == "all" || c.handle.as_ref() == "everyone")
+                .count(),
+            2
+        );
     }
 
     #[test]
