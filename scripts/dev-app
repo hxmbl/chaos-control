@@ -20,10 +20,10 @@ cd "$ROOT"
 
 PROFILE="debug"
 LAUNCH=1
-CARGO_FLAGS=()
+BUILD_FLAGS=()
 for arg in "$@"; do
   case "$arg" in
-    --release) PROFILE="release"; CARGO_FLAGS+=(--release) ;;
+    --release) PROFILE="release"; BUILD_FLAGS+=(--release) ;;
     --no-launch) LAUNCH=0 ;;
     -h|--help)
       sed -n '2,14p' "$0"
@@ -37,11 +37,18 @@ for arg in "$@"; do
 done
 
 echo "==> building chaos-control ($PROFILE)"
-LOCKED_FLAG=()
+BUILD_ARGS=()
 if [[ -f "$ROOT/Cargo.lock" ]]; then
-  LOCKED_FLAG=(--locked)
+  BUILD_ARGS+=(--locked)
 fi
-cargo build -p chaos-control "${LOCKED_FLAG[@]}" "${CARGO_FLAGS[@]}"
+if (( ${#BUILD_FLAGS[@]} > 0 )); then
+  BUILD_ARGS+=("${BUILD_FLAGS[@]}")
+fi
+if (( ${#BUILD_ARGS[@]} > 0 )); then
+  cargo build -p chaos-control "${BUILD_ARGS[@]}"
+else
+  cargo build -p chaos-control
+fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 APP_NAME="Chaos Control (Dev)"
