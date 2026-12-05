@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build and launch a bundled dev app so macOS treats Chaos Control as a real
+# .app (stable bundle id, icon, dock identity). This is what unlocks
+# notification APIs that refuse to work for an unbundled `cargo run` binary.
+#
+# Usage:
+#   scripts/dev-app            # debug build, launch
+#   scripts/dev-app --release  # release build, launch
+#   scripts/dev-app --no-launch
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "scripts/dev-app only supports macOS (.app bundling)." >&2
+  exit 1
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+PROFILE="debug"
+LAUNCH=1
+CARGO_FLAGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --release) PROFILE="release"; CARGO_FLAGS+=(--release) ;;
+    --no-launch) LAUNCH=0 ;;
+    -h|--help)
+      sed -n '2,14p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "unknown arg: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+echo "==> building chaos-control ($PROFILE)"
+cargo build -p chaos-control "${CARGO_FLAGS[@]}"
+
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+APP_NAME="Chaos Control (Dev)"
+BUNDLE_ID="dev.hxmbl.chaos-control.dev"
+APP_DIR="$TARGET_DIR/dev-app/${APP_NAME}.app"
+CONTENTS="$APP_DIR/Contents"
+MACOS="$CONTENTS/MacOS"
+RESOURCES="$CONTENTS/Resources"
+BIN_SRC="$TARGET_DIR/${PROFILE}/chaos-control"
+ICON_SRC="$ROOT/assets/app/AppIcon-dev.icns"
+
+if [[ ! -x "$BIN_SRC" ]]; then
+  echo "missing binary: $BIN_SRC" >&2
+  exit 1
+fi
+if [[ ! -f "$ICON_SRC" ]]; then
+  echo "missing dev icon: $ICON_SRC" >&2
+  exit 1
+fi
+
+echo "==> bundling $APP_DIR"
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS" "$RESOURCES"
+cp "$BIN_SRC" "$MACOS/chaos-control"
+cp "$ICON_SRC" "$RESOURCES/AppIcon.icns"
+
+cat > "$CONTENTS/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleDisplayName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleExecutable</key>
+  <string>chaos-control</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>dev</string>
+  <key>CFBundleShortVersionString</key>
+  <string>dev</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+
+echo "==> ad-hoc signing"
+codesign --force --deep --sign - "$APP_DIR"
+
+if [[ "$LAUNCH" -eq 1 ]]; then
+  echo "==> launching"
+  open -n "$APP_DIR"
+else
+  echo "==> bundled (not launched): $APP_DIR"
+fi
