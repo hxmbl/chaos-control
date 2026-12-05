@@ -163,6 +163,8 @@ pub struct PaneHost {
     member_ping_input: Entity<TextInput>,
     /// Settings: an agent's nicknames (`@handle cody -cx`).
     nickname_input: Entity<TextInput>,
+    /// Settings: the terminal command to use.
+    terminal_input: Entity<TextInput>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -174,6 +176,14 @@ impl PaneHost {
         let member_ping_input =
             cx.new(|cx| TextInput::new("e.g. @codex ✅ 👍, or @codex default", cx));
         let nickname_input = cx.new(|cx| TextInput::new("e.g. @codex cody, or @codex -cody", cx));
+        let terminal_input = cx.new(|cx| {
+            let placeholder = if cfg!(target_os = "macos") {
+                "e.g. Terminal.app, iTerm, or Warp"
+            } else {
+                "e.g. gnome-terminal, konsole, or xterm"
+            };
+            TextInput::new(placeholder, cx)
+        });
         let subscriptions = vec![
             cx.subscribe(&ping_input, |this, input, event, cx| {
                 if let TextInputEvent::Submit = event {
@@ -208,6 +218,20 @@ impl PaneHost {
                     }
                 }
             }),
+            cx.subscribe(&terminal_input, |_this, input, event, cx| {
+                if let TextInputEvent::Submit = event {
+                    let text = input.read(cx).text().to_string();
+                    let trimmed = text.trim();
+                    let terminal = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::from(trimmed))
+                    };
+                    settings::update(cx, |s| s.terminal = terminal);
+                    input.update(cx, |input, cx| input.clear(cx));
+                    cx.notify();
+                }
+            }),
             // Settings values (and refusals) arrive from core later, as do
             // roster changes that affect mentions and the byline. Only
             // invalidate when one of *those* inputs changes: agent status,
@@ -232,6 +256,7 @@ impl PaneHost {
             ping_input,
             member_ping_input,
             nickname_input,
+            terminal_input,
             _subscriptions: subscriptions,
         }
     }
@@ -239,12 +264,25 @@ impl PaneHost {
     /// Shows `content` and takes the keyboard (so Escape closes it),
     /// remembering what had focus to give it back on close.
     pub fn open(&mut self, content: PaneContent, window: &mut Window, cx: &mut Context<Self>) {
+        let is_settings = matches!(content, PaneContent::Settings);
         let focused = window
             .focused(cx)
             .filter(|f| !self.focus.contains(f, window));
         self.state.open(content, focused, Instant::now());
         self.inputs = pane_inputs(self.store.read(cx), self.state.content());
         self.copied_at = None;
+        // Initialize terminal_input with the current setting when opening Settings
+        if is_settings {
+            let terminal = settings::get(cx)
+                .terminal
+                .as_deref()
+                .unwrap_or("")
+                .to_string();
+            let len = terminal.len();
+            self.terminal_input.update(cx, |input, cx| {
+                input.restore_draft_state(terminal.into(), 0..len, false, cx);
+            });
+        }
         window.focus(&self.focus);
         cx.notify();
     }
@@ -599,6 +637,7 @@ impl PaneHost {
             self.ping_answers_row(cx),
             self.member_ping_answers_row(cx),
             self.nicknames_row(cx),
+            self.terminal_row(cx),
             row(
                 "Agents",
                 "Add Claude Code, Codex and others to this project.".into(),
@@ -802,7 +841,7 @@ impl PaneHost {
     /// "Nicknames": each agent's nicknames (STRM-560), which `@` reaches
     /// exactly like its handle, and one field to change them: `@handle cody`
     /// adds, `@handle -cody` removes. Core refuses a nickname that isn't a
-    /// mention token, is @everyone, or already reaches someone; the refusal
+    /// mention token, is @everyone/@all, or already reaches someone; the refusal
     /// shows under the field.
     fn nicknames_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.theme();
@@ -887,6 +926,61 @@ impl PaneHost {
             .rounded(radius::MD)
             .bg(well)
             .child(column)
+            .into_any_element()
+    }
+
+    /// "Terminal": the terminal app to use when opening the workspace in a terminal.
+    fn terminal_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.theme();
+        let well = t.glass().well;
+        let terminal = settings::get(cx).terminal.as_deref();
+        let about: SharedString = match terminal {
+            None => {
+                "Which terminal to open the workspace in. Leave empty to use the system default."
+                    .into()
+            }
+            Some(term) => format!("Currently: {term}. Press Enter to save.").into(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(space::X4)
+            .px(space::X3)
+            .py(space::X2)
+            .rounded(radius::MD)
+            .bg(well)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(space::X1)
+                    .child(
+                        div()
+                            .type_style(text::BODY)
+                            .font_weight(text::MEDIUM)
+                            .text_color(t.ink)
+                            .child("Terminal"),
+                    )
+                    .child(
+                        div()
+                            .type_style(text::SMALL)
+                            .text_color(t.muted)
+                            .child(about),
+                    )
+                    .child(
+                        div()
+                            .px(space::X2)
+                            .py(space::X1)
+                            .rounded(radius::MD)
+                            .border_1()
+                            .border_color(t.faint)
+                            .type_style(text::BODY)
+                            .text_color(t.ink)
+                            .child(self.terminal_input.clone()),
+                    ),
+            )
             .into_any_element()
     }
 }

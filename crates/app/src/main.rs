@@ -26,6 +26,7 @@ mod search;
 mod settings;
 mod sidebar;
 mod store;
+mod terminal;
 mod titlebar;
 mod toast;
 mod workspace;
@@ -35,7 +36,10 @@ use gpui::{
     WindowDecorations, WindowOptions, actions, point, prelude::*, px, size,
 };
 
-actions!(chaos_control, [Quit, RevealLogFolder, CopyRecentLogs]);
+actions!(
+    chaos_control,
+    [Quit, RevealLogFolder, CopyRecentLogs, OpenInTerminal]
+);
 
 fn main() {
     // `chaos-control mcp-bridge`: the stdio MCP server agents start when they
@@ -127,6 +131,7 @@ fn main() {
                 // TODO: cmd/ctrl-F and ctrl-shift-P will focus the bar too once it
                 // doubles as the command palette. Reserved, not bound yet.
                 KeyBinding::new("secondary-k", search::FocusSearch, None),
+                KeyBinding::new("secondary-alt-t", OpenInTerminal, None),
                 KeyBinding::new("down", search::SelectNext, Some(search::KEY_CONTEXT)),
                 KeyBinding::new("up", search::SelectPrevious, Some(search::KEY_CONTEXT)),
                 KeyBinding::new("escape", search::Dismiss, Some(search::KEY_CONTEXT)),

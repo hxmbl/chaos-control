@@ -27,6 +27,7 @@ use crate::{
     search::{FocusSearch, PILL_HEIGHT, Search, SearchEvent},
     sidebar::Sidebar,
     store::{ChatStore, StoreEvent},
+    terminal,
     titlebar::Titlebar,
     toast::{self, ToastHost},
 };
@@ -370,6 +371,41 @@ impl Render for Workspace {
                 // One pane at a time: search takes over from an open pane.
                 this.pane.update(cx, |p, cx| p.close_quietly(cx));
                 this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenInTerminal, _window, cx| {
+                let terminal = crate::settings::get(cx).terminal.as_deref();
+                let path = this
+                    .store
+                    .read(cx)
+                    .project_context()
+                    .location
+                    .path
+                    .as_deref();
+                if let Some(path) = path {
+                    match terminal::open_in_terminal(std::path::Path::new(path), terminal) {
+                        Ok(()) => {
+                            toast::show(
+                                cx,
+                                toast::Toast::new(toast::Severity::Info, "Terminal opened"),
+                            );
+                        }
+                        Err(e) => {
+                            toast::show(
+                                cx,
+                                toast::Toast::new(
+                                    toast::Severity::Error,
+                                    "Failed to open terminal",
+                                )
+                                .body(e),
+                            );
+                        }
+                    }
+                } else {
+                    toast::show(
+                        cx,
+                        toast::Toast::new(toast::Severity::Warning, "No project folder is open"),
+                    );
+                }
             }))
             .size_full()
             .relative()

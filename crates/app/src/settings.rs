@@ -11,7 +11,10 @@ impl Global for AppSettings {}
 /// experiment on (it is off by default).
 pub fn init(cx: &mut App) {
     let search_in_pane = std::env::var("CHAOS_SEARCH_IN_PANE").is_ok_and(|v| v == "1");
-    cx.set_global(AppSettings(model::Settings { search_in_pane }));
+    cx.set_global(AppSettings(model::Settings {
+        search_in_pane,
+        terminal: None,
+    }));
 }
 
 pub fn get(cx: &App) -> &model::Settings {
