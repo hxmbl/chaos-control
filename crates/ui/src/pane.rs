@@ -355,7 +355,7 @@ impl Pane {
 
 const RADIUS: Pixels = radius::XL;
 /// The sheet's content padding left and right.
-const PAD_X: Pixels = space::X4;
+const PAD_X: Pixels = space::X1_5;
 /// The sheet's border. Padding and absolute offsets both start inside it.
 const BORDER: Pixels = size::HAIRLINE;
 /// Top padding with neither title nor header.
@@ -491,7 +491,8 @@ impl RenderOnce for Pane {
                     .on_mouse_down_out(move |_, window, cx| close_out(window, cx))
             })
             .relative()
-            .w_full()
+            // Content-hugging: shrink to content; reading panes keep width via
+            // `max_width`, short panes stay narrow. PR2.
             // Scale in (and back out on close): a touch narrower and lower.
             .max_w(self.max_width * (0.96 + 0.04 * p))
             .mt(space::X2 * (1. - p))
@@ -500,7 +501,7 @@ impl RenderOnce for Pane {
             .flex_col()
             .gap(space::X3)
             .pt(pad_top)
-            .pb(if has_actions { space::X3 } else { space::X4 })
+            .pb(if has_actions { space::X2 } else { space::X3 })
             .px(PAD_X)
             .rounded(RADIUS)
             .border_1()
