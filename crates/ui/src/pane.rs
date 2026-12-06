@@ -261,7 +261,7 @@ impl Pane {
             progress: 1.,
             closing: false,
             max_width: px(960.),
-            scrim: true,
+            scrim: false,
             anchor_top: false,
             title: None,
             header: None,
@@ -297,8 +297,9 @@ impl Pane {
         self
     }
 
-    /// Dim the content behind the pane (on by default). The scrim stands in
-    /// for the blur gpui 0.2.2 can't do.
+    /// Dim the content behind the pane (off by default). The scrim stands in
+    /// for the blur gpui 0.2.2 can't do. When off, an invisible hit-target
+    /// still catches outside clicks and occludes the content behind the pane.
     pub fn scrim(mut self, scrim: bool) -> Self {
         self.scrim = scrim;
         self
@@ -505,20 +506,8 @@ impl RenderOnce for Pane {
             .border_1()
             .border_color(glass.border)
             .bg(glass.fill)
-            .shadow(glass.shadow.to_vec())
             .opacity(p)
             .text_color(t.ink)
-            // The glass lip: a bright hairline along the top inner edge.
-            .child(
-                div()
-                    .absolute()
-                    // Optical: half a pixel in, so the lip sits on the border.
-                    .top(px(0.5))
-                    .left(RADIUS * 0.6)
-                    .right(RADIUS * 0.6)
-                    .h(size::HAIRLINE)
-                    .bg(glass.highlight),
-            )
             .children(header)
             .child(
                 div()
@@ -531,7 +520,7 @@ impl RenderOnce for Pane {
                     .gap(space::X2)
                     .pr(space::X1)
                     .type_style(text::BODY)
-                    .text_color(t.ink_soft)
+                    .text_color(t.ink)
                     .children(self.body),
             )
             .when(has_actions, |d| {
@@ -571,16 +560,22 @@ impl RenderOnce for Pane {
             })
             .justify_center()
             .p(space::X4)
-            .when(self.scrim, |d| {
-                d.child(
-                    div()
-                        .id("pane-scrim")
-                        .absolute()
-                        .inset_0()
-                        .when(!closing, |d| d.occlude())
-                        .bg(glass.scrim.opacity(p)),
-                )
-            })
+            // A transparent dismiss/occlusion hit-target sits behind the sheet
+            // even when the visual scrim is off, so outside clicks close the
+            // pane and don't fall through to the chat behind it.
+            .child(
+                div()
+                    .id("pane-scrim")
+                    .absolute()
+                    .inset_0()
+                    .when(!closing, |d| {
+                        d.occlude()
+                            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                                close(window, cx)
+                            })
+                    })
+                    .when(self.scrim, |d| d.bg(glass.scrim.opacity(p))),
+            )
             .child(sheet)
     }
 }
