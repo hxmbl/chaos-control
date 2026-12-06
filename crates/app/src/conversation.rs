@@ -275,13 +275,12 @@ impl Conversation {
         }) else {
             return;
         };
-        // Put a couple of messages of context above the target, matching Reveal.
+        // Scroll to the target itself so it is always visible, even before rows
+        // are measured (scroll_to_reveal_item can no-op on unmeasured heights).
         self.list.scroll_to(ListOffset {
-            item_ix: index.saturating_sub(2),
+            item_ix: index,
             offset_in_item: px(0.),
         });
-        // Ensure the target itself is visible when tall preceding rows push it below.
-        self.list.scroll_to_reveal_item(index);
         self.highlighted = Some(index);
         cx.notify();
     }
@@ -566,6 +565,7 @@ impl Conversation {
                                         .text_color(t.muted)
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(t.ink))
+                                        .focus(|s| s.text_color(t.ink))
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             this_jump
                                                 .update(cx, |c, cx| c.jump_to_message(target, cx))
