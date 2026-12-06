@@ -51,9 +51,9 @@ impl Theme {
     pub fn glass(&self) -> Glass {
         if self.is_dark() {
             Glass {
-                fill: self.selected.opacity(0.91),
+                fill: self.selected.opacity(0.84),
                 border: white(0.10),
-                highlight: white(0.16),
+                highlight: white(0.06),
                 scrim: black(0.38),
                 well: white(0.06),
                 well_hover: white(0.11),
@@ -66,18 +66,18 @@ impl Theme {
                         spread_radius: px(0.),
                     },
                     BoxShadow {
-                        color: black(0.55),
-                        offset: point(px(0.), px(28.)),
-                        blur_radius: px(72.),
+                        color: black(0.35),
+                        offset: point(px(0.), px(12.)),
+                        blur_radius: px(24.),
                         spread_radius: px(-8.),
                     },
                 ],
             }
         } else {
             Glass {
-                fill: self.surface.opacity(0.92),
+                fill: self.surface.opacity(0.86),
                 border: black(0.09),
-                highlight: white(0.95),
+                highlight: white(0.85),
                 scrim: self.canvas.opacity(0.42),
                 well: black(0.045),
                 well_hover: black(0.08),
@@ -90,9 +90,9 @@ impl Theme {
                         spread_radius: px(0.),
                     },
                     BoxShadow {
-                        color: black(0.16),
-                        offset: point(px(0.), px(24.)),
-                        blur_radius: px(64.),
+                        color: black(0.10),
+                        offset: point(px(0.), px(12.)),
+                        blur_radius: px(24.),
                         spread_radius: px(-8.),
                     },
                 ],
