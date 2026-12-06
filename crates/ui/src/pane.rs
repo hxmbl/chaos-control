@@ -318,8 +318,8 @@ impl Pane {
         self
     }
 
-    /// Something other than a title, on the close dot's row beside it
-    /// (search puts its field here). Replaces the title.
+    /// Custom content for the header row (search puts its field here).
+    /// Replaces the title when both are set.
     pub fn header(mut self, header: impl IntoElement) -> Self {
         self.header = Some(header.into_any_element());
         self
@@ -346,7 +346,8 @@ impl Pane {
         self
     }
 
-    /// Called for the close dot, Escape and a click outside.
+    /// Called for Escape and a click outside. There is no visible close
+    /// control; the pane closes by dismissing it (Escape / clicking off).
     pub fn on_close(mut self, on_close: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_close = Some(Rc::new(on_close));
         self
@@ -394,11 +395,11 @@ impl RenderOnce for Pane {
         };
         let close_out = close.clone();
         let close_key = close.clone();
-
         let closing = self.closing;
 
         // The header row: the title (or a custom header). The body
-        // follows straight under the row.
+        // follows straight under the row. No visible close control:
+        // the pane closes on Escape and on a click outside.
         let row = |gap: Pixels| {
             div()
                 .flex()
@@ -447,7 +448,7 @@ impl RenderOnce for Pane {
                 .justify_center()
                 .size(size::BUTTON)
                 .rounded(px(999.))
-                .bg(glass.well)
+                // Transparent; a soft wash on hover.
                 .hover(|s| s.bg(glass.well_hover))
                 .text_color(t.ink)
                 .when(!closing, |d| {
@@ -468,7 +469,7 @@ impl RenderOnce for Pane {
                 .h(size::ROW)
                 .px(space::X3)
                 .rounded(radius::MD)
-                .bg(glass.well)
+                // Transparent; a soft wash on hover.
                 .hover(|s| s.bg(glass.well_hover))
                 .type_style(text::SMALL)
                 .text_color(t.ink)
