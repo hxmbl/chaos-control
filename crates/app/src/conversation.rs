@@ -280,6 +280,8 @@ impl Conversation {
             item_ix: index.saturating_sub(2),
             offset_in_item: px(0.),
         });
+        // Ensure the target itself is visible when tall preceding rows push it below.
+        self.list.scroll_to_reveal_item(index);
         self.highlighted = Some(index);
         cx.notify();
     }
@@ -547,9 +549,11 @@ impl Conversation {
                                     SharedString::from(store.shown_text(&reply.quote).into_owned());
                                 let target = reply.message;
                                 let this_jump = self.this.clone();
+                                let this_jump_key = this_jump.clone();
                                 d.child(
                                     div()
                                         .id(ElementId::Name(format!("reply-jump-{ix}").into()))
+                                        .tab_index(0)
                                         .flex()
                                         .items_center()
                                         .gap(space::X1_5)
@@ -566,6 +570,16 @@ impl Conversation {
                                             this_jump
                                                 .update(cx, |c, cx| c.jump_to_message(target, cx))
                                                 .ok();
+                                        })
+                                        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                                            let key = event.keystroke.key.as_str();
+                                            if key == "enter" || key == "space" {
+                                                this_jump_key
+                                                    .update(cx, |c, cx| {
+                                                        c.jump_to_message(target, cx)
+                                                    })
+                                                    .ok();
+                                            }
                                         })
                                         .child(div().flex_none().font_weight(text::MEDIUM).child(
                                             SharedString::from(pane::author_name(
