@@ -269,6 +269,21 @@ impl Conversation {
         cx.notify();
     }
 
+    fn jump_to_message(&mut self, message_id: Id, cx: &mut Context<Self>) {
+        let Some(index) = self.store.read(cx).log(self.channel).and_then(|log| {
+            (0..log.len()).find(|&ix| log.get(ix).is_some_and(|m| m.id == message_id))
+        }) else {
+            return;
+        };
+        // Put a couple of messages of context above the target, matching Reveal.
+        self.list.scroll_to(ListOffset {
+            item_ix: index.saturating_sub(2),
+            offset_in_item: px(0.),
+        });
+        self.highlighted = Some(index);
+        cx.notify();
+    }
+
     fn copy_body(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(body.to_string()));
         self.menu = None;
@@ -530,8 +545,11 @@ impl Conversation {
                                 let store = self.store.read(cx);
                                 let quote =
                                     SharedString::from(store.shown_text(&reply.quote).into_owned());
+                                let target = reply.message;
+                                let this_jump = self.this.clone();
                                 d.child(
                                     div()
+                                        .id(ElementId::Name(format!("reply-jump-{ix}").into()))
                                         .flex()
                                         .items_center()
                                         .gap(space::X1_5)
@@ -542,6 +560,13 @@ impl Conversation {
                                         .border_color(t.line_strong)
                                         .type_style(text::SMALL)
                                         .text_color(t.muted)
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(t.ink))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            this_jump
+                                                .update(cx, |c, cx| c.jump_to_message(target, cx))
+                                                .ok();
+                                        })
                                         .child(div().flex_none().font_weight(text::MEDIUM).child(
                                             SharedString::from(pane::author_name(
                                                 store.workspace(),
