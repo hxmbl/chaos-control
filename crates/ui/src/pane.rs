@@ -318,8 +318,8 @@ impl Pane {
         self
     }
 
-    /// Something other than a title, on the header row beside it
-    /// (search puts its field here). Replaces the title.
+    /// Custom content for the header row (search puts its field here).
+    /// Replaces the title when both are set.
     pub fn header(mut self, header: impl IntoElement) -> Self {
         self.header = Some(header.into_any_element());
         self
