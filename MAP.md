@@ -31,6 +31,7 @@ Start at `crates/app/src/main.rs` (window creation) and
 | Markdown rendering | `crates/app/src/markdown.rs` | `render_message_markdown` |
 | Search | `crates/app/src/search.rs`, `crates/model/src/search.rs` | `Search`, `SearchResult`, `SearchProvider`, `SubstringSearch` |
 | Settings | `crates/app/src/settings.rs`, `crates/model/src/lib.rs` | `AppSettings`, `Settings` |
+| Terminal launch (open workspace in terminal) | `crates/app/src/terminal.rs`, `crates/app/src/workspace.rs` | `open_in_terminal` |
 | Model picker, mentions, profile, titlebar | `crates/app/src/{model_picker,mention_highlight,profile,titlebar}.rs` | `ModelPicker`, `KnownMentions`, `Profile`, `Titlebar` |
 | Native window chrome | `crates/app/src/{dock,tray}.rs` | `init` |
 
