@@ -13,9 +13,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Corner, ElementId, Entity, FocusHandle, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point, SharedString,
-    Subscription, WeakEntity, Window, anchored, deferred, div, list, prelude::*, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, Corner, ElementId, Entity, FocusHandle,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Subscription, WeakEntity, Window, anchored, deferred, div, list, prelude::*, px,
 };
 use model::{Author, Id, Message, PaneContent, ReplyRef, pane};
 use ui::{
@@ -620,8 +620,23 @@ impl Conversation {
                                                 else {
                                                     return;
                                                 };
-                                                this.list.scroll_to_reveal_item(index);
-                                                cx.notify();
+                                                // Align the row top (the quote
+                                                // sits just under the header)
+                                                // instead of scroll_to_reveal_item,
+                                                // which aligns a row taller than
+                                                // the viewport by its bottom and
+                                                // can push the quote above it.
+                                                let viewport = this.list.viewport_bounds();
+                                                if quote_row_needs_top_align(
+                                                    this.list.bounds_for_item(index),
+                                                    viewport,
+                                                ) {
+                                                    this.list.scroll_to(ListOffset {
+                                                        item_ix: index,
+                                                        offset_in_item: px(0.),
+                                                    });
+                                                    cx.notify();
+                                                }
                                             });
                                         self.quote_focus.insert(row_id, (handle.clone(), sub));
                                         handle
@@ -1165,6 +1180,15 @@ fn ping_pulse_alpha(t: f32) -> f32 {
     wave * wave * PING_PEAK_ALPHA
 }
 
+/// Whether a Tab-focused quote's row must be top-aligned to reveal the quote:
+/// when the row is unmeasured/off-screen, or not fully inside the viewport.
+/// A row taller than the viewport is never fully inside it, so it always
+/// top-aligns — unlike `scroll_to_reveal_item`, which aligns such a row by
+/// its bottom and can push the quote (near the row's top) above the fold.
+fn quote_row_needs_top_align(row: Option<Bounds<Pixels>>, viewport: Bounds<Pixels>) -> bool {
+    row.is_none_or(|bounds| bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom())
+}
+
 fn menu_item(
     id: impl Into<ElementId>,
     icon_name: IconName,
@@ -1418,5 +1442,27 @@ mod tests {
         // After the run finishes, the row is quiet again.
         let after = started_at + PING_PULSE + Duration::from_millis(1);
         assert_eq!(ping_alpha_for(pulse, Id(7), after), 0.);
+    }
+
+    #[test]
+    fn a_quote_in_a_row_taller_than_the_viewport_needs_top_align() {
+        let viewport = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(400.), px(600.)));
+        let row = |top: f32, height: f32| {
+            Bounds::new(
+                gpui::point(px(0.), px(top)),
+                gpui::size(px(400.), px(height)),
+            )
+        };
+        // Taller than the viewport, wherever it starts: bottom-alignment
+        // would hide the quote near the row's top, so top-align.
+        assert!(quote_row_needs_top_align(Some(row(0., 800.)), viewport));
+        assert!(quote_row_needs_top_align(Some(row(-100., 800.)), viewport));
+        assert!(quote_row_needs_top_align(Some(row(-700., 800.)), viewport));
+        // Partially below the fold, and unmeasured rows, also top-align.
+        assert!(quote_row_needs_top_align(Some(row(550., 100.)), viewport));
+        assert!(quote_row_needs_top_align(None, viewport));
+        // A fully visible row leaves the scroll position alone.
+        assert!(!quote_row_needs_top_align(Some(row(100., 100.)), viewport));
+        assert!(!quote_row_needs_top_align(Some(row(500., 100.)), viewport));
     }
 }
