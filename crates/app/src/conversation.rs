@@ -269,7 +269,7 @@ impl Conversation {
         cx.notify();
     }
 
-    fn jump_to_message(&mut self, message_id: Id, cx: &mut Context<Self>) {
+    fn jump_to_message(&mut self, message_id: Id, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.store.read(cx).log(self.channel).and_then(|log| {
             (0..log.len()).find(|&ix| log.get(ix).is_some_and(|m| m.id == message_id))
         }) else {
@@ -282,6 +282,11 @@ impl Conversation {
             offset_in_item: px(0.),
         });
         self.highlighted = Some(index);
+        // The quote that triggered the jump can be virtualized out once the
+        // list scrolls away from it, taking its focus ring with it. Hand the
+        // keyboard to the composer, which is always rendered.
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
         cx.notify();
     }
 
@@ -567,17 +572,19 @@ impl Conversation {
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(t.ink))
                                         .focus(|s| s.text_color(t.ink))
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                             this_jump
-                                                .update(cx, |c, cx| c.jump_to_message(target, cx))
+                                                .update(cx, |c, cx| {
+                                                    c.jump_to_message(target, window, cx)
+                                                })
                                                 .ok();
                                         })
-                                        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
                                             let key = event.keystroke.key.as_str();
                                             if key == "enter" || key == "space" {
                                                 this_jump_key
                                                     .update(cx, |c, cx| {
-                                                        c.jump_to_message(target, cx)
+                                                        c.jump_to_message(target, window, cx)
                                                     })
                                                     .ok();
                                             }
