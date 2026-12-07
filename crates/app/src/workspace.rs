@@ -6,7 +6,7 @@ use std::time::Instant;
 use gpui::{
     AnyView, Context, CursorStyle, Decorations, DispatchPhase, Entity, FocusHandle, Focusable,
     MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, ResizeEdge, StyleRefinement,
-    Subscription, Window, canvas, div, prelude::*, px,
+    Subscription, Window, actions, canvas, div, prelude::*, px,
 };
 use ui::{
     ActiveTheme, Elevation, FONT_FAMILY, IconName, TextInput, Theme, Tooltip, TypeStyleExt, icon,
@@ -31,6 +31,19 @@ use crate::{
     titlebar::Titlebar,
     toast::{self, ToastHost},
 };
+
+// Tab / Shift-Tab focus traversal. GPUI does not bind Tab itself, so the app
+// binds it in `main.rs` under this root's `Workspace` context and the
+// workspace root handles it with `Window::focus_next` / `focus_prev`. The
+// context choice matters: a no-context binding gets the deepest precedence
+// in GPUI's keymap, which would shadow the composer. Under `Workspace`,
+// the composer's deeper `Composer` context wins first — Tab accepts an open
+// suggestion, and only propagates to traversal when there is nothing to
+// accept.
+actions!(workspace, [FocusNext, FocusPrev]);
+
+/// Key context of the workspace root view.
+pub const KEY_CONTEXT: &str = "Workspace";
 
 /// The sidebars start just under the titlebar.
 const SIDE_TOP: Pixels = space::X1;
@@ -354,7 +367,7 @@ impl Render for Workspace {
 
         div()
             .id("workspace")
-            .key_context("Workspace")
+            .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &ToggleLeftSidebar, _, cx| {
                 this.panels.update(cx, |p, cx| {
                     p.toggle(Side::Left, Instant::now());
@@ -371,6 +384,12 @@ impl Render for Workspace {
                 // One pane at a time: search takes over from an open pane.
                 this.pane.update(cx, |p, cx| p.close_quietly(cx));
                 this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|_, _: &FocusNext, window, _cx| {
+                window.focus_next();
+            }))
+            .on_action(cx.listener(|_, _: &FocusPrev, window, _cx| {
+                window.focus_prev();
             }))
             .on_action(cx.listener(|this, _: &crate::OpenInTerminal, _window, cx| {
                 let terminal = crate::settings::get(cx).terminal.as_deref();
@@ -1022,6 +1041,49 @@ fn resize_handles() -> impl Iterator<Item = gpui::AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_accepts_a_suggestion_before_traversing_focus() {
+        use gpui::{Action as _, KeyBinding, KeyContext, Keymap, Keystroke};
+
+        // As in `main.rs` startup: traversal bound under `Workspace`, then
+        // the composer's own bindings, then the text field's.
+        let mut all = vec![
+            KeyBinding::new("tab", FocusNext, Some(KEY_CONTEXT)),
+            KeyBinding::new("shift-tab", FocusPrev, Some(KEY_CONTEXT)),
+        ];
+        all.extend(crate::composer::bindings());
+        all.extend(ui::text_input::bindings());
+        let keymap = Keymap::new(all);
+        let names = |keys: &str, contexts: &[&str]| {
+            let contexts: Vec<KeyContext> = contexts
+                .iter()
+                .map(|c| KeyContext::parse(c).unwrap())
+                .collect();
+            let keystroke = Keystroke::parse(keys).unwrap();
+            let (matched, _) = keymap.bindings_for_input(&[keystroke], &contexts);
+            matched
+                .iter()
+                .map(|b| b.action().name())
+                .collect::<Vec<_>>()
+        };
+
+        let composer_focused = [
+            "Workspace",
+            crate::composer::KEY_CONTEXT,
+            ui::text_input::MULTILINE_KEY_CONTEXT,
+        ];
+        // Suggestion acceptance is the deeper-context binding, so it is
+        // tried first; traversal follows it (and runs when it propagates).
+        assert_eq!(
+            names("tab", &composer_focused),
+            [crate::composer::AcceptSuggestion.name(), FocusNext.name()]
+        );
+        assert_eq!(names("shift-tab", &composer_focused), [FocusPrev.name()]);
+        // Away from the composer, Tab is traversal outright.
+        assert_eq!(names("tab", &["Workspace"]), [FocusNext.name()]);
+        assert_eq!(names("shift-tab", &["Workspace"]), [FocusPrev.name()]);
+    }
 
     #[test]
     fn a_one_line_composer_keeps_the_old_clearance() {

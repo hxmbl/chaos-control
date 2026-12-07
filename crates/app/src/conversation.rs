@@ -553,6 +553,7 @@ impl Conversation {
                                     div()
                                         .id(ElementId::Name(format!("reply-jump-{ix}").into()))
                                         .tab_index(0)
+                                        .tab_stop(true)
                                         .flex()
                                         .items_center()
                                         .gap(space::X1_5)

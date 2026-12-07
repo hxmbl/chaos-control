@@ -131,6 +131,19 @@ fn main() {
                 // TODO: cmd/ctrl-F and ctrl-shift-P will focus the bar too once it
                 // doubles as the command palette. Reserved, not bound yet.
                 KeyBinding::new("secondary-k", search::FocusSearch, None),
+                // GPUI does not bind Tab to focus traversal by default, so we
+                // do: Tab / Shift-Tab walk the window's tab stops (handled at
+                // the workspace root). Bound under the `Workspace` context,
+                // not globally: a no-context binding outranks contextual ones
+                // in GPUI's keymap and would shadow the composer's Tab. Here
+                // AcceptSuggestion (deeper `Composer` context) runs first and
+                // only propagates to traversal when no suggestion is open.
+                KeyBinding::new("tab", workspace::FocusNext, Some(workspace::KEY_CONTEXT)),
+                KeyBinding::new(
+                    "shift-tab",
+                    workspace::FocusPrev,
+                    Some(workspace::KEY_CONTEXT),
+                ),
                 KeyBinding::new("secondary-alt-t", OpenInTerminal, None),
                 KeyBinding::new("down", search::SelectNext, Some(search::KEY_CONTEXT)),
                 KeyBinding::new("up", search::SelectPrevious, Some(search::KEY_CONTEXT)),
