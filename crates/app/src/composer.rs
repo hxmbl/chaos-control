@@ -958,9 +958,13 @@ impl Composer {
         usage_path: Option<PathBuf>,
     ) -> Self {
         // Enter sends, shift-enter starts a new line, and the field grows with
-        // its text (see `TextInput::multiline`).
-        let input =
-            cx.new(|cx| TextInput::new(placeholder(store.read(cx)), cx).multiline(MAX_LINES));
+        // its text (see `TextInput::multiline`). It is a tab stop so Tab and
+        // Shift-Tab can return to it from the conversation's reply quotes.
+        let input = cx.new(|cx| {
+            TextInput::new(placeholder(store.read(cx)), cx)
+                .multiline(MAX_LINES)
+                .tab_stop(true)
+        });
         {
             let store_for_highlight = store.clone();
             input.update(cx, |input, cx| {
