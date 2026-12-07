@@ -281,13 +281,48 @@ impl Conversation {
         }) else {
             return;
         };
-        // Scroll to the target itself so it is always visible, even before rows
-        // are measured (scroll_to_reveal_item can no-op on unmeasured heights).
+        // Scroll to a couple of messages above the target so the jump lands
+        // with preceding context in view (as search reveal does), even before
+        // rows are measured (scroll_to_reveal_item can no-op on unmeasured
+        // heights). Tall preceding rows can still push the target below the
+        // fold, so verify once this frame has measured them and fall back to
+        // the target itself if it ended up off-screen.
+        let start = index.saturating_sub(2);
+        let channel = self.channel;
         self.list.scroll_to(ListOffset {
-            item_ix: index,
+            item_ix: start,
             offset_in_item: px(0.),
         });
         self.highlighted = Some(index);
+        cx.on_next_frame(window, move |this, _window, cx| {
+            // Stand down if the jump was superseded (newer highlight, a
+            // channel switch, the log moved under the index, or the user
+            // scrolled during the frame we were waiting on).
+            let still_target = this.store.read(cx).log(channel).and_then(|log| {
+                (0..log.len()).find(|&ix| log.get(ix).is_some_and(|m| m.id == message_id))
+            }) == Some(index);
+            if this.channel != channel
+                || this.highlighted != Some(index)
+                || !still_target
+                || this.list.logical_scroll_top().item_ix != start
+            {
+                return;
+            }
+            let viewport = this.list.viewport_bounds();
+            let target_visible = this
+                .list
+                .bounds_for_item(index)
+                .is_some_and(|bounds| bounds.top() < viewport.bottom());
+            if !target_visible {
+                // Context plus this row exceed the viewport: land on the
+                // target itself so at least its top is visible.
+                this.list.scroll_to(ListOffset {
+                    item_ix: index,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            }
+        });
         // The quote that triggered the jump can be virtualized out once the
         // list scrolls away from it, taking its focus ring with it. Hand the
         // keyboard to the composer, which is always rendered.
