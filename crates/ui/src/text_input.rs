@@ -255,6 +255,15 @@ impl TextInput {
         self
     }
 
+    /// Makes this field reachable by Tab/Shift-Tab focus traversal.
+    ///
+    /// Fields are not tab stops by default, so only the composer opts in;
+    /// the search and picker inputs keep their existing traversal behaviour.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.focus_handle = self.focus_handle.clone().tab_stop(tab_stop);
+        self
+    }
+
     /// Centre the text (and placeholder) horizontally, as in the titlebar search.
     pub fn centered(mut self) -> Self {
         self.centered = true;

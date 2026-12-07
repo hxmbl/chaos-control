@@ -24,6 +24,7 @@ On macOS, Xcode (for the Metal shader compiler) is enough.
 ```sh
 cargo run                    # debug build
 cargo run --release          # what performance should be judged on
+./scripts/dev-app            # macOS: build + bundle + launch a real .app (stable icon/bundle id)
 CHAOS_DEMO_MESSAGES=100000 cargo run --release   # fill #main with synthetic history
 CHAOS_DEMO_CHANNELS=12 cargo run --release      # add sample channels to the sidebar
 ```
@@ -41,6 +42,8 @@ crates/model   plain data types and sample data, no UI dependencies
 crates/core    the agent runtime (chaos-core): store, delivery, ACP adapters, harness detection, chat MCP
 docs/          design notes (docs/agents.md: agents in the room; docs/agent-adapters.md: harnesses and models)
 assets/        fonts and SVG icons compiled into the binary, with their licences
+scripts/       helper scripts (e.g. scripts/dev-app to bundle+launch a macOS dev .app)
+vendor/        vendored dependency patches (e.g. grid backport for the gpui/taffy advisory)
 MAP.md         short lookup table: feature or concern → file → key type/function
 ```
 
