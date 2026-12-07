@@ -573,6 +573,11 @@ impl Conversation {
                                         .hover(|s| s.text_color(t.ink))
                                         .focus(|s| s.text_color(t.ink))
                                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            // GPUI's automatic mouse-focus listener
+                                            // runs after this one and would focus the
+                                            // quote again, undoing the jump's focus
+                                            // handoff to the composer.
+                                            window.prevent_default();
                                             this_jump
                                                 .update(cx, |c, cx| {
                                                     c.jump_to_message(target, window, cx)
