@@ -7,6 +7,7 @@
 //! without touching the heights already measured.
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -87,6 +88,8 @@ pub struct Conversation {
     ping: Option<PingPulse>,
     menu: Option<MessageMenu>,
     menu_focus: FocusHandle,
+    /// Focus handles for reply-quote controls, so Tab focus can reveal them.
+    quote_focus: HashMap<Id, (FocusHandle, Subscription)>,
     this: WeakEntity<Self>,
     _store_events: Subscription,
 }
@@ -111,6 +114,8 @@ impl Conversation {
                 this.hover_anim = None;
                 this.ping = None;
                 this.menu = None;
+                // Quote handles/subscriptions belong to the old channel's rows.
+                this.quote_focus.clear();
                 cx.notify();
             }
             StoreEvent::Reveal { channel, index } if *channel == this.channel => {
@@ -172,6 +177,7 @@ impl Conversation {
             ping: None,
             menu: None,
             menu_focus: cx.focus_handle(),
+            quote_focus: HashMap::new(),
             this: cx.entity().downgrade(),
             _store_events: subscription,
         }
@@ -321,7 +327,12 @@ impl Conversation {
         self.composer.update(cx, |c, cx| c.focus(window, cx));
     }
 
-    fn render_message(&self, ix: usize, window: &mut Window, cx: &mut App) -> AnyElement {
+    fn render_message(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = *cx.theme();
         let (
             message,
@@ -548,15 +559,44 @@ impl Conversation {
                                 )
                             })
                             .when_some(message.reply_to.as_ref(), |d, reply| {
-                                let store = self.store.read(cx);
-                                let quote =
-                                    SharedString::from(store.shown_text(&reply.quote).into_owned());
+                                let quote = SharedString::from(
+                                    self.store.read(cx).shown_text(&reply.quote).into_owned(),
+                                );
                                 let target = reply.message;
+                                let row_id = message.id;
+                                let quote_handle =
+                                    if let Some((h, _)) = self.quote_focus.get(&row_id) {
+                                        h.clone()
+                                    } else {
+                                        // The tab-stop flag lives on the handle
+                                        // itself for tracked elements.
+                                        let handle = cx.focus_handle().tab_stop(true);
+                                        let sub =
+                                            cx.on_focus_in(&handle, window, move |this, _, cx| {
+                                                let Some(index) =
+                                                    this.store.read(cx).log(this.channel).and_then(
+                                                        |log| {
+                                                            (0..log.len()).find(|&ix| {
+                                                                log.get(ix)
+                                                                    .is_some_and(|m| m.id == row_id)
+                                                            })
+                                                        },
+                                                    )
+                                                else {
+                                                    return;
+                                                };
+                                                this.list.scroll_to_reveal_item(index);
+                                                cx.notify();
+                                            });
+                                        self.quote_focus.insert(row_id, (handle.clone(), sub));
+                                        handle
+                                    };
                                 let this_jump = self.this.clone();
                                 let this_jump_key = this_jump.clone();
                                 d.child(
                                     div()
                                         .id(ElementId::Name(format!("reply-jump-{ix}").into()))
+                                        .track_focus(&quote_handle)
                                         .tab_index(0)
                                         .tab_stop(true)
                                         .flex()
@@ -596,7 +636,7 @@ impl Conversation {
                                         })
                                         .child(div().flex_none().font_weight(text::MEDIUM).child(
                                             SharedString::from(pane::author_name(
-                                                store.workspace(),
+                                                self.store.read(cx).workspace(),
                                                 reply.author,
                                             )),
                                         ))
