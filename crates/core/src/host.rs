@@ -234,6 +234,10 @@ enum Cmd {
         member: MemberId,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    SetRosterReady {
+        ready: bool,
+        reply: oneshot::Sender<()>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -1163,6 +1167,8 @@ impl Core {
             tx: tx.clone(),
             events: events_tx,
             alive: true,
+            roster_ready: true,
+            deferred_dispatches: Vec::new(),
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -1479,6 +1485,17 @@ impl Core {
         )
         .await?;
         Ok(mm)
+    }
+
+    /// Holds dispatches until `ready`, then releases any that arrived while
+    /// `ready` was false. Used while the caller is registering agents at
+    /// startup; ordinary callers can leave dispatching enabled.
+    pub async fn set_roster_ready(&self, ready: bool) -> Result<(), String> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::SetRosterReady { ready, reply })
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())
     }
 
     /// Takes a member off `project`'s roster and out of its channels; any
@@ -2399,6 +2416,8 @@ struct Actor {
     tx: mpsc::UnboundedSender<Cmd>,
     events: mpsc::UnboundedSender<CoreEvent>,
     alive: bool,
+    roster_ready: bool,
+    deferred_dispatches: Vec<Dispatch>,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2492,6 +2511,10 @@ impl Actor {
             } => {
                 let r = self.remove_member(&project, member, now);
                 let _ = reply.send(r);
+            }
+            Cmd::SetRosterReady { ready, reply } => {
+                self.set_roster_ready(ready);
+                let _ = reply.send(());
             }
             Cmd::Opened {
                 agent,
@@ -2858,7 +2881,22 @@ impl Actor {
         }
     }
 
+    fn set_roster_ready(&mut self, ready: bool) {
+        self.roster_ready = ready;
+        if !ready {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.deferred_dispatches);
+        for d in deferred {
+            self.dispatch(d);
+        }
+    }
+
     fn dispatch(&mut self, d: Dispatch) {
+        if !self.roster_ready {
+            self.deferred_dispatches.push(d);
+            return;
+        }
         let key = (d.agent, d.channel);
         match self.slots.get_mut(&key) {
             Some(Slot {

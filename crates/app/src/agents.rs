@@ -939,6 +939,7 @@ pub(crate) fn start_with_in(
                 Ok((Some(open), plan.confirm, Some(human), agents, dormant))
             }
 
+            core.set_roster_ready(false).await?;
             match open_cwd(
                 &core,
                 &folder,
@@ -951,10 +952,12 @@ pub(crate) fn start_with_in(
             .await
             {
                 Ok((open, confirm, human, agents, dormant)) => {
+                    core.set_roster_ready(true).await?;
                     let known = core.projects().await.unwrap_or_default();
                     Ok::<_, String>((core, events, open, known, confirm, human, agents, dormant))
                 }
                 Err(e) => {
+                    let _ = core.set_roster_ready(true).await;
                     crate::debug::log(
                         crate::debug::Level::Error,
                         "startup",
