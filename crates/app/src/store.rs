@@ -2304,6 +2304,49 @@ impl ChatStore {
         .detach();
     }
 
+    /// Loads current agent statuses from core for the new project's main channel
+    /// after a project swap (STRM-811). Without this, agents that are working in
+    /// the new project incorrectly appear as Sleeping because agent_statuses
+    /// is cleared during the swap.
+    fn load_agent_statuses_for(
+        &mut self,
+        generation: u64,
+        project: ct::ProjectId,
+        main_channel: ct::ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attached) = &self.core else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        let agents: Vec<ct::MemberId> = attached.link.agents.iter().map(|a| a.member).collect();
+        cx.spawn(async move |this, cx| {
+            let mut statuses = HashMap::new();
+            for agent in agents {
+                if let Ok(status) = core.status(agent, main_channel).await {
+                    statuses.insert((agent, main_channel), status);
+                }
+            }
+            this.update(cx, |store, cx| {
+                if !store.is_current_generation(generation) {
+                    return;
+                }
+                let Some(a) = &mut store.core else {
+                    return;
+                };
+                if a.generation != generation
+                    || a.link.open.as_ref().is_none_or(|o| o.project.id != project)
+                {
+                    return;
+                }
+                a.agent_statuses = statuses;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// An Agent Status agent's nicknames (empty without core or when it has
     /// none).
     pub fn agent_nicknames(&self, id: Id) -> Vec<Arc<str>> {
@@ -3196,6 +3239,7 @@ impl ChatStore {
         self.load_ping_answers_for(generation, project_id.clone(), cx);
         self.load_nicknames_for(generation, project_id.clone(), cx);
         self.load_former_project_agents_for(generation, project_id.clone(), cx);
+        self.load_agent_statuses_for(generation, project_id.clone(), main, cx);
         self.restore_last_selected_channel(&project_id.to_string(), cx);
         self.persist_recents(None);
         self.refresh_chats(cx);
