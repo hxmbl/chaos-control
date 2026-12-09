@@ -935,6 +935,10 @@ pub(crate) fn start_with_in(
                         );
                     }
                 }
+                let members = std::iter::once(human)
+                    .chain(agents.iter().map(|agent| agent.member))
+                    .collect::<Vec<_>>();
+                join_project_channels(core, &project.id, &members).await?;
                 let open = describe(core, project).await?;
                 Ok((Some(open), plan.confirm, Some(human), agents, dormant))
             }
@@ -1123,9 +1127,25 @@ async fn describe(core: &Core, project: Project) -> Result<OpenProject, String> 
     })
 }
 
+/// Gives every active project member channel membership throughout the project.
+async fn join_project_channels(
+    core: &Core,
+    project: &ProjectId,
+    members: &[MemberId],
+) -> Result<(), String> {
+    let channels = core.channels(project).await?;
+    for member in members {
+        core.join_project(project, *member).await?;
+        for channel in &channels {
+            core.join(*member, channel.id).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Opens `target` as this folder's project in a running core (the user's
 /// answer to an identity question): records it, grants the human and the
-/// agents the project, joins them to its #main and describes it.
+/// agents the project and its channels, then describes it.
 pub async fn switch_project(
     core: Core,
     folder: PathBuf,
@@ -1134,18 +1154,15 @@ pub async fn switch_project(
     members: Vec<MemberId>,
 ) -> Result<OpenProject, String> {
     let project = apply_plan(&core, &folder, &target, write_file).await?;
-    let main = core.channel(&project.id, "main").await?;
-    for m in members {
-        core.join_project(&project.id, m).await?;
-        core.join(m, main.id).await?;
-    }
+    core.channel(&project.id, "main").await?;
+    join_project_channels(&core, &project.id, &members).await?;
     describe(&core, project).await
 }
 
 /// Opens a project that is already known to core (STRM-737): the chat list can
 /// switch to any project without treating the launch folder as that project's
 /// root. It grants the human and the agents membership of the project and its
-/// #main, so the chat is usable, but writes no `project.toml`: relaunching the
+/// channels, so the chat is usable, but writes no `project.toml`: relaunching the
 /// folder still opens the folder's own project.
 pub async fn view_project(
     core: Core,
@@ -1156,11 +1173,8 @@ pub async fn view_project(
         .project(id)
         .await?
         .ok_or_else(|| "That project is no longer known".to_string())?;
-    let main = core.channel(&project.id, "main").await?;
-    for m in members {
-        core.join_project(&project.id, m).await?;
-        core.join(m, main.id).await?;
-    }
+    core.channel(&project.id, "main").await?;
+    join_project_channels(&core, &project.id, &members).await?;
     describe(&core, project).await
 }
 
@@ -1212,6 +1226,39 @@ pub fn keep(folder: &Path, target: &Target) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_members_join_every_existing_channel() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (core, _events) = Core::start(HostConfig::default(), Arc::new(SystemClock))
+                .await
+                .unwrap();
+            let project_id = ProjectId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+            core.ensure_project(project_id.clone(), "Test", None)
+                .await
+                .unwrap();
+            let main = core.channel(&project_id, "main").await.unwrap();
+            let other = core.channel(&project_id, "design").await.unwrap();
+            let human = core.human("hx", "Hx", main.id).await.unwrap();
+
+            join_project_channels(&core, &project_id, &[human.id])
+                .await
+                .unwrap();
+
+            assert!(
+                core.members(other.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|member| member.id == human.id)
+            );
+        });
+    }
 
     #[test]
     fn display_model_label_is_harness_model() {
