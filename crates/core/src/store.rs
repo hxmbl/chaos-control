@@ -1864,21 +1864,34 @@ impl Store {
         Ok(channels)
     }
 
+    /// Marks accepted turns interrupted and records a notice in their channel;
+    /// dispatched work is requeued. Returns agent/channel pairs with pending work.
     pub fn recover(&mut self, now: Millis) -> Result<Vec<(MemberId, ChannelId)>> {
         let mut out = Vec::new();
         let project_ids: Vec<ProjectId> = self.projects.keys().cloned().collect();
         for pid in project_ids {
-            let ag = match self.project_agents(&pid) {
-                Ok(c) => c,
-                Err(_) => continue,
+            let accepted: Vec<(BatchId, MemberId, ChannelId)> = {
+                let ag = match self.project_agents(&pid) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                let mut stmt = ag.prepare(
+                    "SELECT id, agent_id, channel_id FROM batches WHERE state = 'accepted'",
+                )?;
+                stmt.query_map([], |r| {
+                    Ok((
+                        BatchId(r.get(0)?),
+                        MemberId(r.get(1)?),
+                        ChannelId(r.get(2)?),
+                    ))
+                })?
+                .collect::<Result<_>>()?
             };
-            // accepted -> failed/unmet
-            let accepted: Vec<BatchId> = {
-                let mut stmt = ag.prepare("SELECT id FROM batches WHERE state = 'accepted'")?;
-                stmt.query_map([], |r| Ok(BatchId(r.get(0)?)))?
-                    .collect::<Result<_>>()?
-            };
-            for b in accepted {
+            // Accepted means a turn had started. Keep its failure visible in
+            // the affected channel before making the recovery idempotent.
+            for (b, agent, channel) in accepted {
+                self.note_interrupted_turn(&pid, b, agent, channel, now)?;
+                let ag = self.project_agents(&pid)?;
                 let open = open_obligations_db(ag, b)?;
                 for t in open {
                     resolve_obligation_db(ag, t, ObligationState::Unmet, None, "app_restart")?;
@@ -1891,6 +1904,7 @@ impl Store {
                     Some("app restarted mid-turn"),
                 )?;
             }
+            let ag = self.project_agents(&pid)?;
             let dispatched: Vec<BatchId> = {
                 let mut stmt = ag.prepare("SELECT id FROM batches WHERE state = 'dispatched'")?;
                 stmt.query_map([], |r| Ok(BatchId(r.get(0)?)))?
@@ -1907,6 +1921,51 @@ impl Store {
             out.extend(pairs);
         }
         Ok(out)
+    }
+
+    fn note_interrupted_turn(
+        &mut self,
+        project: &ProjectId,
+        batch: BatchId,
+        agent: MemberId,
+        channel: ChannelId,
+        now: Millis,
+    ) -> Result<()> {
+        let already_noted = self
+            .project_workspace(project)?
+            .query_row(
+                "SELECT 1 FROM messages
+                 WHERE channel_id = ?1 AND cause_batch = ?2 AND origin = 'system'
+                 LIMIT 1",
+                params![channel.0, batch.0],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if already_noted {
+            return Ok(());
+        }
+
+        let agent_name = self
+            .member(agent)?
+            .map(|member| format!("{} (@{})", member.name, member.handle))
+            .unwrap_or_else(|| format!("agent {agent}"));
+        let body = format!(
+            "The turn for {agent_name} was interrupted because the app exited before it finished."
+        );
+        self.insert_message(&NewMessage {
+            channel,
+            author: None,
+            origin: Origin::System,
+            body: &body,
+            reply_to: None,
+            mentions: &[],
+            hop: 0,
+            cause_batch: Some(batch),
+            client_request_id: None,
+            sent_at: now,
+        })?;
+        Ok(())
     }
 
     pub fn add_reaction(
@@ -5165,6 +5224,83 @@ mod tests {
         s.join(ch.id, &hx, 20, 0).unwrap();
         s.join(ch.id, &bot, 20, 0).unwrap();
         (s, ch, hx, bot)
+    }
+
+    #[test]
+    fn recovery_posts_one_interruption_notice_per_accepted_turn() {
+        let (mut store, channel, _, agent) = setup();
+        let batch = store
+            .pending_batch_or_create(agent.id, channel.id, 10)
+            .unwrap();
+        store.dispatch_batch(batch.id, 1).unwrap();
+        store
+            .set_batch_state(batch.id, BatchState::Accepted, 11, None)
+            .unwrap();
+
+        assert!(store.recover(12).unwrap().is_empty());
+        let notices = store.messages_before(channel.id, 10, 10).unwrap();
+        let notice = notices
+            .iter()
+            .find(|message| {
+                message.origin == Origin::System && message.body.contains("interrupted")
+            })
+            .expect("recovery notice");
+        assert!(notice.body.contains("@claude"), "{}", notice.body);
+        let notice_count: i64 = store
+            .project_workspace(&channel.project)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE channel_id = ?1 AND cause_batch = ?2 AND origin = 'system'",
+                params![channel.id.0, batch.id.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(notice_count, 1);
+
+        // Simulate a crash after the note was written but before the batch was
+        // marked failed. Recovering it again must not duplicate the notice.
+        store
+            .set_batch_state(batch.id, BatchState::Accepted, 13, None)
+            .unwrap();
+        assert!(store.recover(14).unwrap().is_empty());
+        let notice_count: i64 = store
+            .project_workspace(&channel.project)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE channel_id = ?1 AND cause_batch = ?2 AND origin = 'system'",
+                params![channel.id.0, batch.id.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(notice_count, 1);
+    }
+
+    #[test]
+    fn recovery_requeues_dispatched_work_without_an_interruption_notice() {
+        let (mut store, channel, _, agent) = setup();
+        let batch = store
+            .pending_batch_or_create(agent.id, channel.id, 10)
+            .unwrap();
+        store.dispatch_batch(batch.id, 1).unwrap();
+
+        assert_eq!(store.recover(12).unwrap(), vec![(agent.id, channel.id)]);
+        assert_eq!(
+            store
+                .pending_batch(agent.id, channel.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            batch.id
+        );
+        assert!(
+            store
+                .messages_before(channel.id, 10, 10)
+                .unwrap()
+                .iter()
+                .all(|message| message.origin != Origin::System)
+        );
     }
 
     #[test]
