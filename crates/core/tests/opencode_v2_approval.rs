@@ -1,9 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
+    extract::Query,
     http::StatusCode,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use chaos_core::{
     adapter::{AgentAdapter, AgentEvent, ChatToolsEndpoint, EventSink, OpenSession},
@@ -919,6 +920,193 @@ async fn v2_permission_not_auto_answered_without_user_decision() {
             .await
             .is_err(),
         "no outcome should be recorded without a decision"
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn v2_question_permission_is_denied_without_asking_the_user() {
+    let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/event",
+            get(|| async {
+                let body = concat!(
+                    "data: {\"type\":\"permission.asked\",\"data\":",
+                    "{\"id\":\"p-question\",\"sessionID\":\"s1\",\"action\":\"question\",",
+                    "\"resources\":[\"*\"]}}\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+            }),
+        )
+        .route(
+            "/api/session/s1/permission/p-question/reply",
+            post({
+                let reply_tx = reply_tx.clone();
+                move |Json(body): Json<Value>| {
+                    let reply_tx = reply_tx.clone();
+                    async move {
+                        let _ = reply_tx.send(body);
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: None,
+        })
+        .await
+        .expect("open session");
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        .await
+        .expect("question permission is answered")
+        .expect("reply channel open");
+    assert_eq!(
+        reply["decision"], "reject",
+        "the question tool must be denied, not left waiting for a user"
+    );
+
+    let mut activity = None;
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await
+    {
+        if let AgentEvent::Activity { label } = event {
+            activity = Some(label);
+        }
+    }
+    let label = activity.expect("an activity label explains the denial");
+    assert!(
+        label.contains("not supported"),
+        "activity should say questions are unsupported, got {label:?}"
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn v2_question_form_is_dismissed_so_the_turn_can_continue() {
+    let (dismiss_tx, mut dismiss_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/event",
+            get(|| async {
+                let body = concat!(
+                    "data: {\"type\":\"form.created\",\"data\":{\"form\":",
+                    "{\"id\":\"frm_1\",\"sessionID\":\"s1\",\"title\":\"Questions\",",
+                    "\"fields\":[{\"key\":\"q0\",\"title\":\"Which one?\",",
+                    "\"description\":\"Pick a direction\",\"type\":\"string\",",
+                    "\"options\":[{\"value\":\"A\",\"label\":\"A\"}],\"custom\":true}]}}}\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+            }),
+        )
+        .route(
+            "/api/session/s1/form/frm_1",
+            delete({
+                let dismiss_tx = dismiss_tx.clone();
+                move |Query(query): Query<HashMap<String, String>>| {
+                    let dismiss_tx = dismiss_tx.clone();
+                    async move {
+                        let _ = dismiss_tx.send(query);
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: None,
+        })
+        .await
+        .expect("open session");
+
+    let query = tokio::time::timeout(Duration::from_secs(2), dismiss_rx.recv())
+        .await
+        .expect("the form is dismissed instead of waiting forever")
+        .expect("dismiss channel open");
+    let message = query.get("message").map(String::as_str).unwrap_or_default();
+    assert!(
+        message.contains("cannot display") && message.contains("continue"),
+        "dismissal must tell the model to carry on without an answer, got {message:?}"
+    );
+
+    let mut activity = None;
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await
+    {
+        if let AgentEvent::Activity { label } = event {
+            activity = Some(label);
+        }
+    }
+    let label = activity.expect("an activity label explains the dismissal");
+    assert!(
+        label.contains("not supported"),
+        "activity should say questions are unsupported, got {label:?}"
     );
     session.close().await;
 }
