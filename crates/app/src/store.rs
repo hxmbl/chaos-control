@@ -1816,9 +1816,16 @@ impl ChatStore {
                 let message = matches!(event, CoreEvent::Message(_));
                 if this
                     .update(cx, |store, cx| {
-                        // Live events belong to this core session; guard by generation
-                        // so stale streams can't mutate a newer project context.
-                        if !store.is_current_generation(generation) {
+                        // Live events belong to this core session: the task is
+                        // dropped with its attachment, so a stale stream can't
+                        // reach a newer one. A project switch keeps the
+                        // attachment and bumps the generation, so follow the
+                        // project open now rather than the one open when this
+                        // task started (STRM-811): apply_core_event filters by
+                        // its #main, and agent statuses by its channels.
+                        if !store.core.as_ref().is_some_and(|a| {
+                            live_event_in_open_project(a.link.open.as_ref(), &event)
+                        }) {
                             return;
                         }
                         store.apply_core_event(event, cx);
@@ -2339,7 +2346,11 @@ impl ChatStore {
                 {
                     return;
                 }
-                a.agent_statuses = statuses;
+                // Through the live-event path, so the sidebar's agents get the
+                // aggregated state and presence too, not just the cache.
+                for status in statuses.into_values() {
+                    store.apply_core_event(CoreEvent::Agent(status), cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -3759,6 +3770,18 @@ fn agent_id(member: ct::MemberId) -> Id {
 /// from one chat must not erase a failure reported by another. The presence
 /// line comes from the most severe status that has one, so the tooltip keeps
 /// the failure reason instead of whichever channel reported last.
+/// Whether a live core event belongs to the open project. Agent statuses
+/// carry only a channel, so keep those for the open project's channels; other
+/// events are filtered by `apply_core_event` against its #main.
+fn live_event_in_open_project(open: Option<&OpenProject>, event: &CoreEvent) -> bool {
+    match event {
+        CoreEvent::Agent(status) => {
+            open.is_some_and(|o| o.channels.iter().any(|c| c.id == status.channel))
+        }
+        _ => true,
+    }
+}
+
 fn aggregate_agent_status(
     statuses: &[chaos_core::engine::AgentStatus],
 ) -> Option<(AgentState, Option<Arc<str>>)> {
@@ -5163,6 +5186,42 @@ mod apply_core_event_tests {
         assert_eq!(a.state, AgentState::Active);
         assert_eq!(a.presence.as_deref(), Some("thinking"));
         assert_eq!(sink.notifies, 1);
+    }
+
+    #[test]
+    fn live_agent_statuses_follow_the_open_project() {
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        let channel = |id: i64, name: &str| ct::Channel {
+            id: ct::ChannelId(id),
+            project: project.clone(),
+            name: Arc::from(name),
+            ordinal: id as u32,
+        };
+        let open = OpenProject {
+            project: ct::Project {
+                id: project.clone(),
+                name: Arc::from("B"),
+                root_path: None,
+                created_at: 0,
+            },
+            main: channel(4, "main"),
+            channels: vec![channel(4, "main"), channel(5, "design")],
+            all: Vec::new(),
+        };
+        let status = |id: i64| {
+            CoreEvent::Agent(AgentStatus {
+                agent: ct::MemberId(5),
+                channel: ct::ChannelId(id),
+                glow: ct::Glow::Sleeping,
+                presence: None,
+            })
+        };
+        // The open project's channels pass, whichever project opened first.
+        assert!(live_event_in_open_project(Some(&open), &status(4)));
+        assert!(live_event_in_open_project(Some(&open), &status(5)));
+        // Another project's channel doesn't leak into this one's agents.
+        assert!(!live_event_in_open_project(Some(&open), &status(1)));
+        assert!(!live_event_in_open_project(None, &status(4)));
     }
 
     #[test]
