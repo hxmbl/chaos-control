@@ -1890,7 +1890,21 @@ impl Store {
             // Accepted means a turn had started. Keep its failure visible in
             // the affected channel before making the recovery idempotent.
             for (b, agent, channel) in accepted {
-                self.note_interrupted_turn(&pid, b, agent, channel, now)?;
+                // A failed notice write stays inside this project: leave the
+                // batch `accepted` so a later recovery retries it, and carry
+                // on with the other batches and projects (ARCHITECTURE.md:
+                // a broken project database doesn't stop the others).
+                if let Err(error) = self.note_interrupted_turn(&pid, b, agent, channel, now) {
+                    chaos_log::log(
+                        chaos_log::Level::Warn,
+                        "chaos-core.store",
+                        format!(
+                            "recovery: could not record interruption notice for batch {} in project {}: {}; leaving it accepted for a later recovery",
+                            b.0, pid, error
+                        ),
+                    );
+                    continue;
+                }
                 let ag = self.project_agents(&pid)?;
                 let open = open_obligations_db(ag, b)?;
                 for t in open {
@@ -5275,6 +5289,69 @@ mod tests {
             )
             .unwrap();
         assert_eq!(notice_count, 1);
+    }
+
+    #[test]
+    fn recovery_keeps_a_failed_notice_write_inside_its_project() {
+        let (mut store, channel, _, agent) = setup();
+        let other = pid(P2);
+        store.ensure_project(&other, "Other", None, 0).unwrap();
+        let other_channel = store.ensure_channel(&other, "main", 0).unwrap();
+        store.join_project(&other, agent.id, 0).unwrap();
+        store.join(other_channel.id, &agent, 20, 0).unwrap();
+
+        let accept = |store: &mut Store, ch: ChannelId| {
+            let batch = store.pending_batch_or_create(agent.id, ch, 10).unwrap();
+            store.dispatch_batch(batch.id, 1).unwrap();
+            store
+                .set_batch_state(batch.id, BatchState::Accepted, 11, None)
+                .unwrap();
+            batch.id
+        };
+        let broken = accept(&mut store, channel.id);
+        let healthy = accept(&mut store, other_channel.id);
+
+        // The first project's workspace rejects writes.
+        store
+            .project_workspace(&channel.project)
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_messages BEFORE INSERT ON main.messages
+                 BEGIN SELECT RAISE(ABORT, 'workspace is read-only'); END;",
+            )
+            .unwrap();
+
+        // Recovery still succeeds and finishes the healthy project.
+        assert!(store.recover(12).unwrap().is_empty());
+        let state = |store: &Store, project: &ProjectId, batch: BatchId| -> String {
+            store
+                .project_agents(project)
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM batches WHERE id = ?1",
+                    [batch.0],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(state(&store, &channel.project, broken), "accepted");
+        assert_eq!(state(&store, &other, healthy), "failed");
+        assert!(
+            store
+                .messages_before(other_channel.id, 10, 10)
+                .unwrap()
+                .iter()
+                .any(|m| m.origin == Origin::System && m.body.contains("interrupted"))
+        );
+
+        // Once the workspace accepts writes again, a later recovery retries.
+        store
+            .project_workspace(&channel.project)
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.reject_messages;")
+            .unwrap();
+        assert!(store.recover(13).unwrap().is_empty());
+        assert_eq!(state(&store, &channel.project, broken), "failed");
     }
 
     #[test]
