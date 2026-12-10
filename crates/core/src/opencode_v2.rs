@@ -200,11 +200,7 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(AgentError::new(
-                http_error_kind(status),
-                format!("DELETE {path} failed ({status}): {detail}"),
-            ));
+            return Err(http_failure("DELETE", path, status));
         }
         Ok(())
     }
@@ -217,11 +213,7 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(AgentError::new(
-                http_error_kind(status),
-                format!("GET {path} failed ({status}): {detail}"),
-            ));
+            return Err(http_failure("GET", path, status));
         }
         let body = resp.text().await.unwrap_or_default();
         if body.trim().is_empty() {
@@ -246,11 +238,7 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(AgentError::new(
-                http_error_kind(status),
-                format!("{method} {path} failed ({status}): {detail}"),
-            ));
+            return Err(http_failure(method.as_str(), path, status));
         }
         let body = resp.text().await.unwrap_or_default();
         if body.trim().is_empty() {
@@ -267,6 +255,17 @@ impl Http {
 
 fn transport_error(e: reqwest::Error) -> AgentError {
     AgentError::new(AgentErrorKind::Transport, e.to_string())
+}
+
+/// A non-success HTTP response as an error naming only the operation and
+/// status. Provider response bodies can carry private text (and the logger
+/// only redacts known secret patterns), so they must not reach warnings or
+/// turn failures (STRM-847).
+fn http_failure(method: &str, path: &str, status: reqwest::StatusCode) -> AgentError {
+    AgentError::new(
+        http_error_kind(status),
+        format!("{method} {path} failed ({status})"),
+    )
 }
 
 /// Maps an HTTP status to a failure kind without reading provider prose.
@@ -638,6 +637,11 @@ const QUESTION_DISMISSED: &str = "Chaos Control is a chat client and cannot disp
 /// Presence label shown while CC declines a question.
 const QUESTION_ACTIVITY: &str = "asked a question (not supported here)";
 
+/// Bounded attempts for a question dismissal or permission reject. A local
+/// server hiccup must not hang the turn, but a persistent failure has to end
+/// it visibly rather than leave the provider waiting (STRM-847).
+const QUESTION_REPLY_ATTEMPTS: usize = 3;
+
 /// Dismisses a question form so its turn does not wait forever (STRM-796).
 ///
 /// OpenCode v2's `question` tool is implemented as a form: the server emits
@@ -671,17 +675,48 @@ async fn answer_form(inner: Arc<SessionInner>, value: serde_json::Value) {
         label: Arc::from(QUESTION_ACTIVITY),
     });
     let path = format!("/api/session/{}/form/{form_id}", inner.session_id);
-    if let Err(error) = inner
-        .http
-        .delete(&path, &[("message", QUESTION_DISMISSED)])
-        .await
-    {
-        chaos_log::log(
+    let mut failure = None;
+    for attempt in 1..=QUESTION_REPLY_ATTEMPTS {
+        match inner
+            .http
+            .delete(&path, &[("message", QUESTION_DISMISSED)])
+            .await
+        {
+            Ok(()) => {
+                failure = None;
+                break;
+            }
+            Err(error) => {
+                failure = Some(error);
+                if attempt < QUESTION_REPLY_ATTEMPTS {
+                    let backoff = 50 * attempt as u64;
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                }
+            }
+        }
+    }
+    if let Some(error) = failure {
+        chaos_log::log_with(
             chaos_log::Level::Warn,
             "adapter.opencode_v2",
             format!(
-                "opencode-v2: could not dismiss question form {form_id} in session {}: {}",
-                inner.session_id, error
+                "opencode-v2: could not dismiss question form {form_id} in session {} after {QUESTION_REPLY_ATTEMPTS} attempts: {}; failing the turn",
+                inner.session_id, error.message
+            ),
+            chaos_log::Context::new()
+                .agent(inner.agent)
+                .channel(inner.channel),
+        );
+        // The provider is still waiting on the form, so returning here would
+        // leave the turn pending forever. Fail it visibly instead.
+        fail_in_flight(
+            &inner,
+            &AgentError::new(
+                error.kind,
+                format!(
+                    "opencode-v2: could not dismiss question form {form_id} in session {}: {}",
+                    inner.session_id, error.message
+                ),
             ),
         );
     }
@@ -744,12 +779,28 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
             "/api/session/{}/permission/{request}/reply",
             inner.session_id
         );
-        match inner
-            .http
-            .post_json(&path, &serde_json::json!({ "decision": "reject" }))
-            .await
-        {
-            Ok(_) => {
+        let mut failure = None;
+        for attempt in 1..=QUESTION_REPLY_ATTEMPTS {
+            match inner
+                .http
+                .post_json(&path, &serde_json::json!({ "decision": "reject" }))
+                .await
+            {
+                Ok(_) => {
+                    failure = None;
+                    break;
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    if attempt < QUESTION_REPLY_ATTEMPTS {
+                        let backoff = 50 * attempt as u64;
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                    }
+                }
+            }
+        }
+        match failure {
+            None => {
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
                     "adapter.opencode_v2",
@@ -763,14 +814,32 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
                         .request(request),
                 );
             }
-            Err(error) => chaos_log::log(
-                chaos_log::Level::Warn,
-                "adapter.opencode_v2",
-                format!(
-                    "opencode-v2: could not deny question permission {request} in session {}: {}",
-                    inner.session_id, error
-                ),
-            ),
+            Some(error) => {
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "adapter.opencode_v2",
+                    format!(
+                        "opencode-v2: could not deny question permission {request} in session {} after {QUESTION_REPLY_ATTEMPTS} attempts: {}; failing the turn",
+                        inner.session_id, error.message
+                    ),
+                    chaos_log::Context::new()
+                        .agent(inner.agent)
+                        .channel(inner.channel)
+                        .request(request),
+                );
+                // The question tool is still waiting: end the turn visibly
+                // rather than leaving it pending with an open event stream.
+                fail_in_flight(
+                    &inner,
+                    &AgentError::new(
+                        error.kind,
+                        format!(
+                            "opencode-v2: could not deny question permission {request} in session {}: {}",
+                            inner.session_id, error.message
+                        ),
+                    ),
+                );
+            }
         }
         return;
     }
