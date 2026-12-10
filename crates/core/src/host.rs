@@ -2835,6 +2835,10 @@ impl Actor {
             .engine
             .leave_project(now, project, member)
             .map_err(|e| e.to_string())?;
+        // Work held until the roster is ready must not be replayed to a
+        // member that just left this project; its work elsewhere stays.
+        self.deferred_dispatches
+            .retain(|d| !(d.agent == member && channels.contains(&d.channel)));
         for ch in channels {
             if let Some(slot) = self.slots.remove(&(member, ch)) {
                 self.tokens.revoke(&slot.token);
@@ -2888,7 +2892,12 @@ impl Actor {
         }
         let deferred = std::mem::take(&mut self.deferred_dispatches);
         for d in deferred {
-            self.dispatch(d);
+            // Registration may have changed what the prompt advertises (e.g.
+            // an agent's own ping answers), and a batch may have been settled
+            // or failed while it was held: recompose it, or drop it.
+            if let Some(d) = self.engine.refresh_dispatch(&d) {
+                self.dispatch(d);
+            }
         }
     }
 

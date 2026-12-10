@@ -1720,6 +1720,39 @@ impl Engine {
         Ok(())
     }
 
+    /// Recomposes a held dispatch from current state, keeping its batch's
+    /// message window: used when dispatches held until the roster is ready
+    /// are released, since registration can change the agent's ping answers.
+    /// `None` when the batch is no longer dispatched (settled, failed, or
+    /// gone), so it must not be delivered.
+    pub fn refresh_dispatch(&self, d: &Dispatch) -> Option<Dispatch> {
+        let batch = self.store.batch(d.batch).ok().flatten()?;
+        if batch.state != BatchState::Dispatched || batch.agent != d.agent {
+            return None;
+        }
+        let Some(window_to) = batch.window_to else {
+            return Some(d.clone());
+        };
+        let answers = self.ping_answers(d.agent, d.channel);
+        let prompt = notify::compose(
+            &self.store,
+            d.agent,
+            d.channel,
+            d.batch,
+            window_to,
+            &answers,
+        );
+        let orientation = notify::orientation(&self.store, d.agent, d.channel);
+        match (prompt, orientation) {
+            (Ok(prompt), Ok(orientation)) => Some(Dispatch {
+                prompt: Arc::from(prompt),
+                orientation: Arc::from(orientation),
+                ..d.clone()
+            }),
+            _ => Some(d.clone()),
+        }
+    }
+
     /// The host opened a session.
     pub fn session_opened(
         &mut self,
