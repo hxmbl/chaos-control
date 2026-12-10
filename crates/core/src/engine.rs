@@ -1726,7 +1726,13 @@ impl Engine {
     /// `None` when the batch is no longer dispatched (settled, failed, or
     /// gone), so it must not be delivered.
     pub fn refresh_dispatch(&self, d: &Dispatch) -> Option<Dispatch> {
-        let batch = self.store.batch(d.batch).ok().flatten()?;
+        let batch = match self.store.batch(d.batch) {
+            Ok(Some(batch)) => batch,
+            Ok(None) => return None,
+            // A failed read isn't proof the batch is gone: deliver it as held
+            // rather than strand a dispatched batch with no session.
+            Err(_) => return Some(d.clone()),
+        };
         if batch.state != BatchState::Dispatched || batch.agent != d.agent {
             return None;
         }
