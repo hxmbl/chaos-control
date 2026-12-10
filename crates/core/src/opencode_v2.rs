@@ -655,12 +655,12 @@ async fn answer_form(inner: Arc<SessionInner>, value: serde_json::Value) {
     let Some(form_id) = form.get("id").and_then(|id| id.as_str()) else {
         return;
     };
-    let title = form.get("title").and_then(|t| t.as_str()).unwrap_or("form");
+    // The form's title is provider text that may be private; log only ids.
     chaos_log::log_with(
         chaos_log::Level::Warn,
         "adapter.opencode_v2",
         format!(
-            "opencode-v2: question form {form_id} ({title}) in session {} cannot be shown; dismissing it so the turn can continue",
+            "opencode-v2: question form {form_id} in session {} cannot be shown; dismissing it so the turn can continue",
             inner.session_id
         ),
         chaos_log::Context::new()
