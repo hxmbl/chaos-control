@@ -22,6 +22,8 @@
 //!    - `GET /api/model` - List available models (see below)
 //!    - `POST /api/session/{id}/prompt` - Send a prompt to the session
 //!    - `POST /api/session/{id}/interrupt` - Interrupt the running turn
+//!    - `DELETE /api/session/{id}/form/{formID}?message=` - Dismiss a question
+//!      form (the `question` tool waits on it, so CC cannot leave it pending)
 //!    - `PUT /api/experimental/mcp/{name}` - Register an MCP server
 //!
 //! 3. **Model list format** (`GET /api/model`):
@@ -185,6 +187,26 @@ impl Http {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
         self.send_json(reqwest::Method::PUT, path, body).await
+    }
+
+    /// A body-less request with query parameters, for endpoints like the form
+    /// dismissal that return no JSON.
+    async fn delete(&self, path: &str, query: &[(&str, &str)]) -> Result<(), AgentError> {
+        let resp = self
+            .request(reqwest::Method::DELETE, path)
+            .query(query)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(AgentError::new(
+                http_error_kind(status),
+                format!("DELETE {path} failed ({status}): {detail}"),
+            ));
+        }
+        Ok(())
     }
 
     async fn get_json(&self, path: &str) -> Result<serde_json::Value, AgentError> {
@@ -588,8 +610,10 @@ async fn stream_events(inner: Arc<SessionInner>) {
         while let Some(frame) = parser.next_frame() {
             inner.mapper.lock().unwrap().observe(&frame);
             // Awaiting a user decision inline would stall this SSE loop, so
-            // approvals are handled on their own task while events keep flowing.
-            tokio::spawn(answer_permission(Arc::clone(&inner), frame.data.clone()));
+            // approval and question replies are handled on their own task
+            // while events keep flowing. One task per frame keeps the loop's
+            // scheduling identical to a frame that needs no reply.
+            tokio::spawn(answer_frame(Arc::clone(&inner), frame.data.clone()));
             let events = inner.mapper.lock().unwrap().handle(&frame);
             for event in events {
                 inner.events.emit(event);
@@ -606,6 +630,63 @@ async fn stream_events(inner: Arc<SessionInner>) {
     });
 }
 
+/// What the model is told when it asks a question CC cannot display. The
+/// question tool turns a dismissal carrying a message into ordinary tool
+/// feedback, so the model can continue instead of waiting for an answer.
+const QUESTION_DISMISSED: &str = "Chaos Control is a chat client and cannot display this question to the user. Do not wait for an answer: continue using your best judgment and state any assumptions you make in your reply.";
+
+/// Presence label shown while CC declines a question.
+const QUESTION_ACTIVITY: &str = "asked a question (not supported here)";
+
+/// Dismisses a question form so its turn does not wait forever (STRM-796).
+///
+/// OpenCode v2's `question` tool is implemented as a form: the server emits
+/// `form.created` and the tool waits for a reply. CC has no question UI, so the
+/// form is cancelled with a message. The tool returns that message to the model
+/// as tool output, which lets the turn finish.
+async fn answer_form(inner: Arc<SessionInner>, value: serde_json::Value) {
+    let data = value.get("data").unwrap_or(&value);
+    let Some(form) = data.get("form") else {
+        return;
+    };
+    if form.get("sessionID").and_then(|s| s.as_str()) != Some(&*inner.session_id) {
+        return;
+    }
+    let Some(form_id) = form.get("id").and_then(|id| id.as_str()) else {
+        return;
+    };
+    // The form's title is provider text that may be private; log only ids.
+    chaos_log::log_with(
+        chaos_log::Level::Warn,
+        "adapter.opencode_v2",
+        format!(
+            "opencode-v2: question form {form_id} in session {} cannot be shown; dismissing it so the turn can continue",
+            inner.session_id
+        ),
+        chaos_log::Context::new()
+            .agent(inner.agent)
+            .channel(inner.channel),
+    );
+    inner.events.emit(AgentEvent::Activity {
+        label: Arc::from(QUESTION_ACTIVITY),
+    });
+    let path = format!("/api/session/{}/form/{form_id}", inner.session_id);
+    if let Err(error) = inner
+        .http
+        .delete(&path, &[("message", QUESTION_DISMISSED)])
+        .await
+    {
+        chaos_log::log(
+            chaos_log::Level::Warn,
+            "adapter.opencode_v2",
+            format!(
+                "opencode-v2: could not dismiss question form {form_id} in session {}: {}",
+                inner.session_id, error
+            ),
+        );
+    }
+}
+
 /// Sends no provider reply unless a CC approval broker resolves it explicitly.
 fn approval_decision_is_correlated(
     expected: &ApprovalId,
@@ -614,13 +695,20 @@ fn approval_decision_is_correlated(
     decision.cc_request_id == *expected
 }
 
-async fn answer_permission(inner: Arc<SessionInner>, frame_data: String) {
+/// Dispatches a frame that may need a provider reply without blocking the SSE
+/// loop. Every other frame parses and returns immediately.
+async fn answer_frame(inner: Arc<SessionInner>, frame_data: String) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame_data) else {
         return;
     };
-    if value.get("type").and_then(|t| t.as_str()) != Some("permission.asked") {
-        return;
+    match value.get("type").and_then(|t| t.as_str()) {
+        Some("permission.asked") => answer_permission(inner, value).await,
+        Some("form.created") => answer_form(inner, value).await,
+        _ => {}
     }
+}
+
+async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
     let data = value.get("data").unwrap_or(&value);
     if data.get("sessionID").and_then(|s| s.as_str()) != Some(&*inner.session_id) {
         return;
@@ -639,6 +727,53 @@ async fn answer_permission(inner: Arc<SessionInner>, frame_data: String) {
         .get("action")
         .and_then(|a| a.as_str())
         .unwrap_or("unknown");
+    if action == "question" {
+        // The question tool cannot be answered in CC. Deny it straight away
+        // rather than showing an approval whose follow-up form could never be
+        // answered; the model receives "Permission denied: question" and
+        // continues (STRM-796).
+        //
+        // Emit the activity before awaiting the reply, as `answer_form` does:
+        // the server may finish this turn and start the next one before its
+        // HTTP response arrives, and a late activity would then overwrite the
+        // new turn's label.
+        inner.events.emit(AgentEvent::Activity {
+            label: Arc::from(QUESTION_ACTIVITY),
+        });
+        let path = format!(
+            "/api/session/{}/permission/{request}/reply",
+            inner.session_id
+        );
+        match inner
+            .http
+            .post_json(&path, &serde_json::json!({ "decision": "reject" }))
+            .await
+        {
+            Ok(_) => {
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "adapter.opencode_v2",
+                    format!(
+                        "opencode-v2: denied question permission {request} in session {} (questions are not supported here)",
+                        inner.session_id
+                    ),
+                    chaos_log::Context::new()
+                        .agent(inner.agent)
+                        .channel(inner.channel)
+                        .request(request),
+                );
+            }
+            Err(error) => chaos_log::log(
+                chaos_log::Level::Warn,
+                "adapter.opencode_v2",
+                format!(
+                    "opencode-v2: could not deny question permission {request} in session {}: {}",
+                    inner.session_id, error
+                ),
+            ),
+        }
+        return;
+    }
     let arguments = source_id.as_ref().and_then(|id| {
         inner
             .mapper
