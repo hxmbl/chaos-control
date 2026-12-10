@@ -336,6 +336,10 @@ struct Attached {
     /// and the last error from changing one.
     nicknames: HashMap<ct::MemberId, Vec<Arc<str>>>,
     nicknames_error: Option<Arc<str>>,
+    /// Live #main messages that arrived after a project switch, held until
+    /// that project's history is applied so they land after it (`None`: not
+    /// holding).
+    held_live: Option<Vec<ct::Message>>,
     _events: Task<()>,
 }
 
@@ -1813,16 +1817,30 @@ impl ChatStore {
                 return;
             };
             while let Some(event) = events.recv().await {
-                let message = matches!(event, CoreEvent::Message(_));
                 if this
                     .update(cx, |store, cx| {
-                        // Live events belong to this core session; guard by generation
-                        // so stale streams can't mutate a newer project context.
-                        if !store.is_current_generation(generation) {
+                        // Live events belong to this core session: the task is
+                        // dropped with its attachment, so a stale stream can't
+                        // reach a newer one. A project switch keeps the
+                        // attachment and bumps the generation, so follow the
+                        // project open now rather than the one open when this
+                        // task started (STRM-811): apply_core_event filters by
+                        // its #main, and agent statuses by its channels.
+                        if !store.core.as_ref().is_some_and(|a| {
+                            live_event_in_open_project(a.link.open.as_ref(), &event)
+                        }) {
                             return;
                         }
+                        if let CoreEvent::Message(m) = &event
+                            && store.hold_live_message(m)
+                        {
+                            return;
+                        }
+                        // Only a message in the open #main is read here.
+                        let main_message = matches!(&event, CoreEvent::Message(m)
+                            if store.core.as_ref().and_then(|a| a.link.main()) == Some(m.channel));
                         store.apply_core_event(event, cx);
-                        if message {
+                        if main_message {
                             store.mark_main_read(cx);
                         }
                     })
@@ -1858,6 +1876,7 @@ impl ChatStore {
             member_ping_answers_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
+            held_live: None,
             _events: task,
         });
         // Probe the harnesses without a fresh cached list, in the background.
@@ -2297,6 +2316,95 @@ impl ChatStore {
                     return;
                 }
                 a.nicknames = all;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Holds a live message while a switched-to project's history loads.
+    /// False when not holding: apply it now.
+    fn hold_live_message(&mut self, message: &ct::Message) -> bool {
+        match self.core.as_mut().and_then(|a| a.held_live.as_mut()) {
+            Some(held) => {
+                held.push(message.clone());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stops holding live messages and applies those held, in sequence
+    /// order, after the history that was loading. True if any were applied.
+    fn release_held_live(&mut self, cx: &mut impl EventSink) -> bool {
+        let Some(mut held) = self.core.as_mut().and_then(|a| a.held_live.take()) else {
+            return false;
+        };
+        held.sort_by_key(|m| m.seq);
+        let any = !held.is_empty();
+        for m in held {
+            self.apply_core_event(CoreEvent::Message(m), cx);
+        }
+        any
+    }
+
+    /// Applies a loaded status snapshot through the live-event path, so the
+    /// sidebar's agents get the aggregated state and presence, not just the
+    /// cache. A key a live event already set since the swap reset is newer
+    /// than the snapshot and is kept.
+    fn apply_status_snapshot(
+        &mut self,
+        statuses: impl IntoIterator<Item = chaos_core::engine::AgentStatus>,
+        cx: &mut impl EventSink,
+    ) {
+        for status in statuses {
+            let live = self.core.as_ref().is_some_and(|a| {
+                a.agent_statuses
+                    .contains_key(&(status.agent, status.channel))
+            });
+            if !live {
+                self.apply_core_event(CoreEvent::Agent(status), cx);
+            }
+        }
+    }
+
+    /// Loads current agent statuses from core for the new project's main channel
+    /// after a project swap (STRM-811). Without this, agents that are working in
+    /// the new project incorrectly appear as Sleeping because agent_statuses
+    /// is cleared during the swap.
+    fn load_agent_statuses_for(
+        &mut self,
+        generation: u64,
+        project: ct::ProjectId,
+        main_channel: ct::ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attached) = &self.core else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        let agents: Vec<ct::MemberId> = attached.link.agents.iter().map(|a| a.member).collect();
+        cx.spawn(async move |this, cx| {
+            let mut statuses = HashMap::new();
+            for agent in agents {
+                if let Ok(status) = core.status(agent, main_channel).await {
+                    statuses.insert((agent, main_channel), status);
+                }
+            }
+            this.update(cx, |store, cx| {
+                if !store.is_current_generation(generation) {
+                    return;
+                }
+                let Some(a) = &mut store.core else {
+                    return;
+                };
+                if a.generation != generation
+                    || a.link.open.as_ref().is_none_or(|o| o.project.id != project)
+                {
+                    return;
+                }
+                store.apply_status_snapshot(statuses.into_values(), cx);
                 cx.notify();
             })
             .ok();
@@ -3060,7 +3168,23 @@ impl ChatStore {
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            if let Ok(history) = core.history(main, 200).await {
+            let history = core.history(main, 200).await;
+            if history.is_err() {
+                // No history to wait for: let held live messages through.
+                this.update(cx, |store, cx| {
+                    if store.is_current_generation(generation)
+                        && store
+                            .core
+                            .as_ref()
+                            .is_some_and(|a| a.generation == generation)
+                        && store.release_held_live(cx)
+                    {
+                        store.mark_main_read(cx);
+                    }
+                })
+                .ok();
+            }
+            if let Ok(history) = history {
                 let after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
                 this.update(cx, |store, cx| {
                     if !store.is_current_generation(generation) {
@@ -3078,6 +3202,7 @@ impl ChatStore {
                     for m in history {
                         store.apply_core_event(CoreEvent::Message(m), cx);
                     }
+                    store.release_held_live(cx);
                     store.mark_main_read(cx);
                 })
                 .ok();
@@ -3184,6 +3309,7 @@ impl ChatStore {
         attached.member_ping_answers_error = None;
         attached.nicknames.clear();
         attached.nicknames_error = None;
+        attached.held_live = Some(Vec::new());
         // Agents removed from the last project mean nothing in this one.
         attached.former_tokens.clear();
         // Refresh workspace agent/member views for the new project context.
@@ -3196,6 +3322,7 @@ impl ChatStore {
         self.load_ping_answers_for(generation, project_id.clone(), cx);
         self.load_nicknames_for(generation, project_id.clone(), cx);
         self.load_former_project_agents_for(generation, project_id.clone(), cx);
+        self.load_agent_statuses_for(generation, project_id.clone(), main, cx);
         self.restore_last_selected_channel(&project_id.to_string(), cx);
         self.persist_recents(None);
         self.refresh_chats(cx);
@@ -3715,6 +3842,18 @@ fn agent_id(member: ct::MemberId) -> Id {
 /// from one chat must not erase a failure reported by another. The presence
 /// line comes from the most severe status that has one, so the tooltip keeps
 /// the failure reason instead of whichever channel reported last.
+/// Whether a live core event belongs to the open project. Agent statuses
+/// carry only a channel, so keep those for the open project's channels; other
+/// events are filtered by `apply_core_event` against its #main.
+fn live_event_in_open_project(open: Option<&OpenProject>, event: &CoreEvent) -> bool {
+    match event {
+        CoreEvent::Agent(status) => {
+            open.is_some_and(|o| o.channels.iter().any(|c| c.id == status.channel))
+        }
+        _ => true,
+    }
+}
+
 fn aggregate_agent_status(
     statuses: &[chaos_core::engine::AgentStatus],
 ) -> Option<(AgentState, Option<Arc<str>>)> {
@@ -5122,6 +5261,114 @@ mod apply_core_event_tests {
     }
 
     #[test]
+    fn live_agent_statuses_follow_the_open_project() {
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        let channel = |id: i64, name: &str| ct::Channel {
+            id: ct::ChannelId(id),
+            project: project.clone(),
+            name: Arc::from(name),
+            ordinal: id as u32,
+        };
+        let open = OpenProject {
+            project: ct::Project {
+                id: project.clone(),
+                name: Arc::from("B"),
+                root_path: None,
+                created_at: 0,
+            },
+            main: channel(4, "main"),
+            channels: vec![channel(4, "main"), channel(5, "design")],
+            all: Vec::new(),
+        };
+        let status = |id: i64| {
+            CoreEvent::Agent(AgentStatus {
+                agent: ct::MemberId(5),
+                channel: ct::ChannelId(id),
+                glow: ct::Glow::Sleeping,
+                presence: None,
+            })
+        };
+        // The open project's channels pass, whichever project opened first.
+        assert!(live_event_in_open_project(Some(&open), &status(4)));
+        assert!(live_event_in_open_project(Some(&open), &status(5)));
+        // Another project's channel doesn't leak into this one's agents.
+        assert!(!live_event_in_open_project(Some(&open), &status(1)));
+        assert!(!live_event_in_open_project(None, &status(4)));
+    }
+
+    #[test]
+    fn live_messages_held_during_a_switch_land_after_history() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let mut store = store_with_main(app_channel);
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        attach_core_for_project(&mut store, 1, app_channel, project);
+        let human = ct::MemberId(1);
+        store.core.as_mut().unwrap().link.human = Some(human);
+        store.core.as_mut().unwrap().held_live = Some(Vec::new());
+        let msg = |id: i64, seq: u64, body: &'static str| {
+            core_msg(
+                id,
+                seq,
+                MsgSpec {
+                    channel: main,
+                    author: Some(human),
+                    body,
+                    origin: ct::Origin::Composer,
+                    reply_to: None,
+                    sent_at: 0,
+                },
+            )
+        };
+        let mut sink = Sink::default();
+
+        // A live message arrives before the history that precedes it.
+        assert!(store.hold_live_message(&msg(3, 3, "live")));
+        store.apply_core_event(CoreEvent::Message(msg(2, 2, "history")), &mut sink);
+        assert!(store.release_held_live(&mut sink));
+        assert!(!store.hold_live_message(&msg(4, 4, "later")));
+
+        let bodies: Vec<String> = store.logs[&app_channel]
+            .snapshot()
+            .iter()
+            .map(|m| m.body.to_string())
+            .collect();
+        assert_eq!(bodies, vec!["history".to_string(), "live".to_string()]);
+    }
+
+    #[test]
+    fn status_snapshot_keeps_a_newer_live_status() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let mut store = store_with_main(app_channel);
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        attach_core_for_project(&mut store, 1, app_channel, project);
+        store.core.as_mut().unwrap().link.human = Some(ct::MemberId(1));
+        let status = |agent: i64, glow: ct::Glow| AgentStatus {
+            agent: ct::MemberId(agent),
+            channel: main,
+            glow,
+            presence: None,
+        };
+        let mut sink = Sink::default();
+
+        // A live event lands between the reset and the snapshot.
+        store.apply_core_event(CoreEvent::Agent(status(5, ct::Glow::Sleeping)), &mut sink);
+        store.apply_status_snapshot(
+            [status(5, ct::Glow::Active), status(6, ct::Glow::Active)],
+            &mut sink,
+        );
+
+        let statuses = &store.core.as_ref().unwrap().agent_statuses;
+        assert_eq!(
+            statuses[&(ct::MemberId(5), main)].glow,
+            ct::Glow::Sleeping,
+            "the newer live status wins"
+        );
+        assert_eq!(statuses[&(ct::MemberId(6), main)].glow, ct::Glow::Active);
+    }
+
+    #[test]
     fn unresponsive_status_beats_a_healthy_channel_regardless_of_order() {
         let agent = ct::MemberId(5);
         let main = ct::ChannelId(1);
@@ -5302,6 +5549,7 @@ mod apply_core_event_tests {
             member_ping_answers_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
+            held_live: None,
             _events: Task::ready(()),
         });
     }
