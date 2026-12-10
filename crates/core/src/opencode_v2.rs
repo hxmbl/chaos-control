@@ -732,6 +732,14 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
         // rather than showing an approval whose follow-up form could never be
         // answered; the model receives "Permission denied: question" and
         // continues (STRM-796).
+        //
+        // Emit the activity before awaiting the reply, as `answer_form` does:
+        // the server may finish this turn and start the next one before its
+        // HTTP response arrives, and a late activity would then overwrite the
+        // new turn's label.
+        inner.events.emit(AgentEvent::Activity {
+            label: Arc::from(QUESTION_ACTIVITY),
+        });
         let path = format!(
             "/api/session/{}/permission/{request}/reply",
             inner.session_id
@@ -754,9 +762,6 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
                         .channel(inner.channel)
                         .request(request),
                 );
-                inner.events.emit(AgentEvent::Activity {
-                    label: Arc::from(QUESTION_ACTIVITY),
-                });
             }
             Err(error) => chaos_log::log(
                 chaos_log::Level::Warn,

@@ -928,6 +928,9 @@ async fn v2_permission_not_auto_answered_without_user_decision() {
 async fn v2_question_permission_is_denied_without_asking_the_user() {
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    // Hold the reply open until the test releases it, so the test can check
+    // the activity is emitted before the HTTP reply completes.
+    let release = Arc::new(tokio::sync::Notify::new());
     let app = Router::new()
         .route(
             "/api/session",
@@ -951,10 +954,13 @@ async fn v2_question_permission_is_denied_without_asking_the_user() {
             "/api/session/s1/permission/p-question/reply",
             post({
                 let reply_tx = reply_tx.clone();
+                let release = release.clone();
                 move |Json(body): Json<Value>| {
                     let reply_tx = reply_tx.clone();
+                    let release = release.clone();
                     async move {
                         let _ = reply_tx.send(body);
+                        release.notified().await;
                         StatusCode::NO_CONTENT
                     }
                 }
@@ -1000,15 +1006,19 @@ async fn v2_question_permission_is_denied_without_asking_the_user() {
         "the question tool must be denied, not left waiting for a user"
     );
 
+    // The reply is still held open here, so the activity must already have
+    // been emitted: a late one could overwrite the next turn's label.
     let mut activity = None;
     while let Ok(Some(event)) =
-        tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await
+        tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
     {
         if let AgentEvent::Activity { label } = event {
             activity = Some(label);
+            break;
         }
     }
-    let label = activity.expect("an activity label explains the denial");
+    release.notify_one();
+    let label = activity.expect("an activity label explains the denial before the reply completes");
     assert!(
         label.contains("not supported"),
         "activity should say questions are unsupported, got {label:?}"
