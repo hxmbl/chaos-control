@@ -119,6 +119,63 @@ async fn recovered_dispatches_wait_for_the_agent_roster() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_dispatch_is_retried_when_the_batch_read_fails_at_release() {
+    let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
+        .await
+        .unwrap();
+    let main = common::main_channel(&core).await.id;
+    core.set_roster_ready(false).await.unwrap();
+    let hx = core.human("hx", "Hx", main).await.unwrap();
+    let agent = FakeAgent::new(Script::default());
+    let probe = agent.clone();
+    let bot = core.add_agent(spec("bot", agent), main).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    core.post(hx.id, main, "@bot revalidate me", None)
+        .await
+        .unwrap();
+
+    // Hide the batches table so the release-time batch read fails.
+    let project = common::project_id();
+    let hidden = project.clone();
+    core.with_engine(move |e, _| {
+        e.store_mut()
+            .project_agents_mut(&hidden)
+            .unwrap()
+            .execute_batch("ALTER TABLE batches RENAME TO batches_hidden")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    core.set_roster_ready(true).await.unwrap();
+    assert!(
+        probe.observed.lock().unwrap().prompts.is_empty(),
+        "a dispatch whose batch cannot be read must stay held, not be delivered"
+    );
+
+    // Once reads work again, the scheduled revalidation releases it.
+    core.with_engine(move |e, _| {
+        e.store_mut()
+            .project_agents_mut(&project)
+            .unwrap()
+            .execute_batch("ALTER TABLE batches_hidden RENAME TO batches")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let prompts = wait_for_prompt(&probe, 1).await;
+    assert!(
+        prompts.iter().any(|p| p.contains("revalidate me")),
+        "the held dispatch is delivered after the read succeeds again, got {prompts:#?}"
+    );
+    assert_eq!(prompts.len(), 1, "delivered exactly once, got {prompts:#?}");
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_dispatches_are_dropped_for_a_member_removed_from_that_project() {
     let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
         .await

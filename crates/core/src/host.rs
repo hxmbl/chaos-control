@@ -23,8 +23,8 @@ use crate::{
         ApprovalRequest, ApprovalResolution, ApprovalScope,
     },
     engine::{
-        AgentStatus, CoreEvent, Dispatch, Effect, Engine, PostError, PostRequest, Reacted,
-        StanceRequest,
+        AgentStatus, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError, PostRequest,
+        Reacted, StanceRequest,
     },
     lifecycle::{
         ContextRefresh, ControlOutcome, DeliveryDecision, InterruptOutcome, LifecycleScope,
@@ -238,6 +238,11 @@ enum Cmd {
         ready: bool,
         reply: oneshot::Sender<()>,
     },
+    /// Retries held dispatches whose batch could not be read at release.
+    /// Sent by the host itself after a backoff (STRM-850).
+    RevalidateDispatches {
+        attempt: u32,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -268,6 +273,16 @@ pub struct Core {
 }
 
 const GONE: &str = "chaos-control core has stopped";
+
+/// How many times a held dispatch whose batch could not be read at release is
+/// retried before it is left queued for a later roster release (STRM-850).
+const REVALIDATION_MAX_ATTEMPTS: u32 = 8;
+
+/// Backoff between held-dispatch revalidations: 250ms, 500ms, 1s, ... 30s.
+fn revalidation_delay(attempt: u32) -> std::time::Duration {
+    let millis = 250u64.saturating_mul(1u64 << attempt.min(7));
+    std::time::Duration::from_millis(millis.min(30_000))
+}
 
 /// Why [`Core::start`] failed.
 #[derive(Debug)]
@@ -2516,6 +2531,9 @@ impl Actor {
                 self.set_roster_ready(ready);
                 let _ = reply.send(());
             }
+            Cmd::RevalidateDispatches { attempt } => {
+                self.revalidate_dispatches(attempt);
+            }
             Cmd::Opened {
                 agent,
                 channel,
@@ -2890,15 +2908,53 @@ impl Actor {
         if !ready {
             return;
         }
+        self.revalidate_dispatches(0);
+    }
+
+    /// Releases held dispatches once the roster is ready.
+    ///
+    /// Registration may have changed what the prompt advertises (e.g. an
+    /// agent's own ping answers), and a batch may have been settled or failed
+    /// while it was held: recompose each one, or drop it. If its batch cannot
+    /// be read, neither delivering nor dropping is safe, so keep it held and
+    /// retry after a backoff (STRM-850).
+    fn revalidate_dispatches(&mut self, attempt: u32) {
+        if !self.roster_ready {
+            return;
+        }
         let deferred = std::mem::take(&mut self.deferred_dispatches);
+        let mut retry = Vec::new();
         for d in deferred {
-            // Registration may have changed what the prompt advertises (e.g.
-            // an agent's own ping answers), and a batch may have been settled
-            // or failed while it was held: recompose it, or drop it.
-            if let Some(d) = self.engine.refresh_dispatch(&d) {
-                self.dispatch(d);
+            match self.engine.refresh_dispatch(&d) {
+                DispatchRefresh::Dispatch(d) => self.dispatch(d),
+                DispatchRefresh::Drop => {}
+                DispatchRefresh::Retry => retry.push(d),
             }
         }
+        self.deferred_dispatches = retry;
+        if self.deferred_dispatches.is_empty() {
+            return;
+        }
+        if attempt >= REVALIDATION_MAX_ATTEMPTS {
+            let count = self.deferred_dispatches.len();
+            chaos_log::log(
+                chaos_log::Level::Error,
+                "chaos-core.host",
+                format!(
+                    "could not revalidate {count} held dispatch(es) after {} attempts; leaving them queued until the roster is released again",
+                    attempt + 1
+                ),
+            );
+            return;
+        }
+        let delay = revalidation_delay(attempt);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(Cmd::RevalidateDispatches {
+                attempt: attempt + 1,
+            });
+        });
     }
 
     fn dispatch(&mut self, d: Dispatch) {
