@@ -244,11 +244,19 @@ enum Cmd {
     /// Sent by the host itself after a backoff (STRM-850).
     RevalidateDispatches {
         attempt: u32,
+        /// The retry sequence that scheduled this attempt. Only the current
+        /// sequence acts; a timer from one that was replaced is ignored
+        /// (STRM-856).
+        sequence: u64,
     },
     /// How many dispatches the host is holding (waiting for their agent to
     /// register, for a batch read, or for a sleeping agent). For tests.
     HeldDispatches {
         reply: oneshot::Sender<usize>,
+    },
+    /// How many revalidation passes the host has run. For tests.
+    RevalidationPasses {
+        reply: oneshot::Sender<u64>,
     },
     Shutdown(oneshot::Sender<()>),
 }
@@ -1193,7 +1201,9 @@ impl Core {
             alive: true,
             deferred_dispatches: Vec::new(),
             blocked_dispatches: Vec::new(),
-            revalidation_exhausted: false,
+            revalidation_sequence: 0,
+            revalidation_pending: false,
+            revalidation_passes: 0,
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -1520,6 +1530,18 @@ impl Core {
         let (reply, wait) = oneshot::channel();
         self.tx
             .send(Cmd::HeldDispatches { reply })
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())
+    }
+
+    /// How many times the host has re-read the batches of dispatches held
+    /// because a read failed (STRM-850). Only one retry sequence runs at a
+    /// time (STRM-856), so this grows by at most one per backoff step.
+    #[doc(hidden)]
+    pub async fn revalidation_passes(&self) -> Result<u64, String> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::RevalidationPasses { reply })
             .map_err(|_| GONE.to_string())?;
         wait.await.map_err(|_| GONE.to_string())
     }
@@ -2473,9 +2495,16 @@ struct Actor {
     /// engine command re-checks them, so any wake (an explicit activation or
     /// a ping) releases them (STRM-850).
     blocked_dispatches: Vec<Dispatch>,
-    /// The read-retry chain for `deferred_dispatches` ran out of attempts, so
-    /// nothing will retry them until the next engine command restarts it.
-    revalidation_exhausted: bool,
+    /// The current read-retry sequence for `deferred_dispatches`. Starting a
+    /// sequence bumps it, so a timer left over from an earlier one is ignored
+    /// and only one sequence ever acts (STRM-856).
+    revalidation_sequence: u64,
+    /// A timer of the current sequence is pending. When it isn't and
+    /// `deferred_dispatches` is not empty, the sequence ran out of attempts
+    /// and nothing retries them until the next engine command restarts it.
+    revalidation_pending: bool,
+    /// Revalidation passes run so far (see [`Core::revalidation_passes`]).
+    revalidation_passes: u64,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2580,10 +2609,8 @@ impl Actor {
                         self.release_held(d);
                     }
                 }
-                // Read retries that ran out get another chain at release.
-                if self.revalidation_exhausted && !self.deferred_dispatches.is_empty() {
-                    self.revalidate_dispatches(0);
-                }
+                // Read retries that ran out get another sequence at release.
+                self.restart_exhausted_revalidation();
                 let _ = reply.send(());
             }
             Cmd::RemoveMember {
@@ -2594,8 +2621,16 @@ impl Actor {
                 let r = self.remove_member(&project, member, now);
                 let _ = reply.send(r);
             }
-            Cmd::RevalidateDispatches { attempt } => {
-                self.revalidate_dispatches(attempt);
+            Cmd::RevalidateDispatches { attempt, sequence } => {
+                // A timer from a sequence that was replaced: the current one
+                // owns the queue now.
+                if sequence == self.revalidation_sequence && self.revalidation_pending {
+                    self.revalidation_pending = false;
+                    self.revalidate_dispatches(attempt);
+                }
+            }
+            Cmd::RevalidationPasses { reply } => {
+                let _ = reply.send(self.revalidation_passes);
             }
             Cmd::HeldDispatches { reply } => {
                 let waiting: usize = self.deferred.values().map(Vec::len).sum();
@@ -3003,18 +3038,38 @@ impl Actor {
     }
 
     /// Queues a dispatch whose batch could not be read and makes sure one
-    /// revalidation chain is pending for it.
+    /// revalidation sequence is pending for it.
     fn hold_for_retry(&mut self, d: Dispatch) {
-        // A non-empty queue that has not run out already has a retry pending.
-        let idle = self.deferred_dispatches.is_empty() || self.revalidation_exhausted;
         self.deferred_dispatches.push(d);
-        if idle {
-            self.revalidation_exhausted = false;
-            let tx = self.tx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(revalidation_delay(0)).await;
-                let _ = tx.send(Cmd::RevalidateDispatches { attempt: 1 });
-            });
+        // A pending sequence picks this up on its next pass; starting another
+        // would double the reads and let two timers race (STRM-856). The
+        // pending flag, not the queue, says whether one is running: the queue
+        // can be emptied (by `remove_member`) while its timer is still due.
+        if !self.revalidation_pending {
+            self.schedule_revalidation(1, revalidation_delay(0));
+        }
+    }
+
+    /// Starts a new revalidation sequence, or continues the current one, with
+    /// `attempt` after `delay`. A new sequence replaces any earlier timer.
+    fn schedule_revalidation(&mut self, attempt: u32, delay: std::time::Duration) {
+        if attempt == 1 {
+            self.revalidation_sequence += 1;
+        }
+        self.revalidation_pending = true;
+        let sequence = self.revalidation_sequence;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(Cmd::RevalidateDispatches { attempt, sequence });
+        });
+    }
+
+    /// Restarts read retries that ran out of attempts, now, if any dispatch
+    /// is still waiting on them. A no-op while a sequence is pending.
+    fn restart_exhausted_revalidation(&mut self) {
+        if !self.revalidation_pending && !self.deferred_dispatches.is_empty() {
+            self.revalidate_dispatches(0);
         }
     }
 
@@ -3025,11 +3080,9 @@ impl Actor {
     /// something is parked.
     fn recheck_blocked_dispatches(&mut self) {
         // Read retries that ran out have no retry pending; restart them so
-        // storage that has recovered releases the work (one chain at a time).
-        if self.revalidation_exhausted && !self.deferred_dispatches.is_empty() {
-            self.revalidation_exhausted = false;
-            self.revalidate_dispatches(0);
-        }
+        // storage that has recovered releases the work (one sequence at a
+        // time).
+        self.restart_exhausted_revalidation();
         if self.blocked_dispatches.is_empty() {
             return;
         }
@@ -3039,10 +3092,11 @@ impl Actor {
         }
     }
 
+    /// One revalidation pass. `attempt` 0 is a restart by an engine command
+    /// or roster release; later attempts come from the pending timer. Callers
+    /// make sure no other sequence is pending, so this one owns the queue.
     fn revalidate_dispatches(&mut self, attempt: u32) {
-        if attempt == 0 {
-            self.revalidation_exhausted = false;
-        }
+        self.revalidation_passes += 1;
         let deferred = std::mem::take(&mut self.deferred_dispatches);
         let mut retry = Vec::new();
         for d in deferred {
@@ -3068,17 +3122,9 @@ impl Actor {
                     attempt + 1
                 ),
             );
-            self.revalidation_exhausted = true;
             return;
         }
-        let delay = revalidation_delay(attempt);
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            let _ = tx.send(Cmd::RevalidateDispatches {
-                attempt: attempt + 1,
-            });
-        });
+        self.schedule_revalidation(attempt + 1, revalidation_delay(attempt));
     }
 
     fn dispatch(&mut self, d: Dispatch) {

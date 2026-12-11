@@ -364,3 +364,92 @@ async fn held_dispatches_are_dropped_for_a_member_removed_from_that_project() {
     restarted.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Hides (or restores) `project`'s batches table so batch reads fail there.
+async fn hide_batches(core: &Core, project: &ProjectId, hide: bool) {
+    let project = project.clone();
+    let sql = if hide {
+        "ALTER TABLE batches RENAME TO batches_hidden"
+    } else {
+        "ALTER TABLE batches_hidden RENAME TO batches"
+    };
+    core.with_engine(move |e, _| {
+        e.store_mut()
+            .project_agents_mut(&project)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Only one read-retry sequence runs at a time (STRM-856). Here the first
+/// sequence's queue is emptied (its member left the project) while its timer
+/// is still due, and then another dispatch needs a retry: it joins the pending
+/// sequence instead of starting a second timer chain beside it.
+#[tokio::test(start_paused = true)]
+async fn held_dispatch_retries_share_one_sequence() {
+    let dir = temp_db("one-sequence");
+    let (core, room) = first_run(&dir).await;
+    let first = common::project_id();
+    let other = ProjectId::parse("5f0c9d1a-7b2e-4e8f-a1c3-9d8e7f6a5b4c").unwrap();
+    core.ensure_project(other.clone(), "Other", None)
+        .await
+        .unwrap();
+    let other_main = core.channel(&other, "main").await.unwrap().id;
+    core.join_project(&other, room.hx).await.unwrap();
+    core.join(room.hx, other_main).await.unwrap();
+    core.join_project(&other, room.bot).await.unwrap();
+    core.join(room.bot, other_main).await.unwrap();
+    core.post(room.hx, room.main, "@bot first project", None)
+        .await
+        .unwrap();
+    core.post(room.hx, other_main, "@bot other project", None)
+        .await
+        .unwrap();
+    assert_in_flight(&core, room.bot, room.main).await;
+    assert_in_flight(&core, room.bot, other_main).await;
+    core.shutdown().await;
+
+    let restarted = restart(&dir).await;
+    // At release the first project's batch can't be read (a retry sequence
+    // starts) and the agent is asleep, so the other project's work is parked.
+    hide_batches(&restarted, &first, true).await;
+    restarted
+        .set_agent_lifecycle(room.bot, LifecycleState::Sleeping, true)
+        .await
+        .unwrap();
+    restarted
+        .add_agent(spec("bot", held_turns()), room.main)
+        .await
+        .unwrap();
+    restarted.roster_ready().await.unwrap();
+    assert_eq!(restarted.held_dispatch_count().await.unwrap(), 2);
+    assert_eq!(restarted.revalidation_passes().await.unwrap(), 0);
+
+    // Leaving the first project empties the retry queue; its timer is still
+    // due (leaving reads that project's batches, so they come back first).
+    // Then the parked dispatch's batch becomes unreadable too, so the next
+    // engine command moves it to the retry queue.
+    hide_batches(&restarted, &first, false).await;
+    restarted.remove_member(&first, room.bot).await.unwrap();
+    hide_batches(&restarted, &other, true).await;
+    assert_eq!(restarted.held_dispatch_count().await.unwrap(), 1);
+
+    // Let every backoff run out (about a minute of virtual time).
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(
+        restarted.revalidation_passes().await.unwrap(),
+        8,
+        "one sequence of retries, not one per dispatch that needed it"
+    );
+    assert_eq!(restarted.held_dispatch_count().await.unwrap(), 1);
+
+    // Exhausted means no timer is left: the next engine command starts the
+    // one new sequence, whose first pass runs at once.
+    hide_batches(&restarted, &other, false).await;
+    assert_eq!(restarted.revalidation_passes().await.unwrap(), 9);
+    restarted.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

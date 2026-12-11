@@ -19,5 +19,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 emojis = "0.8"
 chaos-log.workspace = true
 
+[dev-dependencies]
+# Paused virtual time for backoff tests (STRM-856).
+tokio = { version = "1.54", features = ["test-util"] }
+
 [lints]
 workspace = true
