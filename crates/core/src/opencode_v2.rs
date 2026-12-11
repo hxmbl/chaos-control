@@ -200,11 +200,7 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(AgentError::new(
-                http_error_kind(status),
-                format!("DELETE {path} failed ({status}): {detail}"),
-            ));
+            return Err(http_failure("DELETE", path, status));
         }
         Ok(())
     }
@@ -217,18 +213,18 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(AgentError::new(
-                http_error_kind(status),
-                format!("GET {path} failed ({status}): {detail}"),
-            ));
+            return Err(http_failure("GET", path, status));
         }
         let body = resp.text().await.unwrap_or_default();
         if body.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_str(&body).map_err(|e| {
-            AgentError::new(AgentErrorKind::Protocol, format!("GET {path}: {e}: {body}"))
+            // The body is provider text; keep it out of the error (STRM-847).
+            AgentError::new(
+                AgentErrorKind::Protocol,
+                format!("GET {path}: response is not JSON: {e}"),
+            )
         })
     }
 
@@ -246,20 +242,18 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(AgentError::new(
-                http_error_kind(status),
-                format!("{method} {path} failed ({status}): {detail}"),
-            ));
+            return Err(http_failure(method.as_str(), path, status));
         }
         let body = resp.text().await.unwrap_or_default();
         if body.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_str(&body).map_err(|e| {
+            // The body is provider text; keep it out of the error, which can
+            // end a turn and be shown in the channel (STRM-847).
             AgentError::new(
                 AgentErrorKind::Protocol,
-                format!("{method} {path}: {e}: {body}"),
+                format!("{method} {path}: response is not JSON: {e}"),
             )
         })
     }
@@ -267,6 +261,17 @@ impl Http {
 
 fn transport_error(e: reqwest::Error) -> AgentError {
     AgentError::new(AgentErrorKind::Transport, e.to_string())
+}
+
+/// A non-success HTTP response as an error naming only the operation and
+/// status. Provider response bodies can carry private text (and the logger
+/// only redacts known secret patterns), so they must not reach warnings or
+/// turn failures (STRM-847).
+fn http_failure(method: &str, path: &str, status: reqwest::StatusCode) -> AgentError {
+    AgentError::new(
+        http_error_kind(status),
+        format!("{method} {path} failed ({status})"),
+    )
 }
 
 /// Maps an HTTP status to a failure kind without reading provider prose.
@@ -608,12 +613,18 @@ async fn stream_events(inner: Arc<SessionInner>) {
         };
         parser.push(&bytes);
         while let Some(frame) = parser.next_frame() {
-            inner.mapper.lock().unwrap().observe(&frame);
+            let turn = {
+                let mut mapper = inner.mapper.lock().unwrap();
+                mapper.observe(&frame);
+                mapper.turn
+            };
             // Awaiting a user decision inline would stall this SSE loop, so
             // approval and question replies are handled on their own task
             // while events keep flowing. One task per frame keeps the loop's
             // scheduling identical to a frame that needs no reply.
-            tokio::spawn(answer_frame(Arc::clone(&inner), frame.data.clone()));
+            // `turn` is the turn this frame belongs to, so a late reply
+            // failure can only end that turn, never a later one.
+            tokio::spawn(answer_frame(Arc::clone(&inner), turn, frame.data.clone()));
             let events = inner.mapper.lock().unwrap().handle(&frame);
             for event in events {
                 inner.events.emit(event);
@@ -638,13 +649,42 @@ const QUESTION_DISMISSED: &str = "Chaos Control is a chat client and cannot disp
 /// Presence label shown while CC declines a question.
 const QUESTION_ACTIVITY: &str = "asked a question (not supported here)";
 
+/// Bounded attempts for a question dismissal or permission reject. A local
+/// server hiccup must not hang the turn, but a persistent failure has to end
+/// it visibly rather than leave the provider waiting (STRM-847).
+const QUESTION_REPLY_ATTEMPTS: usize = 3;
+
+/// Upper bound on one question-reply attempt, request and body included. The
+/// session client has no request timeout, so a server that accepts the
+/// request and never answers would otherwise hang the turn (STRM-847).
+const QUESTION_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs one question-reply attempt under [`QUESTION_REPLY_TIMEOUT`]; expiry
+/// counts as a failed attempt.
+async fn question_reply_attempt<T>(
+    what: &str,
+    attempt: impl std::future::Future<Output = Result<T, AgentError>>,
+) -> Result<T, AgentError> {
+    tokio::time::timeout(QUESTION_REPLY_TIMEOUT, attempt)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AgentError::new(
+                AgentErrorKind::Transport,
+                format!(
+                    "{what} timed out after {}s",
+                    QUESTION_REPLY_TIMEOUT.as_secs()
+                ),
+            ))
+        })
+}
+
 /// Dismisses a question form so its turn does not wait forever (STRM-796).
 ///
 /// OpenCode v2's `question` tool is implemented as a form: the server emits
 /// `form.created` and the tool waits for a reply. CC has no question UI, so the
 /// form is cancelled with a message. The tool returns that message to the model
 /// as tool output, which lets the turn finish.
-async fn answer_form(inner: Arc<SessionInner>, value: serde_json::Value) {
+async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: serde_json::Value) {
     let data = value.get("data").unwrap_or(&value);
     let Some(form) = data.get("form") else {
         return;
@@ -671,17 +711,50 @@ async fn answer_form(inner: Arc<SessionInner>, value: serde_json::Value) {
         label: Arc::from(QUESTION_ACTIVITY),
     });
     let path = format!("/api/session/{}/form/{form_id}", inner.session_id);
-    if let Err(error) = inner
-        .http
-        .delete(&path, &[("message", QUESTION_DISMISSED)])
+    let mut failure = None;
+    for attempt in 1..=QUESTION_REPLY_ATTEMPTS {
+        match question_reply_attempt(
+            "question dismissal",
+            inner.http.delete(&path, &[("message", QUESTION_DISMISSED)]),
+        )
         .await
-    {
-        chaos_log::log(
+        {
+            Ok(()) => {
+                failure = None;
+                break;
+            }
+            Err(error) => {
+                failure = Some(error);
+                if attempt < QUESTION_REPLY_ATTEMPTS {
+                    let backoff = 50 * attempt as u64;
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                }
+            }
+        }
+    }
+    if let Some(error) = failure {
+        chaos_log::log_with(
             chaos_log::Level::Warn,
             "adapter.opencode_v2",
             format!(
-                "opencode-v2: could not dismiss question form {form_id} in session {}: {}",
-                inner.session_id, error
+                "opencode-v2: could not dismiss question form {form_id} in session {} after {QUESTION_REPLY_ATTEMPTS} attempts: {}; failing the turn",
+                inner.session_id, error.message
+            ),
+            chaos_log::Context::new()
+                .agent(inner.agent)
+                .channel(inner.channel),
+        );
+        // The provider is still waiting on the form, so returning here would
+        // leave the turn pending forever. Fail it visibly instead.
+        fail_turn(
+            &inner,
+            turn,
+            &AgentError::new(
+                error.kind,
+                format!(
+                    "opencode-v2: could not dismiss question form {form_id} in session {}: {}",
+                    inner.session_id, error.message
+                ),
             ),
         );
     }
@@ -697,18 +770,22 @@ fn approval_decision_is_correlated(
 
 /// Dispatches a frame that may need a provider reply without blocking the SSE
 /// loop. Every other frame parses and returns immediately.
-async fn answer_frame(inner: Arc<SessionInner>, frame_data: String) {
+async fn answer_frame(inner: Arc<SessionInner>, turn: Option<BatchId>, frame_data: String) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame_data) else {
         return;
     };
     match value.get("type").and_then(|t| t.as_str()) {
-        Some("permission.asked") => answer_permission(inner, value).await,
-        Some("form.created") => answer_form(inner, value).await,
+        Some("permission.asked") => answer_permission(inner, turn, value).await,
+        Some("form.created") => answer_form(inner, turn, value).await,
         _ => {}
     }
 }
 
-async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
+async fn answer_permission(
+    inner: Arc<SessionInner>,
+    frame_turn: Option<BatchId>,
+    value: serde_json::Value,
+) {
     let data = value.get("data").unwrap_or(&value);
     if data.get("sessionID").and_then(|s| s.as_str()) != Some(&*inner.session_id) {
         return;
@@ -744,12 +821,31 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
             "/api/session/{}/permission/{request}/reply",
             inner.session_id
         );
-        match inner
-            .http
-            .post_json(&path, &serde_json::json!({ "decision": "reject" }))
+        let mut failure = None;
+        for attempt in 1..=QUESTION_REPLY_ATTEMPTS {
+            match question_reply_attempt(
+                "question reject",
+                inner
+                    .http
+                    .post_json(&path, &serde_json::json!({ "decision": "reject" })),
+            )
             .await
-        {
-            Ok(_) => {
+            {
+                Ok(_) => {
+                    failure = None;
+                    break;
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    if attempt < QUESTION_REPLY_ATTEMPTS {
+                        let backoff = 50 * attempt as u64;
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                    }
+                }
+            }
+        }
+        match failure {
+            None => {
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
                     "adapter.opencode_v2",
@@ -763,14 +859,33 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
                         .request(request),
                 );
             }
-            Err(error) => chaos_log::log(
-                chaos_log::Level::Warn,
-                "adapter.opencode_v2",
-                format!(
-                    "opencode-v2: could not deny question permission {request} in session {}: {}",
-                    inner.session_id, error
-                ),
-            ),
+            Some(error) => {
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "adapter.opencode_v2",
+                    format!(
+                        "opencode-v2: could not deny question permission {request} in session {} after {QUESTION_REPLY_ATTEMPTS} attempts: {}; failing the turn",
+                        inner.session_id, error.message
+                    ),
+                    chaos_log::Context::new()
+                        .agent(inner.agent)
+                        .channel(inner.channel)
+                        .request(request),
+                );
+                // The question tool is still waiting: end the turn visibly
+                // rather than leaving it pending with an open event stream.
+                fail_turn(
+                    &inner,
+                    frame_turn,
+                    &AgentError::new(
+                        error.kind,
+                        format!(
+                            "opencode-v2: could not deny question permission {request} in session {}: {}",
+                            inner.session_id, error.message
+                        ),
+                    ),
+                );
+            }
         }
         return;
     }
@@ -966,6 +1081,30 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
                 })
                 .await;
         }
+    }
+}
+
+/// Fails `turn` only while it is still the turn in flight. A reply task can
+/// outlive its turn (interrupted, ended), and the host may already have sent
+/// the next turn on this session; that one must not be failed (STRM-847).
+fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) {
+    let Some(turn) = turn else {
+        return;
+    };
+    let taken = {
+        let mut mapper = inner.mapper.lock().unwrap();
+        if mapper.turn == Some(turn) {
+            mapper.take_turn()
+        } else {
+            None
+        }
+    };
+    if let Some(turn) = taken {
+        inner.events.emit(AgentEvent::TurnFailed {
+            turn,
+            accepted: true,
+            error: error.clone(),
+        });
     }
 }
 
