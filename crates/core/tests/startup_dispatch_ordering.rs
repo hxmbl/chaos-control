@@ -154,6 +154,11 @@ async fn held_dispatch_is_retried_when_the_batch_read_fails_at_release() {
     // table hidden long enough for a wrongly released dispatch (and the first
     // two revalidations, at 250ms and 500ms) to reach the agent.
     tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        core.held_dispatch_count().await.unwrap(),
+        1,
+        "a dispatch whose batch cannot be read stays held"
+    );
     assert!(
         probe.observed.lock().unwrap().prompts.is_empty(),
         "a dispatch whose batch cannot be read must stay held, not be delivered"
@@ -202,22 +207,29 @@ async fn held_dispatch_waits_for_a_wake_when_the_agent_fell_asleep() {
         .await
         .unwrap();
     core.set_roster_ready(true).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The release ran in the actor before set_roster_ready replied, so the
+    // dispatch is either still held or already handed to a session.
+    assert_eq!(
+        core.held_dispatch_count().await.unwrap(),
+        1,
+        "a sleeping agent's dispatch stays held at release"
+    );
     assert!(
         probe.observed.lock().unwrap().prompts.is_empty(),
         "a sleeping agent must not receive a held dispatch"
     );
 
-    // Waking releases it, once.
-    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
-        .await
-        .unwrap();
+    // A ping wakes the agent (engine-side, not a Core lifecycle call) and
+    // releases the held dispatch, once.
+    core.post(hx.id, main, "@bot wake up", None).await.unwrap();
     let prompts = wait_for_prompt(&probe, 1).await;
+    // The ping's own batch follows once the held turn ends, so only the first
+    // prompt is the held one.
     assert!(
-        prompts.iter().any(|p| p.contains("after the nap")),
-        "the held dispatch is delivered after the wake, got {prompts:#?}"
+        prompts.first().is_some_and(|p| p.contains("after the nap")),
+        "the held dispatch is delivered first after the wake, got {prompts:#?}"
     );
-    assert_eq!(prompts.len(), 1, "delivered exactly once, got {prompts:#?}");
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 0);
     core.shutdown().await;
 }
 

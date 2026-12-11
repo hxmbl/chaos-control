@@ -243,6 +243,11 @@ enum Cmd {
     RevalidateDispatches {
         attempt: u32,
     },
+    /// How many dispatches the host is holding (not yet ready, read failed,
+    /// or asleep). For tests.
+    HeldDispatches {
+        reply: oneshot::Sender<usize>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -1184,6 +1189,7 @@ impl Core {
             alive: true,
             roster_ready: true,
             deferred_dispatches: Vec::new(),
+            blocked_dispatches: Vec::new(),
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -1505,6 +1511,17 @@ impl Core {
     /// Holds dispatches until `ready`, then releases any that arrived while
     /// `ready` was false. Used while the caller is registering agents at
     /// startup; ordinary callers can leave dispatching enabled.
+    /// How many dispatches are held rather than delivered: waiting for the
+    /// roster, for a batch read to succeed, or for a sleeping agent to wake.
+    #[doc(hidden)]
+    pub async fn held_dispatch_count(&self) -> Result<usize, String> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::HeldDispatches { reply })
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())
+    }
+
     pub async fn set_roster_ready(&self, ready: bool) -> Result<(), String> {
         let (reply, wait) = oneshot::channel();
         self.tx
@@ -1842,13 +1859,9 @@ impl Core {
                     e.pump(now, member, channel);
                 }
             }
-            Ok::<(), String>(())
+            Ok(())
         })
-        .await??;
-        if state == LifecycleState::Active {
-            self.release_held_dispatches();
-        }
-        Ok(())
+        .await?
     }
 
     /// Whether an agent was put to sleep by an explicit user action.
@@ -1888,20 +1901,9 @@ impl Core {
                     e.pump(now, member, channel);
                 }
             }
-            Ok::<(), String>(())
+            Ok(())
         })
-        .await??;
-        if state == MembershipState::Active {
-            self.release_held_dispatches();
-        }
-        Ok(())
-    }
-
-    /// Re-checks dispatches held at roster release after a wake: one held
-    /// because its agent or chat membership was asleep is in flight, so
-    /// `try_pump` cannot release it (STRM-850).
-    fn release_held_dispatches(&self) {
-        let _ = self.tx.send(Cmd::RevalidateDispatches { attempt: 0 });
+        .await?
     }
 
     /// Whether this chat membership was explicitly force-slept by the user.
@@ -2448,6 +2450,10 @@ struct Actor {
     alive: bool,
     roster_ready: bool,
     deferred_dispatches: Vec<Dispatch>,
+    /// Released dispatches whose agent or chat membership was asleep. Each
+    /// engine command re-checks them, so any wake (an explicit activation or
+    /// a ping) releases them (STRM-850).
+    blocked_dispatches: Vec<Dispatch>,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2525,7 +2531,11 @@ impl Actor {
     fn handle(&mut self, cmd: Cmd) {
         let now = self.clock.now();
         match cmd {
-            Cmd::Engine(f) => f(&mut self.engine, now),
+            Cmd::Engine(f) => {
+                f(&mut self.engine, now);
+                // The command may have woken an agent or a chat membership.
+                self.recheck_blocked_dispatches();
+            }
             Cmd::AddAgent {
                 spec,
                 channel,
@@ -2548,6 +2558,9 @@ impl Actor {
             }
             Cmd::RevalidateDispatches { attempt } => {
                 self.revalidate_dispatches(attempt);
+            }
+            Cmd::HeldDispatches { reply } => {
+                let _ = reply.send(self.deferred_dispatches.len() + self.blocked_dispatches.len());
             }
             Cmd::Opened {
                 agent,
@@ -2872,6 +2885,8 @@ impl Actor {
         // member that just left this project; its work elsewhere stays.
         self.deferred_dispatches
             .retain(|d| !(d.agent == member && channels.contains(&d.channel)));
+        self.blocked_dispatches
+            .retain(|d| !(d.agent == member && channels.contains(&d.channel)));
         for ch in channels {
             if let Some(slot) = self.slots.remove(&(member, ch)) {
                 self.tokens.revoke(&slot.token);
@@ -2933,29 +2948,57 @@ impl Actor {
     /// while it was held: recompose each one, or drop it. If its batch cannot
     /// be read, neither delivering nor dropping is safe, so keep it held and
     /// retry after a backoff (STRM-850).
+    /// Re-checks dispatches parked because their agent or chat membership was
+    /// asleep. Runs after every engine command, since a wake can come from an
+    /// explicit activation or from a ping in a post, and the batch is still
+    /// in flight so `try_pump` cannot release it (STRM-850). A no-op unless
+    /// something is parked.
+    fn recheck_blocked_dispatches(&mut self) {
+        if !self.roster_ready || self.blocked_dispatches.is_empty() {
+            return;
+        }
+        let blocked = std::mem::take(&mut self.blocked_dispatches);
+        let mut retry = false;
+        for d in blocked {
+            match self.engine.refresh_dispatch(&d) {
+                DispatchRefresh::Dispatch(d) => self.dispatch(d),
+                DispatchRefresh::Drop => {}
+                DispatchRefresh::Blocked => self.blocked_dispatches.push(d),
+                DispatchRefresh::Retry => {
+                    self.deferred_dispatches.push(d);
+                    retry = true;
+                }
+            }
+        }
+        if retry {
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(revalidation_delay(0)).await;
+                let _ = tx.send(Cmd::RevalidateDispatches { attempt: 1 });
+            });
+        }
+    }
+
     fn revalidate_dispatches(&mut self, attempt: u32) {
         if !self.roster_ready {
             return;
         }
         let deferred = std::mem::take(&mut self.deferred_dispatches);
         let mut retry = Vec::new();
-        let mut blocked = Vec::new();
         for d in deferred {
             match self.engine.refresh_dispatch(&d) {
                 DispatchRefresh::Dispatch(d) => self.dispatch(d),
                 DispatchRefresh::Drop => {}
                 DispatchRefresh::Retry => retry.push(d),
-                // Released by the next wake (see `set_agent_lifecycle` and
-                // `set_chat_membership_lifecycle`), not by the backoff.
-                DispatchRefresh::Blocked => blocked.push(d),
+                // Released by the next wake, not by the backoff.
+                DispatchRefresh::Blocked => self.blocked_dispatches.push(d),
             }
         }
-        let count = retry.len();
         self.deferred_dispatches = retry;
-        self.deferred_dispatches.append(&mut blocked);
-        if count == 0 {
+        if self.deferred_dispatches.is_empty() {
             return;
         }
+        let count = self.deferred_dispatches.len();
         if attempt >= REVALIDATION_MAX_ATTEMPTS {
             chaos_log::log(
                 chaos_log::Level::Error,
