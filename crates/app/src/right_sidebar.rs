@@ -353,6 +353,7 @@ impl Render for RightSidebar {
                     label,
                     a.removable,
                     seen,
+                    a.presence.clone(),
                 )
             })
             .collect();
@@ -786,9 +787,13 @@ impl Render for RightSidebar {
                             .max_h(px(MENTION_ROW * 6.))
                             .overflow_y_scroll()
                             .children(agents.into_iter().map(
-                                |(id, name, brand, state, label, removable, seen)| {
+                                |(id, name, brand, state, label, removable, seen, presence)| {
                                     let hovered = self.hovered_agent == Some(id);
                                     let dot = t.agent_state(state);
+                                    let display = match presence.as_deref().filter(|p| !p.is_empty()) {
+                                        Some(p) => format!("{name} · {p}"),
+                                        None => name.to_string(),
+                                    };
                                     pill(("agent", id.0 as usize), cx)
                                         .h(size::ROW)
                                         .gap(space::X2)
@@ -809,7 +814,7 @@ impl Render for RightSidebar {
                                                 .min_w_0()
                                                 .ellipsis()
                                                 .type_style(text::SMALL)
-                                                .child(truncated(SharedString::from(name.clone()))),
+                                                .child(truncated(SharedString::from(display))),
                                         )
                                         // Seen everything in the open
                                         // channel: a quiet check. Behind: how

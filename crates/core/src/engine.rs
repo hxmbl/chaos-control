@@ -2342,7 +2342,7 @@ impl Engine {
             if !completed {
                 rt.note = Some(Arc::from("turn ended without a reply"));
             } else if ignored_any {
-                rt.note = Some(Arc::from("read it and let it go"));
+                rt.note = Some(Arc::from("read, chose not to reply"));
             }
         }
         self.store
