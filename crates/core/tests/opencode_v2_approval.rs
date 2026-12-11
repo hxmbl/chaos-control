@@ -1586,3 +1586,114 @@ async fn v2_retired_session_cancels_approvals_before_the_interrupt() {
     );
     session.close().await;
 }
+
+/// A retired session takes no further prompts: one sent to it fails
+/// unaccepted without reaching the server, so it can't be folded into the
+/// execution stuck on the unanswered question (STRM-855).
+#[tokio::test]
+async fn v2_retired_session_refuses_new_prompts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompted = Arc::new(tokio::sync::Notify::new());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/session/s1/prompt",
+            post({
+                let prompted = prompted.clone();
+                let prompts = prompts.clone();
+                move || {
+                    let prompted = prompted.clone();
+                    let prompts = prompts.clone();
+                    async move {
+                        prompts.fetch_add(1, Ordering::SeqCst);
+                        prompted.notify_one();
+                        Json(serde_json::json!({ "data": {} }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/event",
+            get({
+                let prompted = prompted.clone();
+                move || {
+                    question_sse(
+                        prompted.clone(),
+                        r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"s1","title":"Questions","fields":[]}}}"#,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/session/s1/form/frm_1",
+            delete(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "no") }),
+        )
+        .route(
+            "/api/session/s1/interrupt",
+            interrupt_route(Arc::new(AtomicUsize::new(0))),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: None,
+        })
+        .await
+        .expect("open session");
+    session
+        .deliver(BatchId(9), Arc::from("hello"))
+        .await
+        .expect("prompt accepted");
+    expect_retired(&mut event_rx, &AtomicUsize::new(1)).await;
+
+    let refused = session.deliver(BatchId(10), Arc::from("next")).await;
+    assert!(
+        refused.is_err(),
+        "a retired session refuses the next prompt"
+    );
+    let failed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = event_rx.recv().await {
+            if let AgentEvent::TurnFailed { turn, accepted, .. } = event {
+                return (turn, accepted);
+            }
+        }
+        panic!("event channel closed without a turn failure");
+    })
+    .await
+    .expect("the refused prompt fails its turn");
+    assert_eq!(failed, (BatchId(10), false), "unaccepted, so it is retried");
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        1,
+        "the refused prompt never reaches the server"
+    );
+    session.close().await;
+}

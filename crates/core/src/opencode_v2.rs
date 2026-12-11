@@ -478,6 +478,15 @@ struct SessionInner {
     /// The server we started ourselves, when `server_url` was not configured.
     child: tokio::sync::Mutex<Option<tokio::process::Child>>,
     sse: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Retired after a question could not be answered (STRM-855): it takes
+    /// no prompts and sends no provider replies.
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl SessionInner {
+    fn retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 struct OpenCodeV2Session {
@@ -498,6 +507,20 @@ impl AgentSession for OpenCodeV2Session {
 
     fn deliver(&self, turn: BatchId, prompt: Arc<str>) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
+            if self.inner.retired() {
+                // Never steer a prompt into the execution stuck on the
+                // unanswered question (STRM-855).
+                let error = AgentError::new(
+                    AgentErrorKind::Transport,
+                    "opencode v2 session was retired after an unanswered question",
+                );
+                self.emit(AgentEvent::TurnFailed {
+                    turn,
+                    accepted: false,
+                    error: error.clone(),
+                });
+                return Err(error);
+            }
             // The mapper must know the turn before any event for it arrives.
             self.inner.mapper.lock().unwrap().begin(turn);
             let body = serde_json::json!({ "text": prompt });
@@ -962,6 +985,11 @@ async fn answer_permission(
         requested_at: now,
         context: source,
     };
+    // A retired session's approvals were failed closed; don't raise new ones
+    // from frames it read before retiring (STRM-855).
+    if inner.retired() {
+        return;
+    }
     let decision = match broker.request_decision(approval_request).await {
         Ok(decision) => decision,
         Err(error) => {
@@ -1052,6 +1080,21 @@ async fn answer_permission(
             .await;
         return;
     }
+    if inner.retired() {
+        // Decided after the session retired: its execution was interrupted,
+        // so the reply has nothing to answer (STRM-855).
+        let _ = broker
+            .record_outcome(ApprovalOutcome {
+                cc_request_id: decision.cc_request_id,
+                state: ApprovalOutcomeState::NotSent,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("session retired before the reply")),
+                recorded_at: Some(now),
+            })
+            .await;
+        return;
+    }
     let path = format!(
         "/api/session/{}/permission/{request}/reply",
         inner.session_id
@@ -1132,6 +1175,9 @@ fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) ->
 /// execution (which cancels the pending form or permission), and stops a
 /// server it started.
 async fn retire_unanswered_session(inner: &SessionInner) {
+    inner
+        .retired
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     // First, so the host routes no further turn here while this cleans up.
     inner.events.emit(AgentEvent::Exited {
         error: Some("opencode v2 session retired: a question could not be answered".into()),
@@ -1700,6 +1746,7 @@ async fn open_session(
         events: req.events.clone(),
         child: tokio::sync::Mutex::new(server.into_child()),
         sse: tokio::sync::Mutex::new(None),
+        retired: std::sync::atomic::AtomicBool::new(false),
     });
     let models = fetch_models(&inner.http).await.unwrap_or_default();
 
