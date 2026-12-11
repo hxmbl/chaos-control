@@ -610,7 +610,11 @@ impl<'a> Renderer<'a> {
                     let id = ElementId::Name(format!("md-link-{a}-{link_idx}").into());
                     link_idx += 1;
                     let tip = dest.clone();
-                    let mut link_el = div().id(id).tooltip(Tooltip::text(tip));
+                    // A segment is a flex item: without `min_w_0` it refuses to
+                    // shrink below its longest word, so a long link or a long
+                    // run of text between mentions overflows the message and is
+                    // clipped at the right edge in narrow windows (STRM-767).
+                    let mut link_el = div().id(id).min_w_0().tooltip(Tooltip::text(tip));
                     if is_safe {
                         let url = dest.clone();
                         link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
@@ -627,13 +631,18 @@ impl<'a> Renderer<'a> {
                             format!("md-mention-{a}-{}-{}", hit.identity, link_idx).into(),
                         );
                         link_idx += 1;
-                        let mention_el = div().id(id).tooltip(Tooltip::text(info)).child(styled);
+                        let mention_el = div()
+                            .id(id)
+                            .min_w_0()
+                            .tooltip(Tooltip::text(info))
+                            .child(styled);
                         container = container.child(mention_el);
                     } else {
-                        container = container.child(div().whitespace_normal().child(styled));
+                        container =
+                            container.child(div().min_w_0().whitespace_normal().child(styled));
                     }
                 } else {
-                    container = container.child(div().whitespace_normal().child(styled));
+                    container = container.child(div().min_w_0().whitespace_normal().child(styled));
                 }
             }
             offset = end;
