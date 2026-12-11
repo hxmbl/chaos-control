@@ -1531,6 +1531,12 @@ impl Core {
     /// this run" (STRM-810). The app calls this once every agent it is going to
     /// register has been added; agents still unknown at that point fail like
     /// any other misconfigured dispatch.
+    ///
+    /// Every caller of [`Core::start`] has to call this, tests included:
+    /// recovered work has no timeout and is not released by registration
+    /// alone. Work created before it (a post, an activation) is not held; if
+    /// a later registration replaces its agent's adapter, that work moves to
+    /// the new adapter (STRM-857).
     pub async fn roster_ready(&self) -> Result<(), String> {
         let (reply, wait) = oneshot::channel();
         self.tx
@@ -2441,6 +2447,10 @@ struct Slot {
     epoch: u64,
     token: String,
     state: SlotState,
+    /// Opened on an adapter that a later startup registration replaced
+    /// (STRM-857). The turn it is running finishes there; the next dispatch
+    /// closes it and opens a fresh session on the agent's current adapter.
+    retire: bool,
 }
 
 struct Actor {
@@ -2893,7 +2903,7 @@ impl Actor {
             .set_agent_ping_answers(member.id, spec.ping_answers.clone());
         let agent_cwd = spec.cwd.unwrap_or_else(|| self.default_cwd.clone());
         let adapter = spec.adapter.clone();
-        self.agents.insert(
+        let previous = self.agents.insert(
             member.id,
             AgentEntry {
                 handle: member.handle.clone(),
@@ -2901,6 +2911,16 @@ impl Actor {
                 cwd: agent_cwd,
             },
         );
+        // During startup a later registration can replace this agent's
+        // adapter (a model member sharing a plain agent's handle). Work
+        // created in the meantime may already have a session on the
+        // provisional one; move it to the adapter that won (STRM-857).
+        if self.starting
+            && let Some(previous) = previous
+            && !Arc::ptr_eq(&previous.adapter, &adapter)
+        {
+            self.retire_sessions(member.id);
+        }
         // Work recovered for this member before it registered stays held
         // until `roster_ready`, not released here: during startup a later
         // registration can still replace this binding (a model member sharing
@@ -2982,6 +3002,42 @@ impl Actor {
                     }
                 }
             }
+        }
+    }
+
+    /// Moves `agent`'s sessions off an adapter its registration just
+    /// replaced (STRM-857). A session still opening is dropped and its
+    /// dispatch reopened on the current adapter now (its late open result
+    /// carries a stale epoch and is closed). An open session keeps the turn
+    /// it may be running and is replaced at its next dispatch, since closing
+    /// it mid-turn would cancel that work.
+    fn retire_sessions(&mut self, agent: MemberId) {
+        let keys: Vec<_> = self
+            .slots
+            .keys()
+            .filter(|k| k.0 == agent)
+            .copied()
+            .collect();
+        let mut reopen = Vec::new();
+        for key in keys {
+            let Some(slot) = self.slots.get_mut(&key) else {
+                continue;
+            };
+            match &mut slot.state {
+                SlotState::Ready { .. } => slot.retire = true,
+                SlotState::Opening { queued } => {
+                    let queued = queued.take();
+                    if let Some(slot) = self.slots.remove(&key) {
+                        self.tokens.revoke(&slot.token);
+                    }
+                    reopen.extend(queued);
+                }
+            }
+        }
+        for d in reopen {
+            // Recomposed like any held dispatch: the new registration may
+            // advertise different ping answers.
+            self.release_held(d);
         }
     }
 
@@ -3083,6 +3139,17 @@ impl Actor {
 
     fn dispatch(&mut self, d: Dispatch) {
         let key = (d.agent, d.channel);
+        // A session on a replaced adapter is between turns now: close it and
+        // open this turn on the agent's current adapter (STRM-857).
+        if self.slots.get(&key).is_some_and(|slot| slot.retire)
+            && let Some(slot) = self.slots.remove(&key)
+        {
+            self.tokens.revoke(&slot.token);
+            if let SlotState::Ready { session, .. } = slot.state {
+                tokio::spawn(async move { session.close().await });
+            }
+            self.engine.session_closed(d.agent, d.channel);
+        }
         match self.slots.get_mut(&key) {
             Some(Slot {
                 state: SlotState::Ready { session, fresh },
@@ -3189,6 +3256,7 @@ impl Actor {
                 epoch,
                 token,
                 state: SlotState::Opening { queued: Some(d) },
+                retire: false,
             },
         );
     }
