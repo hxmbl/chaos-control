@@ -44,6 +44,35 @@ const PING_PULSE: Duration = Duration::from_millis(2400);
 /// Peak background tint of the ping pulse. Deliberately below a hover's
 /// strength: noticeable in peripheral vision, not a flash.
 const PING_PEAK_ALPHA: f32 = 0.22;
+/// Space above a row that continues the current speaker's group.
+const CONTINUED_TOP: Pixels = space::X1;
+/// Space above the first row of a new speaker's group. Larger than a
+/// continuation so messages from different agents read as separate groups
+/// (STRM-763).
+const GROUP_TOP: Pixels = space::X4;
+/// Space below every row. Keeps the hover pill off the text.
+const ROW_BOTTOM: Pixels = space::X1;
+
+/// Vertical padding on a message row: `(top, bottom)`.
+fn row_gaps(starts_group: bool) -> (Pixels, Pixels) {
+    let top = if starts_group {
+        GROUP_TOP
+    } else {
+        CONTINUED_TOP
+    };
+    (top, ROW_BOTTOM)
+}
+
+/// A row starts a group when the author changes, or when a pause makes the
+/// previous message feel separate. The first row always starts one.
+fn starts_group(prev: Option<&Message>, message: &Message) -> bool {
+    match prev {
+        None => true,
+        Some(prev) => {
+            prev.author != message.author || message.sent_at.saturating_sub(prev.sent_at) > 300
+        }
+    }
+}
 
 #[derive(Clone)]
 struct MessageMenu {
@@ -388,13 +417,7 @@ impl Conversation {
             let prev = ix
                 .checked_sub(1)
                 .and_then(|p| store.log(self.channel).and_then(|l| l.get(p)));
-            let show_header = match prev {
-                None => true,
-                Some(prev) => {
-                    prev.author != message.author
-                        || message.sent_at.saturating_sub(prev.sent_at) > 300
-                }
-            };
+            let show_header = starts_group(prev, &message);
             let (avatar, name): (AnyElement, SharedString) = match message.author {
                 Author::Agent(id) => match store.workspace().agent(id) {
                     Some(agent) => (
@@ -443,6 +466,7 @@ impl Conversation {
                 show_header,
             )
         };
+        let (row_top, row_bottom) = row_gaps(show_header);
         let this = self.this.clone();
         let this_right = self.this.clone();
         let body: AnyElement = if is_long {
@@ -501,7 +525,8 @@ impl Conversation {
                     .flex()
                     .gap(space::X3)
                     .px(space::X2)
-                    .py(if show_header { space::X2 } else { space::X1 })
+                    .pt(row_top)
+                    .pb(row_bottom)
                     .rounded(radius::MD)
                     .when(
                         {
@@ -1464,5 +1489,58 @@ mod tests {
         // A fully visible row leaves the scroll position alone.
         assert!(!quote_row_needs_top_align(Some(row(100., 100.)), viewport));
         assert!(!quote_row_needs_top_align(Some(row(500., 100.)), viewport));
+    }
+
+    fn message(author: Author, sent_at: u64) -> Message {
+        Message {
+            id: Id(1),
+            author,
+            sent_at,
+            body: "hello".into(),
+            reply_to: None,
+            stance: None,
+        }
+    }
+
+    #[test]
+    fn a_speaker_change_starts_a_new_group() {
+        let human = message(Author::Human, 10);
+        let first_agent = message(Author::Agent(Id(2)), 11);
+        let second_agent = message(Author::Agent(Id(3)), 12);
+
+        // The first row of the channel has no previous speaker.
+        assert!(starts_group(None, &human));
+        // A different author starts a group even a second later...
+        assert!(starts_group(Some(&human), &first_agent));
+        assert!(starts_group(Some(&first_agent), &second_agent));
+        // ...while the same author stays in the current group.
+        assert!(!starts_group(
+            Some(&first_agent),
+            &message(Author::Agent(Id(2)), 12)
+        ));
+    }
+
+    #[test]
+    fn a_long_pause_starts_a_new_group_for_the_same_speaker() {
+        let before = message(Author::Human, 100);
+        // Exactly 300s still belongs to the same group; past it, a new one.
+        assert!(!starts_group(Some(&before), &message(Author::Human, 400)));
+        assert!(starts_group(Some(&before), &message(Author::Human, 401)));
+    }
+
+    #[test]
+    fn a_new_group_gets_more_room_than_a_continuation() {
+        let (group_top, group_bottom) = row_gaps(true);
+        let (continued_top, continued_bottom) = row_gaps(false);
+
+        // Every row keeps the same bottom padding...
+        assert_eq!(group_bottom, continued_bottom);
+        // ...but starting a group adds visibly more space above (STRM-763).
+        assert_eq!(continued_top, space::X1);
+        assert_eq!(group_top, space::X4);
+        assert!(
+            group_top + group_bottom >= continued_top + continued_bottom + space::X2,
+            "a new speaker should read as a separate group"
+        );
     }
 }
