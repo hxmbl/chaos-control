@@ -1498,9 +1498,11 @@ impl ChatStore {
             .unwrap_or_else(|| Arc::from("Someone"))
     }
 
-    /// The human at this keyboard has seen #main up to its newest message
-    /// while it is the selected channel. Core ignores a cursor that would not
-    /// move, so repeating this is cheap.
+    /// The human at this keyboard has seen #main up to the newest message
+    /// this view has actually applied while it is the selected channel. Acking
+    /// the channel head here would advance past messages that arrived in core
+    /// but have not reached the view yet; the cursor can't move back. Core
+    /// ignores a cursor that would not move, so repeating this is cheap.
     fn mark_main_read(&mut self, cx: &mut Context<Self>) {
         let Some(attached) = &self.core else {
             return;
@@ -1508,12 +1510,13 @@ impl ChatStore {
         if attached.channel != self.selected || attached.by_seq.is_empty() {
             return;
         }
+        let through = attached.by_seq.keys().next_back().copied();
         let core = attached.link.core.clone();
         let (Some(human), Some(main)) = (attached.link.human, attached.link.main()) else {
             return;
         };
         cx.spawn(async move |_, _| {
-            if let Err(e) = core.mark_read(human, main, None).await {
+            if let Err(e) = core.mark_read(human, main, through).await {
                 crate::debug::log(
                     crate::debug::Level::Error,
                     "store",
