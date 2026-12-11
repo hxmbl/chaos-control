@@ -1705,11 +1705,16 @@ impl Engine {
             .map_err(|e| PostError::Store(e.to_string()))?;
         let orientation = notify::orientation(&self.store, agent, channel)
             .map_err(|e| PostError::Store(e.to_string()))?;
+        let has_direct = triggers.iter().any(|t| t.reason.is_direct());
         let rt = self.rt.entry((agent, channel)).or_default();
         rt.retry_at = None;
         rt.sent_in_turn.clear();
         rt.activity = None;
-        rt.note = None;
+        // A broadcast-only dispatch should not erase an ignored-ping note
+        // before it is published; a direct ping gets its own turn outcome.
+        if has_direct {
+            rt.note = None;
+        }
         rt.idle_since = None;
         rt.turn_started = Some(now);
         chaos_log::log_with(
@@ -1734,6 +1739,7 @@ impl Engine {
             prompt: Arc::from(prompt),
             orientation: Arc::from(orientation),
         }));
+        self.publish_status(agent, channel);
         Ok(())
     }
 
@@ -2342,7 +2348,7 @@ impl Engine {
             if !completed {
                 rt.note = Some(Arc::from("turn ended without a reply"));
             } else if ignored_any {
-                rt.note = Some(Arc::from("read it and let it go"));
+                rt.note = Some(Arc::from("read, chose not to reply"));
             }
         }
         self.store
@@ -2383,6 +2389,7 @@ impl Engine {
             ),
             log_ctx(agent, channel).turn(turn),
         );
+        self.publish_status(agent, channel);
         Ok(())
     }
 

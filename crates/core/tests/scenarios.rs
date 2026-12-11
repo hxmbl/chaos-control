@@ -291,7 +291,7 @@ async fn final_text_stays_private_when_the_obligation_is_unanswered() {
     );
     assert!(agent_messages(&h.history().await, mute.id).is_empty());
     let st = h.core.status(mute.id, h.main).await.unwrap();
-    assert_eq!(st.presence.as_deref(), Some("read it and let it go"));
+    assert_eq!(st.presence.as_deref(), Some("read, chose not to reply"));
     h.advance(10 * 60 * 1000).await;
     assert_eq!(
         h.prompts("mute").len(),

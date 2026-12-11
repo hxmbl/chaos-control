@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Where the left toggle sits on macOS: just right of the traffic lights.
-const MAC_TRAFFIC_LIGHTS_END: f32 = 84.;
+const MAC_TRAFFIC_LIGHTS_END: f32 = 96.;
 /// Width of the Linux window controls (three 28px buttons, 4px gaps) plus a gap.
 const WINDOW_CONTROLS_WIDTH: f32 = 3. * 28. + 2. * 4. + 8.; // 3 × size::BUTTON_SM, 2 × space::X1, space::X2
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

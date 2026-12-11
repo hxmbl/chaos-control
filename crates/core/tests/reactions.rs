@@ -117,7 +117,7 @@ async fn by_default_check_and_thumbs_up_answer_a_ping_and_other_emoji_dont() {
     let st = h.core.status(check.id, h.main).await.unwrap();
     assert_ne!(
         st.presence.as_deref(),
-        Some("read it and let it go"),
+        Some("read, chose not to reply"),
         "reacted is not ignored"
     );
     // The prompt named the answering emoji.
