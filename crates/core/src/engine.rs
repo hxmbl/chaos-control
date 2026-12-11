@@ -289,6 +289,12 @@ struct Rt {
     activity: Option<Arc<str>>,
     /// Last runtime note (hop limit, finished silently).
     note: Option<Arc<str>>,
+    /// Why the latest explicit ping did not wake the agent. Kept apart from
+    /// `note` so it never masks an error note, and shown alongside the red,
+    /// retry and working states. Cleared on dispatch.
+    suppressed: Option<Arc<str>>,
+    /// `suppressed` is a ping-pong pause, which a human mention lifts.
+    suppressed_ping_pong: bool,
     /// Chat notice posted for the current failure episode, so an identical
     /// failure does not spam the room. Cleared when a turn completes.
     notified_failure: Option<Arc<str>>,
@@ -510,8 +516,16 @@ impl Engine {
         } else {
             Glow::Sleeping
         };
+        let with_suppressed = |base: Arc<str>| match &rt.suppressed {
+            Some(s) => Arc::from(format!("{base} — {s}")),
+            None => base,
+        };
+        let note = match (&rt.note, &rt.suppressed) {
+            (Some(n), Some(s)) => Some(Arc::from(format!("{n} — {s}"))),
+            (n, s) => n.clone().or_else(|| s.clone()),
+        };
         let presence = if let Some(red) = &rt.red {
-            Some(red.clone())
+            Some(with_suppressed(red.clone()))
         } else if busy {
             // A note raised mid-turn (a suppressed ping, a hop limit) rides
             // along with the working signal instead of replacing it, so the
@@ -523,7 +537,7 @@ impl Engine {
                     .clone()
                     .map(|a| Arc::from(format!("working: {a}")))
             });
-            Some(match (working, &rt.note) {
+            Some(match (working, &note) {
                 // A bare "working" status takes the `working:` form, the one
                 // the app still reads as a turn in flight.
                 (Some(w), Some(n)) if &*w == "working" => Arc::from(format!("working: {n}")),
@@ -533,7 +547,7 @@ impl Engine {
                 (None, None) => Arc::from("working"),
             })
         } else if rt.retry_at.is_some() {
-            Some(Arc::from(format!(
+            Some(with_suppressed(Arc::from(format!(
                 "retrying delivery ({} failed {})",
                 rt.failures,
                 if rt.failures == 1 {
@@ -541,9 +555,9 @@ impl Engine {
                 } else {
                     "attempts"
                 }
-            )))
+            ))))
         } else {
-            rt.note.clone().or_else(|| rt.status.clone())
+            note.or_else(|| rt.status.clone())
         };
         AgentStatus {
             agent,
@@ -554,11 +568,34 @@ impl Engine {
     }
 
     /// Records why an explicit ping did not wake `agent` and publishes it.
-    /// The note is stored as plain text; [`Engine::status`] adds the working
-    /// signal while a turn is in flight.
-    fn explain_suppressed(&mut self, agent: MemberId, channel: ChannelId, why: String) {
-        self.rt.entry((agent, channel)).or_default().note = Some(Arc::from(why));
+    /// The explanation is stored as plain text; [`Engine::status`] adds the
+    /// working, red or retry state around it.
+    fn explain_suppressed(
+        &mut self,
+        agent: MemberId,
+        channel: ChannelId,
+        why: String,
+        ping_pong: bool,
+    ) {
+        let rt = self.rt.entry((agent, channel)).or_default();
+        rt.suppressed = Some(Arc::from(why));
+        rt.suppressed_ping_pong = ping_pong;
         self.publish_status(agent, channel);
+    }
+
+    /// A human mention lifted the ping-pong pause of these agents: drop a
+    /// pause explanation that is no longer true.
+    fn clear_ping_pong_notes(&mut self, channel: ChannelId, agents: Vec<MemberId>) {
+        for agent in agents {
+            let Some(rt) = self.rt.get_mut(&(agent, channel)) else {
+                continue;
+            };
+            if rt.suppressed_ping_pong {
+                rt.suppressed = None;
+                rt.suppressed_ping_pong = false;
+                self.publish_status(agent, channel);
+            }
+        }
     }
 
     pub(crate) fn publish_status(&mut self, agent: MemberId, channel: ChannelId) {
@@ -660,16 +697,18 @@ impl Engine {
             // it they could see). Never for agents: their read cursor decides
             // what their next notification calls new.
             self.advance_read(now, author.id, req.channel, message.seq);
+            let mut lifted = Vec::new();
             for m in &message.mentions {
-                self.pstate.human_addressed(req.channel, *m);
+                lifted.extend(self.pstate.human_addressed(req.channel, *m));
             }
             if let Some(parent) = message
                 .reply_to
                 .and_then(|r| self.store.message(r).ok().flatten())
                 && let Some(a) = parent.author
             {
-                self.pstate.human_addressed(req.channel, a);
+                lifted.extend(self.pstate.human_addressed(req.channel, a));
             }
+            self.clear_ping_pong_notes(req.channel, lifted);
         }
         self.create_triggers(now, &message, &author, everyone)?;
         Ok(Posted {
@@ -1000,6 +1039,7 @@ impl Engine {
                             "@{} pinged, but no additional wake was created because this message already triggered one",
                             author.handle
                         ),
+                        false,
                     );
                 }
                 log_event(
@@ -1019,12 +1059,15 @@ impl Engine {
             // after several turns in the room, just as they hear human posts.
             if author.kind == MemberKind::Agent && reason.is_direct() {
                 if message.hop > self.policy.max_hops {
-                    let rt = self.rt.entry((target.id, channel)).or_default();
-                    rt.note = Some(Arc::from(format!(
-                        "@{} mentioned it, but the agent hop limit was reached; a human message resets it",
-                        author.handle
-                    )));
-                    self.publish_status(target.id, channel);
+                    self.explain_suppressed(
+                        target.id,
+                        channel,
+                        format!(
+                            "@{} mentioned it, but the agent hop limit was reached; a human message resets it",
+                            author.handle
+                        ),
+                        false,
+                    );
                     log_event(
                         LogLevel::Debug,
                         target.id,
@@ -1042,12 +1085,15 @@ impl Engine {
                 {
                     Damp::Allow => {}
                     Damp::Trip => {
-                        let rt = self.rt.entry((target.id, channel)).or_default();
-                        rt.note = Some(Arc::from(format!(
-                            "@{} hit the ping-pong limit; a human mention lifts it",
-                            author.handle
-                        )));
-                        self.publish_status(target.id, channel);
+                        self.explain_suppressed(
+                            target.id,
+                            channel,
+                            format!(
+                                "@{} hit the ping-pong limit; a human mention lifts it",
+                                author.handle
+                            ),
+                            true,
+                        );
                         log_event(
                             LogLevel::Debug,
                             target.id,
@@ -1067,6 +1113,7 @@ impl Engine {
                                 "@{} hit the ping-pong limit; a human mention lifts it",
                                 author.handle
                             ),
+                            true,
                         );
                         log_event(
                             LogLevel::Debug,
@@ -1140,6 +1187,7 @@ impl Engine {
                             "@{} pinged, but no additional wake was created because this message already triggered one",
                             author.handle
                         ),
+                        false,
                     );
                 }
                 log_event(
@@ -1756,6 +1804,8 @@ impl Engine {
         rt.sent_in_turn.clear();
         rt.activity = None;
         rt.note = None;
+        rt.suppressed = None;
+        rt.suppressed_ping_pong = false;
         rt.idle_since = None;
         rt.turn_started = Some(now);
         chaos_log::log_with(

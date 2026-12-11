@@ -13,7 +13,7 @@ mod common;
 use std::sync::Arc;
 
 use chaos_core::{
-    adapter::{AgentEvent, TurnOutcome},
+    adapter::{AgentErrorKind, AgentEvent, TurnOutcome},
     engine::{Effect, Engine, PostRequest},
     lifecycle::{LifecycleState, MembershipState},
     policy::Policy,
@@ -436,5 +436,122 @@ fn suppressed_ping_keeps_bare_working_status_readable_as_working() {
     assert!(
         presence.contains("already triggered"),
         "explains: {presence}"
+    );
+}
+
+/// A ping suppressed mid-turn must not hide an exit error: the exit error
+/// still reaches presence, with the explanation kept alongside it.
+#[test]
+fn suppressed_ping_does_not_hide_exit_error() {
+    let (mut e, hx, bot, ch) = engine();
+    let posted = e.post(1, ping(hx.id, ch, "@bot hi")).unwrap();
+    e.retrigger(2, posted.message.id).unwrap();
+    let _ = e.take_effects();
+
+    e.agent_event(
+        3,
+        bot.id,
+        ch,
+        AgentEvent::Exited {
+            error: Some(Arc::from("boom")),
+        },
+    );
+    let presence = e.status(bot.id, ch).presence.expect("exit presence");
+    assert!(presence.contains("agent exited: boom"), "{presence}");
+    assert!(presence.contains("already triggered"), "{presence}");
+}
+
+/// Dispatches `bot`'s first turn and fails its delivery with `kind`, then
+/// retriggers the ping. Returns the engine, with the retrigger's effects
+/// still pending, and `bot`.
+fn retrigger_after_failed_delivery(kind: AgentErrorKind) -> (Engine, MemberId) {
+    let (mut e, hx, bot, ch) = engine();
+    let posted = e.post(1, ping(hx.id, ch, "@bot hi")).unwrap();
+    let turn = e
+        .store()
+        .in_flight_batch(bot.id, ch)
+        .unwrap()
+        .expect("turn in flight");
+    e.delivery_failed(2, bot.id, ch, turn.id, kind, "nope");
+    let _ = e.take_effects();
+    e.retrigger(3, posted.message.id).unwrap();
+    (e, bot.id)
+}
+
+/// During a sign-in failure the red state stays, and the explanation for a
+/// retriggered ping is still published next to it.
+#[test]
+fn suppressed_ping_is_published_while_red() {
+    let (mut e, bot) = retrigger_after_failed_delivery(AgentErrorKind::Auth);
+    let published = published_presence(&e.take_effects(), bot);
+    let presence = published
+        .last()
+        .cloned()
+        .flatten()
+        .expect("a presence event for the suppressed ping");
+    assert!(presence.starts_with("needs sign-in"), "{presence}");
+    assert!(presence.contains("already triggered"), "{presence}");
+}
+
+/// During retry backoff the retry state stays, and the explanation for a
+/// retriggered ping is still published next to it.
+#[test]
+fn suppressed_ping_is_published_during_retry() {
+    let (mut e, bot) = retrigger_after_failed_delivery(AgentErrorKind::Transport);
+    let published = published_presence(&e.take_effects(), bot);
+    let presence = published
+        .last()
+        .cloned()
+        .flatten()
+        .expect("a presence event for the suppressed ping");
+    assert!(presence.starts_with("retrying delivery"), "{presence}");
+    assert!(presence.contains("already triggered"), "{presence}");
+}
+
+/// A human mention of one side of a paused ping-pong pair lifts the pause
+/// for both, so the partner's "hit the ping-pong limit" note goes too.
+#[test]
+fn human_mention_clears_partner_ping_pong_note() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+    s.ensure_project(&p, "Test", None, 0).unwrap();
+    let ch = s.ensure_channel(&p, "main", 0).unwrap();
+    let hx = s.ensure_member(MemberKind::Human, "hx", "Hx").unwrap();
+    let a = s.ensure_member(MemberKind::Agent, "a", "A").unwrap();
+    let bot = s.ensure_member(MemberKind::Agent, "bot", "Bot").unwrap();
+    s.join_project(&p, hx.id, 0).unwrap();
+    s.join_project(&p, a.id, 0).unwrap();
+    s.join_project(&p, bot.id, 0).unwrap();
+    s.join(ch.id, &hx, 20, 0).unwrap();
+    s.join(ch.id, &a, 20, 0).unwrap();
+    s.join(ch.id, &bot, 20, 0).unwrap();
+    s.set_agent_lifecycle(a.id, LifecycleState::Active, false)
+        .unwrap();
+    s.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .unwrap();
+    let policy = Policy {
+        max_alternations: 1,
+        ..Policy::default()
+    };
+    let mut e = Engine::new(s, policy, 0).unwrap();
+
+    e.post(1, ping(a.id, ch.id, "@bot first")).unwrap();
+    e.post(2, ping(bot.id, ch.id, "@a first")).unwrap();
+    e.post(3, ping(a.id, ch.id, "@bot again")).unwrap();
+    let paused = e.status(bot.id, ch.id).presence.expect("ping-pong reason");
+    assert!(paused.contains("ping-pong limit"), "{paused}");
+    let _ = e.take_effects();
+
+    // The human addresses `a` only; `bot` gets no trigger from it.
+    e.post(4, ping(hx.id, ch.id, "@a carry on")).unwrap();
+    let published = published_presence(&e.take_effects(), bot.id);
+    assert!(
+        !published.is_empty(),
+        "bot's cleared status was not republished"
+    );
+    let now = e.status(bot.id, ch.id).presence;
+    assert!(
+        !now.as_deref().unwrap_or("").contains("ping-pong limit"),
+        "stale pause note: {now:?}"
     );
 }
