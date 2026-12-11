@@ -1754,6 +1754,15 @@ impl Engine {
         if batch.state != BatchState::Dispatched || batch.agent != d.agent {
             return DispatchRefresh::Drop;
         }
+        // A stop-and-check hold defers dispatch, as in `try_pump`. Its release
+        // is an engine command, after which the host rechecks parked work.
+        if self
+            .rt
+            .get(&(d.agent, d.channel))
+            .is_some_and(|rt| rt.hold_dispatch)
+        {
+            return DispatchRefresh::Blocked;
+        }
         // The same lifecycle gate as `try_pump`: the agent may have been put
         // to sleep while the dispatch was held.
         match self.dispatch_allowed_by_lifecycle(d.agent, d.channel) {
