@@ -477,7 +477,7 @@ impl<'a> Renderer<'a> {
             self.current_table_row.push(element);
             return;
         }
-        if paragraph && self.in_list_item == 0 {
+        if paragraph && self.in_list_item == 0 && self.blockquote_depth == 0 {
             self.push_paragraph(element);
         } else {
             self.push_block(element);
@@ -1674,6 +1674,19 @@ mod tests {
         renderer.run(Parser::new_ext("one\n\ntwo", Options::empty()));
         renderer.flush_paragraph();
         assert_eq!(renderer.blocks.len(), 3);
+    }
+
+    #[test]
+    fn a_blockquote_next_to_a_paragraph_gets_no_blank_line() {
+        let theme = ui::Theme::light();
+        let known = KnownMentions::new();
+        let style = base_style();
+        for source in ["one\n\n> two", "> one\n\ntwo"] {
+            let mut renderer = Renderer::new(&known, None, theme.ink_soft, &theme, &style, "test");
+            renderer.run(Parser::new_ext(source, Options::empty()));
+            renderer.flush_paragraph();
+            assert_eq!(renderer.blocks.len(), 2, "{source:?}");
+        }
     }
 
     #[test]
