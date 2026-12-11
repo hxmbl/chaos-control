@@ -1447,3 +1447,142 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
     expect_retired(&mut event_rx, &interrupts).await;
     session.close().await;
 }
+
+/// Records the order of approval cancellation and the interrupt request.
+struct OrderBroker {
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl ApprovalBroker for OrderBroker {
+    fn request_decision(
+        &self,
+        _request: ApprovalRequest,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalBrokerError>> {
+        Box::pin(futures::future::pending())
+    }
+
+    fn record_outcome(
+        &self,
+        _outcome: ApprovalOutcome,
+    ) -> BoxFuture<'_, Result<(), ApprovalBrokerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cancel_pending_for(
+        &self,
+        _scope: chaos_core::approval::ApprovalScope,
+        _resolution: chaos_core::approval::ApprovalResolution,
+    ) -> BoxFuture<'_, Result<(), ApprovalBrokerError>> {
+        self.log.lock().unwrap().push("cancel");
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Retiring a session fails its pending approvals closed before waiting on
+/// the interrupt, so none can still be answered while that request is out
+/// (STRM-855).
+#[tokio::test]
+async fn v2_retired_session_cancels_approvals_before_the_interrupt() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prompted = Arc::new(tokio::sync::Notify::new());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/session/s1/prompt",
+            post({
+                let prompted = prompted.clone();
+                move || {
+                    let prompted = prompted.clone();
+                    async move {
+                        prompted.notify_one();
+                        Json(serde_json::json!({ "data": {} }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/event",
+            get({
+                let prompted = prompted.clone();
+                move || {
+                    question_sse(
+                        prompted.clone(),
+                        r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"s1","title":"Questions","fields":[]}}}"#,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/session/s1/form/frm_1",
+            delete(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "no") }),
+        )
+        .route(
+            "/api/session/s1/interrupt",
+            post({
+                let log = log.clone();
+                move || {
+                    let log = log.clone();
+                    async move {
+                        log.lock().unwrap().push("interrupt");
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Json(serde_json::json!({ "data": { "interrupted": true } }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: Some(Arc::new(OrderBroker { log: log.clone() })),
+        })
+        .await
+        .expect("open session");
+    session
+        .deliver(BatchId(9), Arc::from("hello"))
+        .await
+        .expect("prompt accepted");
+    let interrupts = std::sync::atomic::AtomicUsize::new(1);
+    expect_retired(&mut event_rx, &interrupts).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while log.lock().unwrap().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retirement cancels approvals and interrupts, got {:?}",
+            log.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        log.lock().unwrap()[..2],
+        ["cancel", "interrupt"],
+        "pending approvals fail closed before the interrupt is awaited"
+    );
+    session.close().await;
+}

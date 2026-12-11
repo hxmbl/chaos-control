@@ -1128,8 +1128,9 @@ fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) ->
 /// the old execution's `session.execution.*` event (which names only the
 /// session) would settle it. So the session takes no further turns: it reports
 /// `Exited` (the host drops it and opens a fresh session for the next batch),
-/// asks the server to interrupt the stuck execution (which cancels the pending
-/// form or permission), and releases what it holds.
+/// fails its pending approvals closed, asks the server to interrupt the stuck
+/// execution (which cancels the pending form or permission), and stops a
+/// server it started.
 async fn retire_unanswered_session(inner: &SessionInner) {
     // First, so the host routes no further turn here while this cleans up.
     inner.events.emit(AgentEvent::Exited {
@@ -1139,6 +1140,9 @@ async fn retire_unanswered_session(inner: &SessionInner) {
     if let Some(sse) = inner.sse.lock().await.take() {
         sse.abort();
     }
+    // Fail its pending approvals closed before any network wait, so none can
+    // still be answered while the interrupt below is outstanding.
+    cancel_session_approvals(inner, ApprovalResolution::Disconnect).await;
     let path = format!("/api/session/{}/interrupt", inner.session_id);
     if let Err(error) = question_reply_attempt(
         "interrupt",
@@ -1163,7 +1167,6 @@ async fn retire_unanswered_session(inner: &SessionInner) {
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
-    cancel_session_approvals(inner, ApprovalResolution::Disconnect).await;
 }
 
 fn fail_in_flight(inner: &SessionInner, error: &AgentError) {
