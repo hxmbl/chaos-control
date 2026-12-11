@@ -1998,6 +1998,24 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Reactions on specific messages of `channel`, oldest first (for pinned
+    /// messages that fall outside the recent history window).
+    pub async fn reactions_for_messages(
+        &self,
+        channel: ChannelId,
+        message_ids: Vec<MessageId>,
+    ) -> Result<Vec<Reaction>, String> {
+        self.with_engine(move |e, _| -> crate::store::Result<Vec<Reaction>> {
+            let mut out = Vec::new();
+            for id in message_ids {
+                out.extend(e.store().reactions_for_message(channel, id)?);
+            }
+            Ok(out)
+        })
+        .await?
+        .map_err(|e| e.to_string())
+    }
+
     /// A human refuses or dissents from `target` (agents use the chat tools).
     /// Posted as a reply carrying `reason`, recorded as a [`Stance`].
     pub async fn stance(

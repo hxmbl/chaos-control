@@ -1959,7 +1959,7 @@ impl ChatStore {
             }
             match core.history(main, 200).await {
                 Ok(history) => {
-                    let mut after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
+                    let window_after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
                     let ok = this.update(cx, |store, cx| {
                         if !store.is_current_generation(generation) {
                             return;
@@ -1997,13 +1997,37 @@ impl ChatStore {
                     } else {
                         None
                     };
-                    if let Some(ref msgs) = pinned_messages
-                        && let Some(min_seq) = msgs.iter().map(|m| m.seq).min()
-                    {
-                        after = after.min(min_seq.saturating_sub(1));
-                    }
+                    let outside_pinned: Vec<ct::MessageId> = match &pinned_messages {
+                        Some(msgs) => msgs
+                            .iter()
+                            .filter(|m| m.seq <= window_after)
+                            .map(|m| m.id)
+                            .collect(),
+                        None => pins.clone().unwrap_or_default(),
+                    };
 
-                    if let Ok(reactions) = core.reactions(main, after).await {
+                    if let Ok(reactions) = core.reactions(main, window_after).await {
+                        let ok = this.update(cx, |store, cx| {
+                            if !store.is_current_generation(generation) {
+                                return;
+                            }
+                            if store
+                                .core
+                                .as_ref()
+                                .is_none_or(|a| a.generation != generation)
+                            {
+                                return;
+                            }
+                            store.load_reactions(reactions, cx)
+                        });
+                        if ok.is_err() {
+                            return;
+                        }
+                    }
+                    if !outside_pinned.is_empty()
+                        && let Ok(reactions) =
+                            core.reactions_for_messages(main, outside_pinned).await
+                    {
                         let ok = this.update(cx, |store, cx| {
                             if !store.is_current_generation(generation) {
                                 return;
@@ -3478,8 +3502,12 @@ impl ChatStore {
                 })
                 .ok();
             }
+            let window_after = history
+                .as_ref()
+                .ok()
+                .map(|h| h.first().map_or(0, |m| m.seq.saturating_sub(1)));
             if let Ok(history) = history {
-                let after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
+                let after = window_after.unwrap_or(0);
                 this.update(cx, |store, cx| {
                     if !store.is_current_generation(generation) {
                         return;
@@ -3561,27 +3589,32 @@ impl ChatStore {
             } else {
                 None
             };
-            if let Some(ref msgs) = pinned_messages
-                && let Some(min_seq) = msgs.iter().map(|m| m.seq).min()
+            let outside_pinned: Vec<ct::MessageId> = match (&pinned_messages, window_after) {
+                (Some(msgs), Some(after)) => msgs
+                    .iter()
+                    .filter(|m| m.seq <= after)
+                    .map(|m| m.id)
+                    .collect(),
+                _ => pins.clone().unwrap_or_default(),
+            };
+            if !outside_pinned.is_empty()
+                && let Ok(reactions) = core.reactions_for_messages(main, outside_pinned).await
             {
-                let pinned_after = min_seq.saturating_sub(1);
-                if let Ok(reactions) = core.reactions(main, pinned_after).await {
-                    let _ = this.update(cx, |store, cx| {
-                        if !store.is_current_generation(generation) {
-                            return;
-                        }
-                        if store.core.as_ref().is_none_or(|a| {
-                            a.generation != generation
-                                || a.link
-                                    .open
-                                    .as_ref()
-                                    .is_none_or(|o| o.project.id.to_string() != project_id)
-                        }) {
-                            return;
-                        }
-                        store.load_reactions(reactions, cx)
-                    });
-                }
+                let _ = this.update(cx, |store, cx| {
+                    if !store.is_current_generation(generation) {
+                        return;
+                    }
+                    if store.core.as_ref().is_none_or(|a| {
+                        a.generation != generation
+                            || a.link
+                                .open
+                                .as_ref()
+                                .is_none_or(|o| o.project.id.to_string() != project_id)
+                    }) {
+                        return;
+                    }
+                    store.load_reactions(reactions, cx)
+                });
             }
 
             this.update(cx, |store, cx| {

@@ -2055,6 +2055,16 @@ impl Store {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         reactions_after_seq(self.project_workspace(&project)?, channel, after_message)
     }
+    pub fn reactions_for_message(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<Vec<Reaction>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        reactions_for_message(self.project_workspace(&project)?, channel, message)
+    }
     /// Pins (`pinned`) or unpins `message`, recording `member` and `now` on a
     /// new pin. Any channel member may do it. Returns whether the state
     /// changed; repeating the same call changes and emits nothing (STRM-840).
@@ -4750,6 +4760,22 @@ pub fn reactions_after_seq(
          ORDER BY r.created_at, r.message_id, r.member_id",
     )?;
     stmt.query_map(params![channel.0, after_seq as i64], reaction_from_row)?
+        .collect()
+}
+
+/// Reactions on `message` in `channel`, oldest first.
+pub fn reactions_for_message(
+    c: &Connection,
+    channel: ChannelId,
+    message: MessageId,
+) -> Result<Vec<Reaction>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT message_id, channel_id, member_id, emoji, created_at
+         FROM reactions
+         WHERE channel_id = ?1 AND message_id = ?2
+         ORDER BY created_at, message_id, member_id",
+    )?;
+    stmt.query_map(params![channel.0, message.0], reaction_from_row)?
         .collect()
 }
 
