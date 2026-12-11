@@ -524,6 +524,9 @@ impl Engine {
                     .map(|a| Arc::from(format!("working: {a}")))
             });
             Some(match (working, &rt.note) {
+                // A bare "working" status takes the `working:` form, the one
+                // the app still reads as a turn in flight.
+                (Some(w), Some(n)) if &*w == "working" => Arc::from(format!("working: {n}")),
                 (Some(w), Some(n)) => Arc::from(format!("{w} — {n}")),
                 (Some(w), None) => w,
                 (None, Some(n)) => Arc::from(format!("working: {n}")),

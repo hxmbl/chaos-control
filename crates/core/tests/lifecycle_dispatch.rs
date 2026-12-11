@@ -417,3 +417,24 @@ fn suppressed_ping_publishes_explanation_alongside_activity() {
         "explains: {presence}"
     );
 }
+
+/// An agent whose chat status is exactly "working" keeps a presence the app
+/// reads as working when a suppressed ping adds a note mid-turn.
+#[test]
+fn suppressed_ping_keeps_bare_working_status_readable_as_working() {
+    let (mut e, hx, bot, ch) = engine();
+    let posted = e.post(1, ping(hx.id, ch, "@bot hi")).unwrap();
+    e.set_agent_status(bot.id, ch, Some("working"));
+    let _ = e.take_effects();
+
+    e.retrigger(2, posted.message.id).unwrap();
+    let presence = e.status(bot.id, ch).presence.expect("busy presence");
+    assert!(
+        presence.starts_with("working:"),
+        "keeps working signal: {presence}"
+    );
+    assert!(
+        presence.contains("already triggered"),
+        "explains: {presence}"
+    );
+}
