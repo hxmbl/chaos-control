@@ -95,3 +95,20 @@ async fn chat_pin_exposes_pin_state_and_context() {
     assert_eq!(unpinned["changed"], json!(true));
     assert_eq!(unpinned["pins"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_explicit_pin_requests_never_invert_current_state() {
+    let h = Harness::new().await;
+    let message = h.say("keep this").await;
+
+    assert!(h.core.pin(h.hx.id, message.id, true).await.unwrap());
+    // A delayed Pin action is idempotent, even if the caller's old snapshot
+    // said the message was unpinned.
+    assert!(!h.core.pin(h.hx.id, message.id, true).await.unwrap());
+    assert_eq!(h.core.pins(h.main).await.unwrap(), vec![message.id]);
+
+    assert!(h.core.pin(h.hx.id, message.id, false).await.unwrap());
+    // A delayed Unpin action must not toggle the message back on.
+    assert!(!h.core.pin(h.hx.id, message.id, false).await.unwrap());
+    assert!(h.core.pins(h.main).await.unwrap().is_empty());
+}

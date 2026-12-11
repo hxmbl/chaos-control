@@ -2040,6 +2040,27 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Loads specific messages, including messages older than the history page.
+    pub async fn messages(
+        &self,
+        channel: ChannelId,
+        ids: Vec<MessageId>,
+    ) -> Result<Vec<Message>, String> {
+        self.with_engine(move |e, _| {
+            ids.into_iter()
+                .map(|id| e.store().message(id).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|messages| {
+                    messages
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| m.channel == channel)
+                        .collect()
+                })
+        })
+        .await?
+    }
+
     /// Records that a human was shown `channel` through `through` (None: the
     /// channel head). Moves their read receipt forward, never back.
     pub async fn mark_read(

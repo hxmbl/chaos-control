@@ -1533,9 +1533,16 @@ impl ChatStore {
             .collect()
     }
 
-    /// Pins or unpins the message identified by `message_id` in `channel`,
-    /// resolved by stable identity rather than a captured list index.
-    pub fn toggle_pin_for_message(&mut self, channel: Id, message_id: Id, cx: &mut Context<Self>) {
+    /// Sets the requested pin state for `message_id` in `channel`, resolved by
+    /// stable identity rather than a captured list index. The requested state
+    /// is explicit so a delayed request cannot invert a newer live change.
+    pub fn set_pin_for_message(
+        &mut self,
+        channel: Id,
+        message_id: Id,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
             return;
         };
@@ -1548,13 +1555,12 @@ impl ChatStore {
         }) else {
             return;
         };
-        let pinned = attached.pins.contains(&id);
         let Some(human) = attached.link.human else {
             return;
         };
         let core = attached.link.core.clone();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = core.pin(human, id, !pinned).await {
+            if let Err(e) = core.pin(human, id, pinned).await {
                 this.update(cx, |store, cx| {
                     store.system_note(&format!("Couldn't pin: {e}"), cx)
                 })
@@ -1851,6 +1857,36 @@ impl ChatStore {
                                 return;
                             }
                             store.load_reactions(reactions, cx)
+                        });
+                        if ok.is_err() {
+                            return;
+                        }
+                    }
+                    if let Ok(pins) = core.pins(main).await {
+                        if let Ok(pinned_messages) = core.messages(main, pins.clone()).await {
+                            let _ = this.update(cx, |store, cx| {
+                                if store.is_current_generation(generation)
+                                    && store
+                                        .core
+                                        .as_ref()
+                                        .is_some_and(|a| a.generation == generation)
+                                {
+                                    for message in pinned_messages {
+                                        store.apply_core_event(CoreEvent::Message(message), cx);
+                                    }
+                                }
+                            });
+                        }
+                        let ok = this.update(cx, |store, cx| {
+                            if !store.is_current_generation(generation)
+                                || store
+                                    .core
+                                    .as_ref()
+                                    .is_none_or(|a| a.generation != generation)
+                            {
+                                return;
+                            }
+                            store.load_pins(pins, cx)
                         });
                         if ok.is_err() {
                             return;
@@ -3340,6 +3376,25 @@ impl ChatStore {
                 .ok();
             }
             if let Ok(pins) = core.pins(main).await {
+                if let Ok(pinned_messages) = core.messages(main, pins.clone()).await {
+                    this.update(cx, |store, cx| {
+                        if !store.is_current_generation(generation)
+                            || store.core.as_ref().is_none_or(|a| {
+                                a.generation != generation
+                                    || a.link
+                                        .open
+                                        .as_ref()
+                                        .is_none_or(|o| o.project.id.to_string() != project_id)
+                            })
+                        {
+                            return;
+                        }
+                        for message in pinned_messages {
+                            store.apply_core_event(CoreEvent::Message(message), cx);
+                        }
+                    })
+                    .ok();
+                }
                 this.update(cx, |store, cx| {
                     if !store.is_current_generation(generation) {
                         return;

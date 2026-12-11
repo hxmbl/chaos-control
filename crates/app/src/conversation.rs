@@ -406,15 +406,16 @@ impl Conversation {
         self.composer.update(cx, |c, cx| c.focus(window, cx));
     }
 
-    fn toggle_pin(
+    fn set_pin(
         &mut self,
         channel: Id,
         message_id: Id,
+        pinned: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.store.update(cx, |s, cx| {
-            s.toggle_pin_for_message(channel, message_id, cx)
+            s.set_pin_for_message(channel, message_id, pinned, cx)
         });
         self.menu = None;
         cx.notify();
@@ -930,7 +931,7 @@ impl Conversation {
                 if pinned { "Unpin" } else { "Pin" },
                 t,
                 cx.listener(move |this, _, window, cx| {
-                    this.toggle_pin(channel, message_id, window, cx);
+                    this.set_pin(channel, message_id, !pinned, window, cx);
                 }),
             ));
         }
