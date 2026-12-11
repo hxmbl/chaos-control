@@ -331,6 +331,7 @@ impl Render for RightSidebar {
             .iter()
             .map(|a| {
                 let seen = self.store.read(cx).agent_seen(channel, a.id);
+                let presence = self.store.read(cx).agent_presence(channel, a.id);
                 let mut label = a.status_line();
                 let nicks = self.store.read(cx).agent_nicknames(a.id);
                 if !nicks.is_empty() {
@@ -353,7 +354,7 @@ impl Render for RightSidebar {
                     label,
                     a.removable,
                     seen,
-                    a.presence.clone(),
+                    presence,
                 )
             })
             .collect();
@@ -790,10 +791,10 @@ impl Render for RightSidebar {
                                 |(id, name, brand, state, label, removable, seen, presence)| {
                                     let hovered = self.hovered_agent == Some(id);
                                     let dot = t.agent_state(state);
-                                    let display = match presence.as_deref().filter(|p| !p.is_empty()) {
-                                        Some(p) => format!("{name} · {p}"),
-                                        None => name.to_string(),
-                                    };
+                                    let presence = presence
+                                        .as_deref()
+                                        .filter(|p| !p.is_empty())
+                                        .map(|p| p.to_owned());
                                     pill(("agent", id.0 as usize), cx)
                                         .h(size::ROW)
                                         .gap(space::X2)
@@ -812,9 +813,29 @@ impl Render for RightSidebar {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .ellipsis()
-                                                .type_style(text::SMALL)
-                                                .child(truncated(SharedString::from(display))),
+                                                .flex()
+                                                .items_center()
+                                                .gap(space::X1)
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .ellipsis()
+                                                        .type_style(text::SMALL)
+                                                        .child(truncated(SharedString::from(
+                                                            name.to_string(),
+                                                        ))),
+                                                )
+                                                .when_some(presence, |row, p| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .type_style(text::SMALL)
+                                                            .text_color(t.ink_soft)
+                                                            .child(SharedString::from(format!(
+                                                                "· {p}"
+                                                            ))),
+                                                    )
+                                                }),
                                         )
                                         // Seen everything in the open
                                         // channel: a quiet check. Behind: how
