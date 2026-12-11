@@ -478,6 +478,15 @@ struct SessionInner {
     /// The server we started ourselves, when `server_url` was not configured.
     child: tokio::sync::Mutex<Option<tokio::process::Child>>,
     sse: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Retired after a question could not be answered (STRM-855): it takes
+    /// no prompts and sends no provider replies.
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl SessionInner {
+    fn retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 struct OpenCodeV2Session {
@@ -498,6 +507,20 @@ impl AgentSession for OpenCodeV2Session {
 
     fn deliver(&self, turn: BatchId, prompt: Arc<str>) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
+            if self.inner.retired() {
+                // Never steer a prompt into the execution stuck on the
+                // unanswered question (STRM-855).
+                let error = AgentError::new(
+                    AgentErrorKind::Transport,
+                    "opencode v2 session was retired after an unanswered question",
+                );
+                self.emit(AgentEvent::TurnFailed {
+                    turn,
+                    accepted: false,
+                    error: error.clone(),
+                });
+                return Err(error);
+            }
             // The mapper must know the turn before any event for it arrives.
             self.inner.mapper.lock().unwrap().begin(turn);
             let body = serde_json::json!({ "text": prompt });
@@ -745,8 +768,10 @@ async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: ser
                 .channel(inner.channel),
         );
         // The provider is still waiting on the form, so returning here would
-        // leave the turn pending forever. Fail it visibly instead.
-        fail_turn(
+        // leave the turn pending forever. Fail it visibly instead, and retire
+        // the session: it can't take another turn while the form is open
+        // (STRM-855).
+        let failed = fail_turn(
             &inner,
             turn,
             &AgentError::new(
@@ -757,6 +782,9 @@ async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: ser
                 ),
             ),
         );
+        if failed {
+            retire_unanswered_session(&inner).await;
+        }
     }
 }
 
@@ -873,8 +901,9 @@ async fn answer_permission(
                         .request(request),
                 );
                 // The question tool is still waiting: end the turn visibly
-                // rather than leaving it pending with an open event stream.
-                fail_turn(
+                // rather than leaving it pending with an open event stream,
+                // and retire the session it is stuck in (STRM-855).
+                let failed = fail_turn(
                     &inner,
                     frame_turn,
                     &AgentError::new(
@@ -885,6 +914,9 @@ async fn answer_permission(
                         ),
                     ),
                 );
+                if failed {
+                    retire_unanswered_session(&inner).await;
+                }
             }
         }
         return;
@@ -953,6 +985,11 @@ async fn answer_permission(
         requested_at: now,
         context: source,
     };
+    // A retired session's approvals were failed closed; don't raise new ones
+    // from frames it read before retiring (STRM-855).
+    if inner.retired() {
+        return;
+    }
     let decision = match broker.request_decision(approval_request).await {
         Ok(decision) => decision,
         Err(error) => {
@@ -1043,6 +1080,21 @@ async fn answer_permission(
             .await;
         return;
     }
+    if inner.retired() {
+        // Decided after the session retired: its execution was interrupted,
+        // so the reply has nothing to answer (STRM-855).
+        let _ = broker
+            .record_outcome(ApprovalOutcome {
+                cc_request_id: decision.cc_request_id,
+                state: ApprovalOutcomeState::NotSent,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("session retired before the reply")),
+                recorded_at: Some(now),
+            })
+            .await;
+        return;
+    }
     let path = format!(
         "/api/session/{}/permission/{request}/reply",
         inner.session_id
@@ -1087,9 +1139,10 @@ async fn answer_permission(
 /// Fails `turn` only while it is still the turn in flight. A reply task can
 /// outlive its turn (interrupted, ended), and the host may already have sent
 /// the next turn on this session; that one must not be failed (STRM-847).
-fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) {
+/// Returns whether it failed the turn.
+fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) -> bool {
     let Some(turn) = turn else {
-        return;
+        return false;
     };
     let taken = {
         let mut mapper = inner.mapper.lock().unwrap();
@@ -1099,12 +1152,66 @@ fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) {
             None
         }
     };
-    if let Some(turn) = taken {
-        inner.events.emit(AgentEvent::TurnFailed {
-            turn,
-            accepted: true,
-            error: error.clone(),
-        });
+    let Some(turn) = taken else {
+        return false;
+    };
+    inner.events.emit(AgentEvent::TurnFailed {
+        turn,
+        accepted: true,
+        error: error.clone(),
+    });
+    true
+}
+
+/// Ends a session whose question could not be answered (STRM-855).
+///
+/// OpenCode runs one execution per session and folds a prompt sent while it
+/// runs into that execution (default `delivery: "steer"`), so the next turn
+/// would be admitted, then wait behind the open question with no timeout, and
+/// the old execution's `session.execution.*` event (which names only the
+/// session) would settle it. So the session takes no further turns: it reports
+/// `Exited` (the host drops it and opens a fresh session for the next batch),
+/// fails its pending approvals closed, asks the server to interrupt the stuck
+/// execution (which cancels the pending form or permission), and stops a
+/// server it started.
+async fn retire_unanswered_session(inner: &SessionInner) {
+    inner
+        .retired
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // First, so the host routes no further turn here while this cleans up.
+    inner.events.emit(AgentEvent::Exited {
+        error: Some("opencode v2 session retired: a question could not be answered".into()),
+    });
+    // Stop reading events: nothing from this session can belong to a turn now.
+    if let Some(sse) = inner.sse.lock().await.take() {
+        sse.abort();
+    }
+    // Fail its pending approvals closed before any network wait, so none can
+    // still be answered while the interrupt below is outstanding.
+    cancel_session_approvals(inner, ApprovalResolution::Disconnect).await;
+    let path = format!("/api/session/{}/interrupt", inner.session_id);
+    if let Err(error) = question_reply_attempt(
+        "interrupt",
+        inner.http.post_json(&path, &serde_json::json!({})),
+    )
+    .await
+    {
+        chaos_log::log_with(
+            chaos_log::Level::Warn,
+            "adapter.opencode_v2",
+            format!(
+                "opencode-v2: could not interrupt session {} after an unanswered question: {}",
+                inner.session_id, error.message
+            ),
+            chaos_log::Context::new()
+                .agent(inner.agent)
+                .channel(inner.channel),
+        );
+    }
+    // A server we started serves only this session.
+    if let Some(mut child) = inner.child.lock().await.take() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
 }
 
@@ -1639,6 +1746,7 @@ async fn open_session(
         events: req.events.clone(),
         child: tokio::sync::Mutex::new(server.into_child()),
         sse: tokio::sync::Mutex::new(None),
+        retired: std::sync::atomic::AtomicBool::new(false),
     });
     let models = fetch_models(&inner.http).await.unwrap_or_default();
 

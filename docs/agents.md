@@ -419,6 +419,14 @@ stay pending and answerable.
   message is returned to the model as tool feedback, so it continues with its
   best judgment instead of waiting forever; the agent's activity says questions
   are unsupported. Interactive question answering is **not supported**.
+  If the denial or dismissal still fails after its retries, the turn fails and
+  the session is **retired** (STRM-855): it reports `Exited`, interrupts the
+  stuck execution (which cancels the pending question server-side), and the
+  next batch opens a fresh session. Reusing it is unsafe: OpenCode folds a
+  prompt sent while an execution runs into that execution (default
+  `delivery: "steer"`), so the next turn would wait behind the question with
+  no timeout, and the old execution's `session.execution.*` event, which names
+  only the session, would settle it.
 - **ACP v1/v2.** Permission requests whose tool kind is `Read`, `Search` or
   `Think` are answered at once through `adapter::auto_allow` (allow-once, else
   allow-always, else the first option); **the predicate is kind-based and does

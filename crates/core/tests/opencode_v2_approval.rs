@@ -1122,6 +1122,46 @@ async fn v2_question_form_is_dismissed_so_the_turn_can_continue() {
     session.close().await;
 }
 
+/// Counts `POST /api/session/{id}/interrupt` calls.
+fn interrupt_route(interrupts: Arc<std::sync::atomic::AtomicUsize>) -> axum::routing::MethodRouter {
+    post(move || {
+        let interrupts = interrupts.clone();
+        async move {
+            interrupts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Json(serde_json::json!({ "data": { "interrupted": true } }))
+        }
+    })
+}
+
+/// After a question reply fails for good, the session retires: OpenCode would
+/// fold the next prompt into the execution still waiting on the question, and
+/// that execution's terminal event would settle the next turn (STRM-855). It
+/// reports `Exited` so the host opens a fresh session, and interrupts the
+/// stuck execution so the server cancels the pending question.
+async fn expect_retired(
+    event_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    interrupts: &std::sync::atomic::AtomicUsize,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = event_rx.recv().await {
+            if let AgentEvent::Exited { .. } = event {
+                return;
+            }
+        }
+        panic!("event channel closed without the session exiting");
+    })
+    .await
+    .expect("a session left waiting on a question is retired, not reused");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while interrupts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stuck execution is interrupted so the server cancels the question"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Serves one SSE frame after the test delivers a prompt, then keeps the stream
 /// open so a turn failure cannot be mistaken for the stream closing.
 async fn question_sse(
@@ -1143,6 +1183,7 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let attempts = Arc::new(AtomicUsize::new(0));
+    let interrupts = Arc::new(AtomicUsize::new(0));
     let prompted = Arc::new(tokio::sync::Notify::new());
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -1190,7 +1231,8 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
                     }
                 }
             }),
-        );
+        )
+        .route("/api/session/s1/interrupt", interrupt_route(interrupts.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1259,6 +1301,7 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
         3,
         "a dismissal is retried a bounded number of times before failing the turn"
     );
+    expect_retired(&mut event_rx, &interrupts).await;
     session.close().await;
 }
 
@@ -1278,6 +1321,7 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let attempts = Arc::new(AtomicUsize::new(0));
+    let interrupts = Arc::new(AtomicUsize::new(0));
     let prompted = Arc::new(tokio::sync::Notify::new());
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -1325,7 +1369,8 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
                     }
                 }
             }),
-        );
+        )
+        .route("/api/session/s1/interrupt", interrupt_route(interrupts.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1398,6 +1443,257 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
         attempts.load(Ordering::SeqCst),
         3,
         "a rejection is retried a bounded number of times before failing the turn"
+    );
+    expect_retired(&mut event_rx, &interrupts).await;
+    session.close().await;
+}
+
+/// Records the order of approval cancellation and the interrupt request.
+struct OrderBroker {
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl ApprovalBroker for OrderBroker {
+    fn request_decision(
+        &self,
+        _request: ApprovalRequest,
+    ) -> BoxFuture<'_, Result<ApprovalDecision, ApprovalBrokerError>> {
+        Box::pin(futures::future::pending())
+    }
+
+    fn record_outcome(
+        &self,
+        _outcome: ApprovalOutcome,
+    ) -> BoxFuture<'_, Result<(), ApprovalBrokerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cancel_pending_for(
+        &self,
+        _scope: chaos_core::approval::ApprovalScope,
+        _resolution: chaos_core::approval::ApprovalResolution,
+    ) -> BoxFuture<'_, Result<(), ApprovalBrokerError>> {
+        self.log.lock().unwrap().push("cancel");
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Retiring a session fails its pending approvals closed before waiting on
+/// the interrupt, so none can still be answered while that request is out
+/// (STRM-855).
+#[tokio::test]
+async fn v2_retired_session_cancels_approvals_before_the_interrupt() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prompted = Arc::new(tokio::sync::Notify::new());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/session/s1/prompt",
+            post({
+                let prompted = prompted.clone();
+                move || {
+                    let prompted = prompted.clone();
+                    async move {
+                        prompted.notify_one();
+                        Json(serde_json::json!({ "data": {} }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/event",
+            get({
+                let prompted = prompted.clone();
+                move || {
+                    question_sse(
+                        prompted.clone(),
+                        r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"s1","title":"Questions","fields":[]}}}"#,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/session/s1/form/frm_1",
+            delete(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "no") }),
+        )
+        .route(
+            "/api/session/s1/interrupt",
+            post({
+                let log = log.clone();
+                move || {
+                    let log = log.clone();
+                    async move {
+                        log.lock().unwrap().push("interrupt");
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Json(serde_json::json!({ "data": { "interrupted": true } }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: Some(Arc::new(OrderBroker { log: log.clone() })),
+        })
+        .await
+        .expect("open session");
+    session
+        .deliver(BatchId(9), Arc::from("hello"))
+        .await
+        .expect("prompt accepted");
+    let interrupts = std::sync::atomic::AtomicUsize::new(1);
+    expect_retired(&mut event_rx, &interrupts).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while log.lock().unwrap().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retirement cancels approvals and interrupts, got {:?}",
+            log.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        log.lock().unwrap()[..2],
+        ["cancel", "interrupt"],
+        "pending approvals fail closed before the interrupt is awaited"
+    );
+    session.close().await;
+}
+
+/// A retired session takes no further prompts: one sent to it fails
+/// unaccepted without reaching the server, so it can't be folded into the
+/// execution stuck on the unanswered question (STRM-855).
+#[tokio::test]
+async fn v2_retired_session_refuses_new_prompts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompted = Arc::new(tokio::sync::Notify::new());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/session/s1/prompt",
+            post({
+                let prompted = prompted.clone();
+                let prompts = prompts.clone();
+                move || {
+                    let prompted = prompted.clone();
+                    let prompts = prompts.clone();
+                    async move {
+                        prompts.fetch_add(1, Ordering::SeqCst);
+                        prompted.notify_one();
+                        Json(serde_json::json!({ "data": {} }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/event",
+            get({
+                let prompted = prompted.clone();
+                move || {
+                    question_sse(
+                        prompted.clone(),
+                        r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"s1","title":"Questions","fields":[]}}}"#,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/session/s1/form/frm_1",
+            delete(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "no") }),
+        )
+        .route(
+            "/api/session/s1/interrupt",
+            interrupt_route(Arc::new(AtomicUsize::new(0))),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: None,
+        })
+        .await
+        .expect("open session");
+    session
+        .deliver(BatchId(9), Arc::from("hello"))
+        .await
+        .expect("prompt accepted");
+    expect_retired(&mut event_rx, &AtomicUsize::new(1)).await;
+
+    let refused = session.deliver(BatchId(10), Arc::from("next")).await;
+    assert!(
+        refused.is_err(),
+        "a retired session refuses the next prompt"
+    );
+    let failed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = event_rx.recv().await {
+            if let AgentEvent::TurnFailed { turn, accepted, .. } = event {
+                return (turn, accepted);
+            }
+        }
+        panic!("event channel closed without a turn failure");
+    })
+    .await
+    .expect("the refused prompt fails its turn");
+    assert_eq!(failed, (BatchId(10), false), "unaccepted, so it is retried");
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        1,
+        "the refused prompt never reaches the server"
     );
     session.close().await;
 }
