@@ -654,6 +654,30 @@ const QUESTION_ACTIVITY: &str = "asked a question (not supported here)";
 /// it visibly rather than leave the provider waiting (STRM-847).
 const QUESTION_REPLY_ATTEMPTS: usize = 3;
 
+/// Upper bound on one question-reply attempt, request and body included. The
+/// session client has no request timeout, so a server that accepts the
+/// request and never answers would otherwise hang the turn (STRM-847).
+const QUESTION_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs one question-reply attempt under [`QUESTION_REPLY_TIMEOUT`]; expiry
+/// counts as a failed attempt.
+async fn question_reply_attempt<T>(
+    what: &str,
+    attempt: impl std::future::Future<Output = Result<T, AgentError>>,
+) -> Result<T, AgentError> {
+    tokio::time::timeout(QUESTION_REPLY_TIMEOUT, attempt)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AgentError::new(
+                AgentErrorKind::Transport,
+                format!(
+                    "{what} timed out after {}s",
+                    QUESTION_REPLY_TIMEOUT.as_secs()
+                ),
+            ))
+        })
+}
+
 /// Dismisses a question form so its turn does not wait forever (STRM-796).
 ///
 /// OpenCode v2's `question` tool is implemented as a form: the server emits
@@ -689,10 +713,11 @@ async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: ser
     let path = format!("/api/session/{}/form/{form_id}", inner.session_id);
     let mut failure = None;
     for attempt in 1..=QUESTION_REPLY_ATTEMPTS {
-        match inner
-            .http
-            .delete(&path, &[("message", QUESTION_DISMISSED)])
-            .await
+        match question_reply_attempt(
+            "question dismissal",
+            inner.http.delete(&path, &[("message", QUESTION_DISMISSED)]),
+        )
+        .await
         {
             Ok(()) => {
                 failure = None;
@@ -798,10 +823,13 @@ async fn answer_permission(
         );
         let mut failure = None;
         for attempt in 1..=QUESTION_REPLY_ATTEMPTS {
-            match inner
-                .http
-                .post_json(&path, &serde_json::json!({ "decision": "reject" }))
-                .await
+            match question_reply_attempt(
+                "question reject",
+                inner
+                    .http
+                    .post_json(&path, &serde_json::json!({ "decision": "reject" })),
+            )
+            .await
             {
                 Ok(_) => {
                     failure = None;
