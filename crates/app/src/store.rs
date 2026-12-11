@@ -96,6 +96,13 @@ impl ApprovalNotice {
     }
 }
 
+/// A pinned message shown in the conversation strip.
+#[derive(Clone, Debug)]
+pub struct PinnedMessageRow {
+    pub message_id: Id,
+    pub preview: Arc<str>,
+}
+
 /// How many recent blocked approvals the sidebar keeps.
 const MAX_APPROVAL_NOTICES: usize = 8;
 
@@ -183,6 +190,8 @@ pub enum StoreEvent {
         channel: Id,
         range: std::ops::Range<usize>,
     },
+    /// A message was inserted into a channel's log at `index`.
+    Inserted { channel: Id, index: usize },
     /// Scroll to and highlight a message (from search). Follows `Selected` when
     /// the message is in another channel.
     Reveal { channel: Id, index: usize },
@@ -303,6 +312,14 @@ struct Attached {
     reactions: HashMap<ct::MessageId, Vec<ct::Reaction>>,
     /// Pinned core messages in #main, newest pin first (STRM-840).
     pins: Vec<ct::MessageId>,
+    /// Cached core messages for pinned ids that fall outside the loaded
+    /// history window, so the strip can preview them and a jump can place
+    /// them in sequence order without replaying them as live messages.
+    pin_cache: HashMap<ct::MessageId, ct::Message>,
+    /// While a pin snapshot is being fetched, live pin changes are buffered
+    /// and replayed after the snapshot so a stale await cannot erase them.
+    pin_snapshot_inflight: bool,
+    buffered_pin_changes: Vec<(ct::MessageId, bool)>,
     /// Latest per-agent status by core channel, for authoritative working state.
     agent_statuses: HashMap<(ct::MemberId, ct::ChannelId), chaos_core::engine::AgentStatus>,
     /// An unanswered project-identity question (see `project::decide`).
@@ -1521,16 +1538,106 @@ impl ChatStore {
         attached.pins.contains(&id)
     }
 
-    /// The rows of `channel` holding pinned messages, newest pin first.
-    pub fn pinned_rows(&self, channel: Id) -> Vec<usize> {
+    /// Pinned messages for `channel`, newest pin first. Includes pins whose
+    /// target message falls outside the loaded history window.
+    pub fn pinned_messages(&self, channel: Id) -> Vec<PinnedMessageRow> {
         let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
             return Vec::new();
         };
         attached
             .pins
             .iter()
-            .filter_map(|id| attached.seen.get(id).copied())
+            .filter_map(|id| {
+                if let Some(row) = attached.seen.get(id).copied() {
+                    let message = self.logs.get(&channel).and_then(|l| l.get(row))?;
+                    let preview: Arc<str> = message.body.replace(['\n', '\r'], " ").into();
+                    return Some(PinnedMessageRow {
+                        message_id: message.id,
+                        preview,
+                    });
+                }
+                let message = attached.pin_cache.get(id)?;
+                let preview: Arc<str> = message.body.replace(['\n', '\r'], " ").into();
+                Some(PinnedMessageRow {
+                    message_id: Id(CORE_MESSAGE_BASE.saturating_add(message.id.0 as u32)),
+                    preview,
+                })
+            })
             .collect()
+    }
+
+    /// Ensures a pinned message is present in the loaded log so it can be
+    /// jumped to. Off-window pins are inserted in sequence order without
+    /// replaying live mention effects.
+    pub fn ensure_pinned_message_loaded(
+        &mut self,
+        channel: Id,
+        message_id: Id,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let core_id = core_message_id(message_id)?;
+        let attached = self.core.as_ref().filter(|a| a.channel == channel)?;
+        if let Some(&row) = attached.seen.get(&core_id) {
+            return Some(row);
+        }
+        let msg = attached.pin_cache.get(&core_id)?.clone();
+        let insert_at = attached
+            .by_seq
+            .iter()
+            .find(|(seq, _)| **seq > msg.seq)
+            .map(|(_, row)| *row)
+            .unwrap_or_else(|| self.logs.get(&channel).map_or(0, |l| l.len()));
+        let is_linked_agent = msg
+            .author
+            .is_some_and(|id| attached.link.agents.iter().any(|a| a.member == id));
+        let known_agent = msg
+            .author
+            .is_some_and(|id| attached.agent_ids.contains(&id));
+        let author = match msg.author {
+            _ if msg.origin == ct::Origin::System => Author::System,
+            None => Author::System,
+            Some(id) if is_linked_agent || known_agent => Author::Agent(agent_id(id)),
+            Some(_) => Author::Human,
+        };
+        let reply_to_core = msg.reply_to;
+
+        let attached = self.core.as_mut().filter(|a| a.channel == channel)?;
+        for row in attached.seen.values_mut() {
+            if *row >= insert_at {
+                *row += 1;
+            }
+        }
+        let mut shifted = BTreeMap::new();
+        for (seq, row) in std::mem::take(&mut attached.by_seq) {
+            shifted.insert(seq, if row >= insert_at { row + 1 } else { row });
+        }
+        shifted.insert(msg.seq, insert_at);
+        attached.by_seq = shifted;
+        attached.seen.insert(core_id, insert_at);
+        let reply_row = reply_to_core.and_then(|r| attached.seen.get(&r).copied());
+
+        let reply_to = reply_row.and_then(|ix| self.logs.get(&channel)?.get(ix).map(ReplyRef::to));
+        let message = Message {
+            id: Id(CORE_MESSAGE_BASE.saturating_add(msg.id.0 as u32)),
+            author,
+            sent_at: msg.sent_at / 1000,
+            body: msg.body.clone(),
+            reply_to,
+            stance: match msg.origin {
+                ct::Origin::Refusal => Some(Stance::Refusal),
+                ct::Origin::Dissent => Some(Stance::Dissent),
+                _ => None,
+            },
+        };
+
+        let log = self.logs.get_mut(&channel)?;
+        log.insert(insert_at, message);
+        cx.emit(StoreEvent::Inserted {
+            channel,
+            index: insert_at,
+        });
+        cx.notify();
+        Some(insert_at)
     }
 
     /// Sets the requested pin state for `message_id` in `channel`, resolved by
@@ -1825,7 +1932,7 @@ impl ChatStore {
             }
             match core.history(main, 200).await {
                 Ok(history) => {
-                    let after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
+                    let mut after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
                     let ok = this.update(cx, |store, cx| {
                         if !store.is_current_generation(generation) {
                             return;
@@ -1844,6 +1951,31 @@ impl ChatStore {
                     if ok.is_err() {
                         return;
                     }
+
+                    let _ = this.update(cx, |store, _| {
+                        if !store.is_current_generation(generation) {
+                            return;
+                        }
+                        if let Some(a) = &mut store.core
+                            && a.generation == generation
+                        {
+                            a.pin_snapshot_inflight = true;
+                            a.buffered_pin_changes.clear();
+                        }
+                    });
+
+                    let pins = core.pins(main).await.ok();
+                    let pinned_messages = if let Some(ref pins) = pins {
+                        core.messages(main, pins.clone()).await.ok()
+                    } else {
+                        None
+                    };
+                    if let Some(ref msgs) = pinned_messages
+                        && let Some(min_seq) = msgs.iter().map(|m| m.seq).min()
+                    {
+                        after = after.min(min_seq.saturating_sub(1));
+                    }
+
                     if let Ok(reactions) = core.reactions(main, after).await {
                         let ok = this.update(cx, |store, cx| {
                             if !store.is_current_generation(generation) {
@@ -1862,35 +1994,32 @@ impl ChatStore {
                             return;
                         }
                     }
-                    if let Ok(pins) = core.pins(main).await {
-                        if let Ok(pinned_messages) = core.messages(main, pins.clone()).await {
-                            let _ = this.update(cx, |store, cx| {
-                                if store.is_current_generation(generation)
-                                    && store
-                                        .core
-                                        .as_ref()
-                                        .is_some_and(|a| a.generation == generation)
-                                {
-                                    for message in pinned_messages {
-                                        store.apply_core_event(CoreEvent::Message(message), cx);
-                                    }
-                                }
-                            });
-                        }
-                        let ok = this.update(cx, |store, cx| {
-                            if !store.is_current_generation(generation)
-                                || store
-                                    .core
-                                    .as_ref()
-                                    .is_none_or(|a| a.generation != generation)
-                            {
-                                return;
+
+                    let ok = this.update(cx, |store, cx| {
+                        if !store.is_current_generation(generation)
+                            || store
+                                .core
+                                .as_ref()
+                                .is_none_or(|a| a.generation != generation)
+                        {
+                            if let Some(a) = &mut store.core {
+                                a.pin_snapshot_inflight = false;
+                                a.buffered_pin_changes.clear();
                             }
-                            store.load_pins(pins, cx)
-                        });
-                        if ok.is_err() {
                             return;
                         }
+                        if let Some(ref msgs) = pinned_messages {
+                            store.cache_pinned_messages(main, msgs.clone());
+                        }
+                        if let Some(pins) = pins {
+                            store.finish_pin_snapshot(pins, cx);
+                        } else if let Some(a) = &mut store.core {
+                            a.pin_snapshot_inflight = false;
+                            a.buffered_pin_changes.clear();
+                        }
+                    });
+                    if ok.is_err() {
+                        return;
                     }
                 }
                 Err(e) => crate::debug::log(
@@ -1984,6 +2113,9 @@ impl ChatStore {
             names: HashMap::new(),
             reactions: HashMap::new(),
             pins: Vec::new(),
+            pin_cache: HashMap::new(),
+            pin_snapshot_inflight: false,
+            buffered_pin_changes: Vec::new(),
             agent_statuses: HashMap::new(),
             confirm,
             pending_approvals: Vec::new(),
@@ -3375,43 +3507,78 @@ impl ChatStore {
                 })
                 .ok();
             }
-            if let Ok(pins) = core.pins(main).await {
-                if let Ok(pinned_messages) = core.messages(main, pins.clone()).await {
-                    this.update(cx, |store, cx| {
-                        if !store.is_current_generation(generation)
-                            || store.core.as_ref().is_none_or(|a| {
-                                a.generation != generation
-                                    || a.link
-                                        .open
-                                        .as_ref()
-                                        .is_none_or(|o| o.project.id.to_string() != project_id)
-                            })
-                        {
+            let _ = this.update(cx, |store, _| {
+                if !store.is_current_generation(generation) {
+                    return;
+                }
+                if let Some(a) = &mut store.core
+                    && a.generation == generation
+                    && a.link
+                        .open
+                        .as_ref()
+                        .is_some_and(|o| o.project.id.to_string() == project_id)
+                {
+                    a.pin_snapshot_inflight = true;
+                    a.buffered_pin_changes.clear();
+                }
+            });
+
+            let pins = core.pins(main).await.ok();
+            let pinned_messages = if let Some(ref pins) = pins {
+                core.messages(main, pins.clone()).await.ok()
+            } else {
+                None
+            };
+            if let Some(ref msgs) = pinned_messages
+                && let Some(min_seq) = msgs.iter().map(|m| m.seq).min()
+            {
+                let pinned_after = min_seq.saturating_sub(1);
+                if let Ok(reactions) = core.reactions(main, pinned_after).await {
+                    let _ = this.update(cx, |store, cx| {
+                        if !store.is_current_generation(generation) {
                             return;
                         }
-                        for message in pinned_messages {
-                            store.apply_core_event(CoreEvent::Message(message), cx);
+                        if store.core.as_ref().is_none_or(|a| {
+                            a.generation != generation
+                                || a.link
+                                    .open
+                                    .as_ref()
+                                    .is_none_or(|o| o.project.id.to_string() != project_id)
+                        }) {
+                            return;
                         }
-                    })
-                    .ok();
+                        store.load_reactions(reactions, cx)
+                    });
                 }
-                this.update(cx, |store, cx| {
-                    if !store.is_current_generation(generation) {
-                        return;
-                    }
-                    if store.core.as_ref().is_none_or(|a| {
+            }
+
+            this.update(cx, |store, cx| {
+                if !store.is_current_generation(generation)
+                    || store.core.as_ref().is_none_or(|a| {
                         a.generation != generation
                             || a.link
                                 .open
                                 .as_ref()
                                 .is_none_or(|o| o.project.id.to_string() != project_id)
-                    }) {
-                        return;
+                    })
+                {
+                    if let Some(a) = &mut store.core {
+                        a.pin_snapshot_inflight = false;
+                        a.buffered_pin_changes.clear();
                     }
-                    store.load_pins(pins, cx);
-                })
-                .ok();
-            }
+                    return;
+                }
+                if let Some(ref msgs) = pinned_messages {
+                    store.cache_pinned_messages(main, msgs.clone());
+                }
+                if let Some(pins) = pins {
+                    store.finish_pin_snapshot(pins, cx);
+                } else if let Some(a) = &mut store.core {
+                    a.pin_snapshot_inflight = false;
+                    a.buffered_pin_changes.clear();
+                }
+            })
+            .ok();
             if let Ok(members) = core.members(main).await {
                 this.update(cx, |store, _| {
                     if !store.is_current_generation(generation) {
@@ -3581,6 +3748,19 @@ impl ChatStore {
         let app_channel = attached_ref.channel;
         let agents: Vec<ct::MemberId> = attached_ref.link.agents.iter().map(|a| a.member).collect();
         let agent_ids_snapshot = attached_ref.agent_ids.clone();
+        if let Some(attached) = &mut self.core
+            && attached.pin_snapshot_inflight
+            && let CoreEvent::Pin {
+                channel,
+                message,
+                pinned,
+                ..
+            } = &event
+            && *channel == main
+        {
+            attached.buffered_pin_changes.push((*message, *pinned));
+            return;
+        }
         let (mut seen, mut by_seq, mut receipts, mut reactions, mut pins) = (
             std::mem::take(&mut self.core.as_mut().unwrap().seen),
             std::mem::take(&mut self.core.as_mut().unwrap().by_seq),
@@ -3907,22 +4087,63 @@ impl ChatStore {
         cx.notify();
     }
 
-    /// Adopts the pins loaded for #main (STRM-840), remeasuring the rows that
-    /// gained or lost a pin marker.
-    fn load_pins(&mut self, pins: Vec<ct::MessageId>, cx: &mut Context<Self>) {
+    /// Caches pinned message payloads so the strip can preview and jump to pins
+    /// that are outside the loaded history window.
+    fn cache_pinned_messages(&mut self, channel: ct::ChannelId, messages: Vec<ct::Message>) {
         let Some(attached) = &mut self.core else {
             return;
         };
-        attached.pins = pins;
-        let rows: Vec<usize> = attached
+        if attached.link.main() != Some(channel) {
+            return;
+        }
+        for message in messages {
+            attached.pin_cache.insert(message.id, message);
+        }
+    }
+
+    /// Installs a pin snapshot and replays pin changes that arrived while it
+    /// was being fetched, so a stale await cannot erase a live unpin/pin.
+    fn finish_pin_snapshot(&mut self, pins: Vec<ct::MessageId>, cx: &mut Context<Self>) {
+        let Some(attached) = &mut self.core else {
+            return;
+        };
+        let buffered = std::mem::take(&mut attached.buffered_pin_changes);
+        attached.pin_snapshot_inflight = false;
+
+        let mut affected: Vec<usize> = attached
             .pins
             .iter()
+            .chain(pins.iter())
             .filter_map(|id| attached.seen.get(id).copied())
             .collect();
-        if !rows.is_empty() {
+        for (message, _) in &buffered {
+            if let Some(row) = attached.seen.get(message).copied() {
+                affected.push(row);
+            }
+        }
+
+        attached.pins = pins;
+        for (message, pinned) in buffered {
+            if pinned {
+                if !attached.pins.contains(&message) {
+                    attached.pins.insert(0, message);
+                }
+            } else {
+                attached.pins.retain(|m| *m != message);
+            }
+        }
+
+        for id in &attached.pins {
+            if let Some(row) = attached.seen.get(id).copied() {
+                affected.push(row);
+            }
+        }
+        affected.sort_unstable();
+        affected.dedup();
+        if !affected.is_empty() {
             cx.emit(StoreEvent::Pins {
                 channel: attached.channel,
-                rows,
+                rows: affected,
             });
         }
         cx.notify();
@@ -5821,6 +6042,9 @@ mod apply_core_event_tests {
             names: HashMap::new(),
             reactions: HashMap::new(),
             pins: Vec::new(),
+            pin_cache: HashMap::new(),
+            pin_snapshot_inflight: false,
+            buffered_pin_changes: Vec::new(),
             agent_statuses: HashMap::new(),
             confirm: None,
             pending_approvals: Vec::new(),

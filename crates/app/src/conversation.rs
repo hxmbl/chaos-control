@@ -165,6 +165,11 @@ impl Conversation {
                 cx.notify();
             }
             StoreEvent::Appended { .. } => {}
+            StoreEvent::Inserted { channel, index } if *channel == this.channel => {
+                this.list.splice(*index..*index, 1);
+                cx.notify();
+            }
+            StoreEvent::Inserted { .. } => {}
             StoreEvent::Receipts { channel, rows }
             | StoreEvent::Reactions { channel, rows }
             | StoreEvent::Pins { channel, rows }
@@ -320,10 +325,17 @@ impl Conversation {
     }
 
     fn jump_to_message(&mut self, message_id: Id, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.store.read(cx).log(self.channel).and_then(|log| {
+        let index = if let Some(index) = self.store.read(cx).log(self.channel).and_then(|log| {
             (0..log.len()).find(|&ix| log.get(ix).is_some_and(|m| m.id == message_id))
-        }) else {
-            return;
+        }) {
+            index
+        } else {
+            let Some(index) = self.store.update(cx, |s, cx| {
+                s.ensure_pinned_message_loaded(self.channel, message_id, cx)
+            }) else {
+                return;
+            };
+            index
         };
         // Scroll to a couple of messages above the target so the jump lands
         // with preceding context in view (as search reveal does), even before
@@ -1158,25 +1170,19 @@ impl Conversation {
         let t = *cx.theme();
         let store = self.store.read(cx);
         let channel = self.channel;
-        let pinned: Vec<(usize, Id, SharedString)> = store
-            .pinned_rows(channel)
-            .into_iter()
-            .filter_map(|ix| {
-                let message = store.log(channel).and_then(|log| log.get(ix))?;
-                let preview = message.body.replace(['\n', '\r'], " ");
-                Some((ix, message.id, SharedString::from(preview)))
-            })
-            .collect();
+        let pinned = store.pinned_messages(channel);
         if pinned.is_empty() {
             return None;
         }
 
         let this = cx.entity().downgrade();
         let hover = t.hover;
-        let items = pinned.into_iter().map(move |(ix, message_id, preview)| {
+        let items = pinned.into_iter().enumerate().map(move |(i, pin)| {
             let this = this.clone();
+            let message_id = pin.message_id;
+            let preview = SharedString::from(pin.preview.to_string());
             div()
-                .id(("pinned-jump", ix))
+                .id(("pinned-jump", i))
                 .flex()
                 .items_center()
                 .gap(space::X1_5)
