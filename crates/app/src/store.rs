@@ -192,6 +192,9 @@ pub enum StoreEvent {
     /// Reactions changed on these rows of `channel` (a chip row may appear,
     /// change or go, so their heights may change).
     Reactions { channel: Id, rows: Vec<usize> },
+    /// Message pins changed on these rows of `channel` (a pinned row may gain
+    /// or lose its header/marker, so its height may change).
+    Pins { channel: Id, rows: Vec<usize> },
     /// Sending a human message failed; the composer keeps its draft.
     SendFailed {
         channel: Id,
@@ -298,6 +301,8 @@ struct Attached {
     names: HashMap<ct::MemberId, Arc<str>>,
     /// Reactions per core message in #main, in the order they were added.
     reactions: HashMap<ct::MessageId, Vec<ct::Reaction>>,
+    /// Pinned core messages in #main, newest pin first (STRM-840).
+    pins: Vec<ct::MessageId>,
     /// Latest per-agent status by core channel, for authoritative working state.
     agent_statuses: HashMap<(ct::MemberId, ct::ChannelId), chaos_core::engine::AgentStatus>,
     /// An unanswered project-identity question (see `project::decide`).
@@ -1500,6 +1505,65 @@ impl ChatStore {
         .detach();
     }
 
+    /// Whether the message at `index` in `channel` is pinned (STRM-840).
+    pub fn is_pinned(&self, channel: Id, index: usize) -> bool {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return false;
+        };
+        let Some(id) = self
+            .logs
+            .get(&channel)
+            .and_then(|l| l.get(index))
+            .and_then(|m| core_message_id(m.id))
+        else {
+            return false;
+        };
+        attached.pins.contains(&id)
+    }
+
+    /// The rows of `channel` holding pinned messages, newest pin first.
+    pub fn pinned_rows(&self, channel: Id) -> Vec<usize> {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return Vec::new();
+        };
+        attached
+            .pins
+            .iter()
+            .filter_map(|id| attached.seen.get(id).copied())
+            .collect()
+    }
+
+    /// Pins or unpins the message identified by `message_id` in `channel`,
+    /// resolved by stable identity rather than a captured list index.
+    pub fn toggle_pin_for_message(&mut self, channel: Id, message_id: Id, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return;
+        };
+        let Some(id) = self.logs.get(&channel).and_then(|log| {
+            (0..log.len()).find_map(|i| {
+                log.get(i)
+                    .filter(|m| m.id == message_id)
+                    .and_then(|m| core_message_id(m.id))
+            })
+        }) else {
+            return;
+        };
+        let pinned = attached.pins.contains(&id);
+        let Some(human) = attached.link.human else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = core.pin(human, id, !pinned).await {
+                this.update(cx, |store, cx| {
+                    store.system_note(&format!("Couldn't pin: {e}"), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// A member's display name: "You" for the local human, a linked agent's
     /// name, else what core calls them.
     fn reactor_name(&self, member: ct::MemberId) -> Arc<str> {
@@ -1883,6 +1947,7 @@ impl ChatStore {
             receipts: HashMap::new(),
             names: HashMap::new(),
             reactions: HashMap::new(),
+            pins: Vec::new(),
             agent_statuses: HashMap::new(),
             confirm,
             pending_approvals: Vec::new(),
@@ -3274,6 +3339,24 @@ impl ChatStore {
                 })
                 .ok();
             }
+            if let Ok(pins) = core.pins(main).await {
+                this.update(cx, |store, cx| {
+                    if !store.is_current_generation(generation) {
+                        return;
+                    }
+                    if store.core.as_ref().is_none_or(|a| {
+                        a.generation != generation
+                            || a.link
+                                .open
+                                .as_ref()
+                                .is_none_or(|o| o.project.id.to_string() != project_id)
+                    }) {
+                        return;
+                    }
+                    store.load_pins(pins, cx);
+                })
+                .ok();
+            }
             if let Ok(members) = core.members(main).await {
                 this.update(cx, |store, _| {
                     if !store.is_current_generation(generation) {
@@ -3443,11 +3526,12 @@ impl ChatStore {
         let app_channel = attached_ref.channel;
         let agents: Vec<ct::MemberId> = attached_ref.link.agents.iter().map(|a| a.member).collect();
         let agent_ids_snapshot = attached_ref.agent_ids.clone();
-        let (mut seen, mut by_seq, mut receipts, mut reactions) = (
+        let (mut seen, mut by_seq, mut receipts, mut reactions, mut pins) = (
             std::mem::take(&mut self.core.as_mut().unwrap().seen),
             std::mem::take(&mut self.core.as_mut().unwrap().by_seq),
             std::mem::take(&mut self.core.as_mut().unwrap().receipts),
             std::mem::take(&mut self.core.as_mut().unwrap().reactions),
+            std::mem::take(&mut self.core.as_mut().unwrap().pins),
         );
         self.apply_core_event_state(
             event,
@@ -3460,6 +3544,7 @@ impl ChatStore {
             &mut by_seq,
             &mut receipts,
             &mut reactions,
+            &mut pins,
             cx,
         );
         if let Some(attached) = &mut self.core {
@@ -3467,6 +3552,7 @@ impl ChatStore {
             attached.by_seq = by_seq;
             attached.receipts = receipts;
             attached.reactions = reactions;
+            attached.pins = pins;
         }
     }
 
@@ -3486,6 +3572,7 @@ impl ChatStore {
         by_seq: &mut BTreeMap<ct::Seq, usize>,
         receipts: &mut HashMap<ct::MemberId, ct::Receipt>,
         reactions: &mut HashMap<ct::MessageId, Vec<ct::Reaction>>,
+        pins: &mut Vec<ct::MessageId>,
         cx: &mut impl EventSink,
     ) {
         match event {
@@ -3672,6 +3759,31 @@ impl ChatStore {
                 }
                 cx.notify();
             }
+            CoreEvent::Pin {
+                channel,
+                message,
+                pinned,
+                ..
+            } => {
+                if channel != main {
+                    return;
+                }
+                let row = seen.get(&message).copied();
+                if pinned {
+                    if !pins.contains(&message) {
+                        pins.insert(0, message);
+                    }
+                } else {
+                    pins.retain(|m| *m != message);
+                }
+                if let Some(row) = row {
+                    cx.emit(StoreEvent::Pins {
+                        channel: app_channel,
+                        rows: vec![row],
+                    });
+                }
+                cx.notify();
+            }
             CoreEvent::Models { .. } => {}
             CoreEvent::ApprovalRequested(_) => {}
             CoreEvent::ApprovalOutcome(outcome) => {
@@ -3733,6 +3845,27 @@ impl ChatStore {
         if !rows.is_empty() {
             rows.sort_unstable();
             cx.emit(StoreEvent::Reactions {
+                channel: attached.channel,
+                rows,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Adopts the pins loaded for #main (STRM-840), remeasuring the rows that
+    /// gained or lost a pin marker.
+    fn load_pins(&mut self, pins: Vec<ct::MessageId>, cx: &mut Context<Self>) {
+        let Some(attached) = &mut self.core else {
+            return;
+        };
+        attached.pins = pins;
+        let rows: Vec<usize> = attached
+            .pins
+            .iter()
+            .filter_map(|id| attached.seen.get(id).copied())
+            .collect();
+        if !rows.is_empty() {
+            cx.emit(StoreEvent::Pins {
                 channel: attached.channel,
                 rows,
             });
@@ -4489,6 +4622,7 @@ mod apply_core_event_tests {
         by_seq: BTreeMap<ct::Seq, usize>,
         receipts: HashMap<ct::MemberId, ct::Receipt>,
         reactions: HashMap<ct::MessageId, Vec<ct::Reaction>>,
+        pins: Vec<ct::MessageId>,
     }
 
     fn apply(
@@ -4509,6 +4643,7 @@ mod apply_core_event_tests {
             &mut state.by_seq,
             &mut state.receipts,
             &mut state.reactions,
+            &mut state.pins,
             sink,
         );
     }
@@ -5630,6 +5765,7 @@ mod apply_core_event_tests {
             receipts: HashMap::new(),
             names: HashMap::new(),
             reactions: HashMap::new(),
+            pins: Vec::new(),
             agent_statuses: HashMap::new(),
             confirm: None,
             pending_approvals: Vec::new(),

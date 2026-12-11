@@ -94,6 +94,14 @@ pub enum CoreEvent {
         emoji: Arc<str>,
         added: bool,
     },
+    /// A message was pinned (`pinned`) or unpinned. Like a reaction it never
+    /// wakes or notifies anyone; it only changes what the channel shows.
+    Pin {
+        channel: ChannelId,
+        message: MessageId,
+        member: MemberId,
+        pinned: bool,
+    },
     Agent(AgentStatus),
     /// A member's read receipt moved forward.
     Read(Receipt),
@@ -1222,6 +1230,38 @@ impl Engine {
                 .map_err(|e| PostError::Store(e.to_string()))?;
         }
         Ok(Reacted { emoji, changed })
+    }
+
+    /// Pins (`pinned`) or unpins `message` for the whole channel: any member
+    /// may do it, and it is idempotent. Never wakes or notifies anyone; the
+    /// only effect is the `CoreEvent::Pin` the channel's views fold in.
+    pub fn pin(
+        &mut self,
+        now: Millis,
+        member: MemberId,
+        message: MessageId,
+        pinned: bool,
+    ) -> Result<bool, PostError> {
+        let m = self
+            .store
+            .message(message)?
+            .ok_or(PostError::UnknownMessage)?;
+        if !self.store.is_member(m.channel, member)? {
+            return Err(PostError::UnknownMessage);
+        }
+        let changed = self
+            .store
+            .set_pin(message, m.channel, member, pinned, now)
+            .map_err(|e| PostError::Store(e.to_string()))?;
+        if changed {
+            self.effects.push(Effect::Event(Box::new(CoreEvent::Pin {
+                channel: m.channel,
+                message,
+                member,
+                pinned,
+            })));
+        }
+        Ok(changed)
     }
 
     /// Which reactions answer a ping for `agent` in `channel`: the agent's own

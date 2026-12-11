@@ -27,6 +27,7 @@ pub enum IconName {
     MagnifyingGlass,
     Minus,
     Plus,
+    PushPin,
     SidebarLeft,
     SidebarRight,
     Square,
@@ -49,7 +50,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 39] = [
+    pub const ALL: [IconName; 40] = [
         IconName::AppMark,
         IconName::Archive,
         IconName::ArrowBendUpLeft,
@@ -70,6 +71,7 @@ impl IconName {
         IconName::MagnifyingGlass,
         IconName::Minus,
         IconName::Plus,
+        IconName::PushPin,
         IconName::SidebarLeft,
         IconName::SidebarRight,
         IconName::Square,
@@ -113,6 +115,7 @@ impl IconName {
             IconName::MagnifyingGlass => "icons/phosphor/magnifying-glass.svg",
             IconName::Minus => "icons/phosphor/minus.svg",
             IconName::Plus => "icons/phosphor/plus.svg",
+            IconName::PushPin => "icons/phosphor/push-pin.svg",
             IconName::SidebarLeft => "icons/phosphor/sidebar-simple.svg",
             // Phosphor's sidebar-simple, mirrored.
             IconName::SidebarRight => "icons/phosphor/sidebar-simple-right.svg",

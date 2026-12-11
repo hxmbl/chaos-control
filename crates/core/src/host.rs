@@ -1746,6 +1746,26 @@ impl Core {
             .map_err(PostError::Store)?
     }
 
+    /// Pins (`pinned`) or unpins a message for everyone in its channel.
+    /// Idempotent, and never a wake (see [`Engine::pin`]).
+    pub async fn pin(
+        &self,
+        member: MemberId,
+        message: MessageId,
+        pinned: bool,
+    ) -> Result<bool, PostError> {
+        self.with_engine(move |e, now| e.pin(now, member, message, pinned))
+            .await
+            .map_err(PostError::Store)?
+    }
+
+    /// The channel's pinned messages, newest pin first.
+    pub async fn pins(&self, channel: ChannelId) -> Result<Vec<MessageId>, String> {
+        self.with_engine(move |e, _| e.store().pins(channel))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
     /// or emoji), or `None` when it uses the default (✅, 👍).
     pub async fn ping_answer_reactions(

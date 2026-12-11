@@ -81,6 +81,7 @@ struct MessageMenu {
     body: Arc<str>,
     reply: ReplyRef,
     can_react: bool,
+    pinned: bool,
     /// Diffs are offered on an agent's work, not on the human's own messages.
     from_agent: bool,
     position: Point<Pixels>,
@@ -164,11 +165,13 @@ impl Conversation {
                 cx.notify();
             }
             StoreEvent::Appended { .. } => {}
-            StoreEvent::Receipts { channel, rows } | StoreEvent::Reactions { channel, rows }
+            StoreEvent::Receipts { channel, rows }
+            | StoreEvent::Reactions { channel, rows }
+            | StoreEvent::Pins { channel, rows }
                 if *channel == this.channel =>
             {
-                // Re-measure just these rows: read marks and reaction chips
-                // add or drop a line.
+                // Re-measure just these rows: read marks, reaction chips and
+                // pin markers add or drop a line.
                 let count = this.list.item_count();
                 for &ix in rows {
                     if ix < count {
@@ -177,7 +180,9 @@ impl Conversation {
                 }
                 cx.notify();
             }
-            StoreEvent::Receipts { .. } | StoreEvent::Reactions { .. } => {}
+            StoreEvent::Receipts { .. }
+            | StoreEvent::Reactions { .. }
+            | StoreEvent::Pins { .. } => {}
             StoreEvent::Ping { channel, message } if *channel == this.channel => {
                 // Pulse the pinged row so a mention is noticed even while the
                 // chat is open and focused (STRM-818).
@@ -284,12 +289,22 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let store = self.store.read(cx);
+        let pinned = store
+            .log(self.channel)
+            .and_then(|log| {
+                let ix =
+                    (0..log.len()).find(|&ix| log.get(ix).is_some_and(|m| m.id == message.id))?;
+                Some(store.is_pinned(self.channel, ix))
+            })
+            .unwrap_or(false);
         self.menu = Some(MessageMenu {
             message_id: message.id,
             channel: self.channel,
             body: message.body.clone(),
             reply: ReplyRef::to(message),
             can_react,
+            pinned,
             from_agent: matches!(message.author, Author::Agent(_)),
             position,
         });
@@ -391,6 +406,21 @@ impl Conversation {
         self.composer.update(cx, |c, cx| c.focus(window, cx));
     }
 
+    fn toggle_pin(
+        &mut self,
+        channel: Id,
+        message_id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(cx, |s, cx| {
+            s.toggle_pin_for_message(channel, message_id, cx)
+        });
+        self.menu = None;
+        cx.notify();
+        self.composer.update(cx, |c, cx| c.focus(window, cx));
+    }
+
     fn render_message(
         &mut self,
         ix: usize,
@@ -409,6 +439,7 @@ impl Conversation {
             known,
             is_long,
             show_header,
+            pinned,
         ) = {
             let store = self.store.read(cx);
             let Some(message) = store.log(self.channel).and_then(|l| l.get(ix)).cloned() else {
@@ -453,6 +484,7 @@ impl Conversation {
             let is_long = pane::is_long(&message.body);
             let display = shown_body(store, &message.body);
             let known = known_mentions(store);
+            let pinned = store.is_pinned(self.channel, ix);
             (
                 message,
                 avatar,
@@ -464,6 +496,7 @@ impl Conversation {
                 known,
                 is_long,
                 show_header,
+                pinned,
             )
         };
         let (row_top, row_bottom) = row_gaps(show_header);
@@ -725,6 +758,19 @@ impl Conversation {
                                         .child(div().flex_1().ellipsis().child(truncated(quote))),
                                 )
                             })
+                            .when(pinned, |d| {
+                                d.child(
+                                    div()
+                                        .mt(space::X1)
+                                        .flex()
+                                        .items_center()
+                                        .gap(space::X1)
+                                        .type_style(text::CAPTION)
+                                        .text_color(t.muted)
+                                        .child(icon(IconName::PushPin, icons::SM, t.muted))
+                                        .child("Pinned"),
+                                )
+                            })
                             .child(body)
                             .when(!chips.is_empty(), |d| {
                                 d.child(self.reaction_chips(ix, &chips, can_react, &t))
@@ -873,6 +919,21 @@ impl Conversation {
                     })
                 },
             ));
+
+        if menu.can_react {
+            let pinned = menu.pinned;
+            let channel = menu.channel;
+            let message_id = menu.message_id;
+            items = items.child(menu_item(
+                "menu-pin",
+                IconName::PushPin,
+                if pinned { "Unpin" } else { "Pin" },
+                t,
+                cx.listener(move |this, _, window, cx| {
+                    this.toggle_pin(channel, message_id, window, cx);
+                }),
+            ));
+        }
 
         if menu.from_agent {
             items = items.child(menu_item(
@@ -1092,14 +1153,91 @@ impl Conversation {
             .into_any_element()
     }
 
+    fn render_pinned_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *cx.theme();
+        let store = self.store.read(cx);
+        let channel = self.channel;
+        let pinned: Vec<(usize, Id, SharedString)> = store
+            .pinned_rows(channel)
+            .into_iter()
+            .filter_map(|ix| {
+                let message = store.log(channel).and_then(|log| log.get(ix))?;
+                let preview = message.body.replace(['\n', '\r'], " ");
+                Some((ix, message.id, SharedString::from(preview)))
+            })
+            .collect();
+        if pinned.is_empty() {
+            return None;
+        }
+
+        let this = cx.entity().downgrade();
+        let hover = t.hover;
+        let items = pinned.into_iter().map(move |(ix, message_id, preview)| {
+            let this = this.clone();
+            div()
+                .id(("pinned-jump", ix))
+                .flex()
+                .items_center()
+                .gap(space::X1_5)
+                .min_w_0()
+                .px(space::X2)
+                .py(space::X1)
+                .rounded(radius::MD)
+                .type_style(text::SMALL)
+                .text_color(t.ink_soft)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    this.update(cx, |c, cx| c.jump_to_message(message_id, window, cx))
+                        .ok();
+                })
+                .child(icon(IconName::PushPin, icons::SM, t.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .ellipsis()
+                        .child(truncated(preview)),
+                )
+        });
+
+        Some(
+            div()
+                .id("pinned-strip")
+                .flex_none()
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .border_b_1()
+                .border_color(t.line)
+                .p(space::X1)
+                .flex()
+                .flex_col()
+                .gap(space::X0_5)
+                .child(
+                    div()
+                        .px(space::X2)
+                        .pt(space::X1)
+                        .pb(space::X0_5)
+                        .type_style(text::CAPTION)
+                        .font_weight(text::MEDIUM)
+                        .text_color(t.muted)
+                        .child("Pinned"),
+                )
+                .children(items)
+                .into_any_element(),
+        )
+    }
+
     fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let pinned_strip = self.render_pinned_strip(cx);
         let t = *cx.theme();
         let store = self.store.read(cx);
         let channel = store.selected_channel();
 
-        if self.list.item_count() > 0 {
+        let body: AnyElement = if self.list.item_count() > 0 {
             let this = cx.entity().downgrade();
-            return list(self.list.clone(), move |ix, window, cx| {
+            list(self.list.clone(), move |ix, window, cx| {
                 this.upgrade()
                     .map(|view| {
                         view.update(cx, |view, view_cx| view.render_message(ix, window, view_cx))
@@ -1107,59 +1245,71 @@ impl Conversation {
                     .unwrap_or_else(|| div().into_any_element())
             })
             .size_full()
-            .into_any_element();
-        }
-
-        let project = store.workspace().project.name.clone();
-        let blurb: SharedString = if channel.project_wide {
-            format!("The project-wide room. Everyone on {project}, human or AI, can talk here.")
-                .into()
-        } else if let Some(issue) = &channel.linear_issue {
-            format!("Linked to {issue} on Linear. Nothing here yet.").into()
+            .into_any_element()
         } else {
-            "Nothing here yet.".into()
+            let project = store.workspace().project.name.clone();
+            let blurb: SharedString = if channel.project_wide {
+                format!("The project-wide room. Everyone on {project}, human or AI, can talk here.")
+                    .into()
+            } else if let Some(issue) = &channel.linear_issue {
+                format!("Linked to {issue} on Linear. Nothing here yet.").into()
+            } else {
+                "Nothing here yet.".into()
+            };
+
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(space::X6)
+                .child(
+                    div()
+                        .max_w(px(EMPTY_MAX_W))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(space::X2)
+                        .text_center()
+                        .child(
+                            div()
+                                .size(size::ROW_LG)
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(radius::MD)
+                                .bg(t.sunken)
+                                .child(icon(IconName::Hash, icons::LG, t.faint)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .type_style(text::BODY)
+                                .font_weight(text::SEMIBOLD)
+                                .text_color(t.ink_soft)
+                                .child(SharedString::from(channel.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .type_style(text::SMALL)
+                                .text_color(t.muted)
+                                .child(blurb),
+                        ),
+                )
+                .into_any_element()
         };
+
+        if pinned_strip.is_none() {
+            return body;
+        }
 
         div()
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .px(space::X6)
-            .child(
-                div()
-                    .max_w(px(EMPTY_MAX_W))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(space::X2)
-                    .text_center()
-                    .child(
-                        div()
-                            .size(size::ROW_LG)
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(radius::MD)
-                            .bg(t.sunken)
-                            .child(icon(IconName::Hash, icons::LG, t.faint)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .type_style(text::BODY)
-                            .font_weight(text::SEMIBOLD)
-                            .text_color(t.ink_soft)
-                            .child(SharedString::from(channel.name.clone())),
-                    )
-                    .child(
-                        div()
-                            .type_style(text::SMALL)
-                            .text_color(t.muted)
-                            .child(blurb),
-                    ),
-            )
+            .flex_col()
+            .children(pinned_strip)
+            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 }

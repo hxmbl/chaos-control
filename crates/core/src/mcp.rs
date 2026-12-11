@@ -1,11 +1,12 @@
 //! The chat MCP server agents use to take part in the room, plus the stdio
 //! bridge for agents that drop HTTP MCP servers.
 //!
-//! Nine tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
-//! `chat_react`, `chat_emoji_search`, `chat_status`, and the peer actions
-//! `chat_refuse` and `chat_dissent` (STRM-343). They just run: there is no
-//! approval gate. `chat_react` adds or removes a reaction and never wakes
-//! anyone (STRM-467). Every call is scoped by a bearer token minted for one
+//! Ten tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
+//! `chat_react`, `chat_pin`, `chat_emoji_search`, `chat_status`, and the peer
+//! actions `chat_refuse` and `chat_dissent` (STRM-343). They just run: there
+//! is no approval gate. `chat_react` adds or removes a reaction and never
+//! wakes anyone (STRM-467); `chat_pin` pins or unpins a message for the
+//! channel, also without waking anyone (STRM-840). Every call is scoped by a bearer token minted for one
 //! session (agent x channel) and revoked when that session closes. The author
 //! of a post is taken from the token, never from the arguments. Channel
 //! names and message ids resolve only inside the session channel's project:
@@ -107,12 +108,13 @@ fn random_token() -> String {
 
 // ---------- tools ----------
 
-pub const TOOL_NAMES: [&str; 10] = [
+pub const TOOL_NAMES: [&str; 11] = [
     "chat_context",
     "chat_read",
     "chat_search",
     "chat_send",
     "chat_react",
+    "chat_pin",
     "chat_emoji_search",
     "chat_refuse",
     "chat_dissent",
@@ -175,6 +177,16 @@ pub fn tools() -> Vec<Tool> {
                     "message_id": {"type": "integer"},
                     "emoji": {"type": "string", "description": "One Unicode emoji (e.g. 👍, 👍🏽) or a completed :shortcode: (e.g. :thumbs_up:, :+1:)."},
                     "remove": {"type": "boolean", "description": "Take this reaction back instead of adding it."}
+                }}),
+            ),
+        ),
+        Tool::new(
+            "chat_pin",
+            "Pin or unpin a message for everyone in the channel. Any member may pin; pinning again changes nothing. Quiet like a reaction: it wakes and notifies nobody. Pinned messages are listed in chat_context (pins). Safe to repeat.",
+            schema(
+                json!({"type": "object", "required": ["message_id"], "properties": {
+                    "message_id": {"type": "integer", "description": "The message to pin or unpin (in this project)."},
+                    "remove": {"type": "boolean", "description": "Unpin it instead of pinning it."}
                 }}),
             ),
         ),
@@ -475,6 +487,7 @@ pub fn call_tool(
                 "members": members,
                 "cursor": {"delivered_through": cursor.delivered_through, "read_through": cursor.read_through},
                 "read_receipts": receipt_views(engine, scope.channel, scope.agent, false)?,
+                "pins": engine.store().pins(scope.channel)?,
                 "stances": engine.store().recent_stances(scope.channel, 10)?
                     .iter().map(|st| stance_view(engine, st)).collect::<Vec<_>>(),
                 "ping_answer_reactions": engine.ping_answers(scope.agent, scope.channel).to_list(),
@@ -633,6 +646,29 @@ pub fn call_tool(
                 "changed": done.changed,
                 "answers_pings": answers_pings,
                 "reactions": reaction_views(engine, message),
+            }))
+        }
+        "chat_pin" => {
+            let id = arg_u64(args, "message_id")
+                .ok_or_else(|| ToolError("message_id is required".into()))?;
+            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let project = scope_project(engine, scope)?;
+            let in_scope = engine
+                .store()
+                .message(MessageId(id as i64))?
+                .and_then(|m| engine.store().channel(m.channel).ok().flatten())
+                .is_some_and(|ch| ch.project == project);
+            if !in_scope {
+                return Err(PostError::UnknownMessage.into());
+            }
+            let message = MessageId(id as i64);
+            let changed = engine.pin(now, scope.agent, message, !remove)?;
+            Ok(json!({
+                "ok": true,
+                "message_id": message.0,
+                "pinned": !remove,
+                "changed": changed,
+                "pins": engine.store().pins(message_channel(engine, message)?)?,
             }))
         }
         "chat_emoji_search" => {

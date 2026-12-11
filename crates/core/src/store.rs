@@ -2055,6 +2055,36 @@ impl Store {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         reactions_after_seq(self.project_workspace(&project)?, channel, after_message)
     }
+    /// Pins (`pinned`) or unpins `message`, recording `member` and `now` on a
+    /// new pin. Any channel member may do it. Returns whether the state
+    /// changed; repeating the same call changes and emits nothing (STRM-840).
+    pub fn set_pin(
+        &self,
+        message: MessageId,
+        channel: ChannelId,
+        member: MemberId,
+        pinned: bool,
+        now: Millis,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        set_pin(
+            self.project_workspace(&project)?,
+            message,
+            channel,
+            member,
+            pinned,
+            now,
+        )
+    }
+    /// The channel's pinned messages, newest pin first.
+    pub fn pins(&self, channel: ChannelId) -> Result<Vec<MessageId>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(Vec::new());
+        };
+        pins(self.project_workspace(&project)?, channel)
+    }
     pub fn advance_read(
         &self,
         agent: MemberId,
@@ -2512,7 +2542,8 @@ ALTER TABLE model_members ADD COLUMN wake_normal_messages INTEGER NOT NULL DEFAU
 "#,
 ];
 
-const WORKSPACE_MIGRATIONS: &[&str] = &[r#"
+const WORKSPACE_MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE channels (
     id          INTEGER PRIMARY KEY,
     project_id  TEXT NOT NULL,
@@ -2591,7 +2622,21 @@ CREATE TABLE project_settings (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (project_id, key)
 );
-"#];
+"#,
+    // Message pins (STRM-840). Anyone in a channel may pin or unpin any
+    // message there. One row per message (a pin is a property of the message,
+    // not a vote), recording the channel so a pinned list reads without a
+    // join, and who pinned it and when. Never wakes or notifies anyone.
+    r#"
+CREATE TABLE message_pins (
+    message_id  INTEGER PRIMARY KEY NOT NULL REFERENCES messages(id),
+    channel_id  INTEGER NOT NULL REFERENCES channels(id),
+    member_id   INTEGER NOT NULL,
+    pinned_at   INTEGER NOT NULL
+);
+CREATE INDEX message_pins_by_channel ON message_pins (channel_id, pinned_at);
+"#,
+];
 
 const AGENTS_MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE batches (
@@ -4705,6 +4750,46 @@ pub fn reactions_after_seq(
          ORDER BY r.created_at, r.message_id, r.member_id",
     )?;
     stmt.query_map(params![channel.0, after_seq as i64], reaction_from_row)?
+        .collect()
+}
+
+// ---------- pins ----------
+
+/// Pins or unpins a message. The insert selects through `messages` so a
+/// message from another channel can never be pinned here. The first pin wins:
+/// pinning again is a no-op, so the pinner and time stay the original ones.
+pub fn set_pin(
+    c: &Connection,
+    message: MessageId,
+    channel: ChannelId,
+    member: MemberId,
+    pinned: bool,
+    now: Millis,
+) -> Result<bool> {
+    if pinned {
+        c.execute(
+            "INSERT INTO message_pins (message_id, channel_id, member_id, pinned_at)
+             SELECT id, channel_id, ?3, ?4 FROM messages WHERE id = ?1 AND channel_id = ?2
+             ON CONFLICT(message_id) DO NOTHING",
+            params![message.0, channel.0, member.0, now as i64],
+        )
+        .map(|n| n > 0)
+    } else {
+        c.execute(
+            "DELETE FROM message_pins WHERE message_id = ?1",
+            [message.0],
+        )
+        .map(|n| n > 0)
+    }
+}
+
+/// A channel's pinned messages, newest pin first.
+pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT message_id FROM message_pins WHERE channel_id = ?1
+         ORDER BY pinned_at DESC, message_id DESC",
+    )?;
+    stmt.query_map([channel.0], |r| r.get::<_, i64>(0).map(MessageId))?
         .collect()
 }
 
