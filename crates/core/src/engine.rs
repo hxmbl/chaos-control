@@ -513,15 +513,22 @@ impl Engine {
         let presence = if let Some(red) = &rt.red {
             Some(red.clone())
         } else if busy {
-            rt.status
-                .clone()
-                .or_else(|| {
-                    rt.activity
-                        .clone()
-                        .map(|a| Arc::from(format!("working: {a}")))
-                })
-                .or_else(|| rt.note.clone())
-                .or_else(|| Some(Arc::from("working")))
+            // A note raised mid-turn (a suppressed ping, a hop limit) rides
+            // along with the working signal instead of replacing it, so the
+            // turn still reads as working and the note still changes the
+            // published presence. The prefix is derived here from the live
+            // batch, never stored, so it disappears once the turn settles.
+            let working = rt.status.clone().or_else(|| {
+                rt.activity
+                    .clone()
+                    .map(|a| Arc::from(format!("working: {a}")))
+            });
+            Some(match (working, &rt.note) {
+                (Some(w), Some(n)) => Arc::from(format!("{w} — {n}")),
+                (Some(w), None) => w,
+                (None, Some(n)) => Arc::from(format!("working: {n}")),
+                (None, None) => Arc::from("working"),
+            })
         } else if rt.retry_at.is_some() {
             Some(Arc::from(format!(
                 "retrying delivery ({} failed {})",
@@ -541,6 +548,14 @@ impl Engine {
             glow,
             presence,
         }
+    }
+
+    /// Records why an explicit ping did not wake `agent` and publishes it.
+    /// The note is stored as plain text; [`Engine::status`] adds the working
+    /// signal while a turn is in flight.
+    fn explain_suppressed(&mut self, agent: MemberId, channel: ChannelId, why: String) {
+        self.rt.entry((agent, channel)).or_default().note = Some(Arc::from(why));
+        self.publish_status(agent, channel);
     }
 
     pub(crate) fn publish_status(&mut self, agent: MemberId, channel: ChannelId) {
@@ -975,23 +990,14 @@ impl Engine {
                 .map_err(|e| PostError::Store(e.to_string()))?
             {
                 if reason.is_ping() {
-                    let busy = self
-                        .store
-                        .in_flight_batch(target.id, channel)
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    let rt = self.rt.entry((target.id, channel)).or_default();
-                    let expl = format!(
-                        "@{} pinged, but no additional wake was created because this message already triggered one",
-                        author.handle
+                    self.explain_suppressed(
+                        target.id,
+                        channel,
+                        format!(
+                            "@{} pinged, but no additional wake was created because this message already triggered one",
+                            author.handle
+                        ),
                     );
-                    rt.note = Some(Arc::from(if busy {
-                        format!("working — {expl}")
-                    } else {
-                        expl
-                    }));
-                    self.publish_status(target.id, channel);
                 }
                 log_event(
                     LogLevel::Debug,
@@ -1051,23 +1057,14 @@ impl Engine {
                         continue;
                     }
                     Damp::Paused => {
-                        let busy = self
-                            .store
-                            .in_flight_batch(target.id, channel)
-                            .ok()
-                            .flatten()
-                            .is_some();
-                        let rt = self.rt.entry((target.id, channel)).or_default();
-                        let expl = format!(
-                            "@{} hit the ping-pong limit; a human mention lifts it",
-                            author.handle
+                        self.explain_suppressed(
+                            target.id,
+                            channel,
+                            format!(
+                                "@{} hit the ping-pong limit; a human mention lifts it",
+                                author.handle
+                            ),
                         );
-                        rt.note = Some(Arc::from(if busy {
-                            format!("working — {expl}")
-                        } else {
-                            expl
-                        }));
-                        self.publish_status(target.id, channel);
                         log_event(
                             LogLevel::Debug,
                             target.id,
@@ -1133,23 +1130,14 @@ impl Engine {
                 .map_err(|e| PostError::Store(e.to_string()))?;
             if !inserted {
                 if reason.is_ping() {
-                    let busy = self
-                        .store
-                        .in_flight_batch(target.id, channel)
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    let rt = self.rt.entry((target.id, channel)).or_default();
-                    let expl = format!(
-                        "@{} pinged, but no additional wake was created because this message already triggered one",
-                        author.handle
+                    self.explain_suppressed(
+                        target.id,
+                        channel,
+                        format!(
+                            "@{} pinged, but no additional wake was created because this message already triggered one",
+                            author.handle
+                        ),
                     );
-                    rt.note = Some(Arc::from(if busy {
-                        format!("working — {expl}")
-                    } else {
-                        expl
-                    }));
-                    self.publish_status(target.id, channel);
                 }
                 log_event(
                     LogLevel::Debug,

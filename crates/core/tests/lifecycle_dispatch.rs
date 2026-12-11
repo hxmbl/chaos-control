@@ -323,3 +323,97 @@ fn paused_ping_pong_republishes_its_reason() {
     let presence = e.status(bot.id, ch.id).presence.expect("ping-pong reason");
     assert!(presence.contains("ping-pong limit"), "{presence}");
 }
+
+fn published_presence(effects: &[Effect], agent: MemberId) -> Vec<Option<Arc<str>>> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Event(ev) => match ev.as_ref() {
+                chaos_core::engine::CoreEvent::Agent(s) if s.agent == agent => {
+                    Some(s.presence.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A ping suppressed mid-turn keeps the working signal while the turn runs,
+/// and the idle agent does not keep reporting "working" once it settles.
+#[test]
+fn suppressed_ping_during_turn_does_not_stay_working_after_settle() {
+    let (mut e, hx, bot, ch) = engine();
+    let posted = e.post(1, ping(hx.id, ch, "@bot hi")).unwrap();
+    let turn = e
+        .store()
+        .in_flight_batch(bot.id, ch)
+        .unwrap()
+        .expect("turn in flight");
+    let _ = e.take_effects();
+
+    e.retrigger(2, posted.message.id).unwrap();
+    let busy = e.status(bot.id, ch).presence.expect("busy presence");
+    assert!(busy.starts_with("working:"), "keeps working signal: {busy}");
+    assert!(busy.contains("already triggered"), "explains: {busy}");
+
+    // The agent answers the ping, so settle leaves the note alone.
+    let mut reply = ping(bot.id, ch, "hello");
+    reply.reply_to = Some(posted.message.id);
+    e.post(3, reply).unwrap();
+    e.agent_event(
+        4,
+        bot.id,
+        ch,
+        AgentEvent::TurnEnded {
+            turn: turn.id,
+            outcome: TurnOutcome::Completed,
+            final_text: Arc::from(""),
+        },
+    );
+    let _ = e.take_effects();
+    assert!(e.store().in_flight_batch(bot.id, ch).unwrap().is_none());
+
+    let idle = e.status(bot.id, ch).presence.expect("idle presence");
+    assert!(
+        !idle.starts_with("working"),
+        "idle agent still working: {idle}"
+    );
+    assert!(
+        idle.contains("already triggered"),
+        "keeps explanation: {idle}"
+    );
+}
+
+/// When the target already reported activity, a suppressed ping still
+/// changes the published presence (activity kept, explanation added).
+#[test]
+fn suppressed_ping_publishes_explanation_alongside_activity() {
+    let (mut e, hx, bot, ch) = engine();
+    let posted = e.post(1, ping(hx.id, ch, "@bot hi")).unwrap();
+    e.agent_event(
+        2,
+        bot.id,
+        ch,
+        AgentEvent::Activity {
+            label: Arc::from("running tests"),
+        },
+    );
+    let _ = e.take_effects();
+
+    e.retrigger(3, posted.message.id).unwrap();
+    let published = published_presence(&e.take_effects(), bot.id);
+    let presence = published
+        .last()
+        .cloned()
+        .flatten()
+        .expect("a presence event for the suppressed ping");
+    assert!(
+        presence.starts_with("working: running tests"),
+        "keeps activity: {presence}"
+    );
+    assert!(
+        presence.contains("no additional wake was created"),
+        "explains: {presence}"
+    );
+}
