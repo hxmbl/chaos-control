@@ -1190,6 +1190,7 @@ impl Core {
             roster_ready: true,
             deferred_dispatches: Vec::new(),
             blocked_dispatches: Vec::new(),
+            revalidation_exhausted: false,
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -2454,6 +2455,9 @@ struct Actor {
     /// engine command re-checks them, so any wake (an explicit activation or
     /// a ping) releases them (STRM-850).
     blocked_dispatches: Vec<Dispatch>,
+    /// The read-retry chain for `deferred_dispatches` ran out of attempts, so
+    /// nothing will retry them until the next engine command restarts it.
+    revalidation_exhausted: bool,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2939,6 +2943,8 @@ impl Actor {
             return;
         }
         self.revalidate_dispatches(0);
+        // A wake while the roster was not ready skipped the recheck.
+        self.recheck_blocked_dispatches();
     }
 
     /// Releases held dispatches once the roster is ready.
@@ -2954,7 +2960,16 @@ impl Actor {
     /// in flight so `try_pump` cannot release it (STRM-850). A no-op unless
     /// something is parked.
     fn recheck_blocked_dispatches(&mut self) {
-        if !self.roster_ready || self.blocked_dispatches.is_empty() {
+        if !self.roster_ready {
+            return;
+        }
+        // Read retries that ran out have no retry pending; restart them so
+        // storage that has recovered releases the work (one chain at a time).
+        if self.revalidation_exhausted && !self.deferred_dispatches.is_empty() {
+            self.revalidation_exhausted = false;
+            self.revalidate_dispatches(0);
+        }
+        if self.blocked_dispatches.is_empty() {
             return;
         }
         let blocked = std::mem::take(&mut self.blocked_dispatches);
@@ -2983,6 +2998,9 @@ impl Actor {
         if !self.roster_ready {
             return;
         }
+        if attempt == 0 {
+            self.revalidation_exhausted = false;
+        }
         let deferred = std::mem::take(&mut self.deferred_dispatches);
         let mut retry = Vec::new();
         for d in deferred {
@@ -3004,10 +3022,11 @@ impl Actor {
                 chaos_log::Level::Error,
                 "chaos-core.host",
                 format!(
-                    "could not revalidate {count} held dispatch(es) after {} attempts; leaving them queued until the roster is released again or the agent wakes",
+                    "could not revalidate {count} held dispatch(es) after {} attempts; leaving them queued until the next engine command (such as a wake) or roster release",
                     attempt + 1
                 ),
             );
+            self.revalidation_exhausted = true;
             return;
         }
         let delay = revalidation_delay(attempt);

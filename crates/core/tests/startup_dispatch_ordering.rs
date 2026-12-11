@@ -234,6 +234,46 @@ async fn held_dispatch_waits_for_a_wake_when_the_agent_fell_asleep() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_while_the_roster_is_not_ready_releases_at_the_next_release() {
+    let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
+        .await
+        .unwrap();
+    let main = common::main_channel(&core).await.id;
+    core.set_roster_ready(false).await.unwrap();
+    let hx = core.human("hx", "Hx", main).await.unwrap();
+    let agent = FakeAgent::new(Script::default());
+    let probe = agent.clone();
+    let bot = core.add_agent(spec("bot", agent), main).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    core.post(hx.id, main, "@bot parked", None).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Sleeping, true)
+        .await
+        .unwrap();
+    core.set_roster_ready(true).await.unwrap();
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 1);
+
+    // Wake while the roster is held again: nothing is released yet...
+    core.set_roster_ready(false).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 1);
+    assert!(probe.observed.lock().unwrap().prompts.is_empty());
+
+    // ...and the release itself delivers it.
+    core.set_roster_ready(true).await.unwrap();
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 0);
+    let prompts = wait_for_prompt(&probe, 1).await;
+    assert!(
+        prompts.first().is_some_and(|p| p.contains("parked")),
+        "the parked dispatch is delivered at release, got {prompts:#?}"
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_dispatches_are_dropped_for_a_member_removed_from_that_project() {
     let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
         .await
