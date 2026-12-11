@@ -74,6 +74,11 @@ pub(crate) enum DispatchRefresh {
     /// The batch could not be read, so neither delivering nor dropping is
     /// safe. Keep it held and try again later.
     Retry,
+    /// The agent, or its membership in a chat this channel targets, is not
+    /// Active. A sleeping agent must not open a session for it, and dropping
+    /// it would strand a dispatched batch: keep it held until a wake releases
+    /// it.
+    Blocked,
 }
 
 /// What the UI hears from core.
@@ -1748,6 +1753,13 @@ impl Engine {
         };
         if batch.state != BatchState::Dispatched || batch.agent != d.agent {
             return DispatchRefresh::Drop;
+        }
+        // The same lifecycle gate as `try_pump`: the agent may have been put
+        // to sleep while the dispatch was held.
+        match self.dispatch_allowed_by_lifecycle(d.agent, d.channel) {
+            Ok(true) => {}
+            Ok(false) => return DispatchRefresh::Blocked,
+            Err(_) => return DispatchRefresh::Retry,
         }
         let Some(window_to) = batch.window_to else {
             return DispatchRefresh::Dispatch(d.clone());

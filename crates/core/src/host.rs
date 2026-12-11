@@ -1842,9 +1842,13 @@ impl Core {
                     e.pump(now, member, channel);
                 }
             }
-            Ok(())
+            Ok::<(), String>(())
         })
-        .await?
+        .await??;
+        if state == LifecycleState::Active {
+            self.release_held_dispatches();
+        }
+        Ok(())
     }
 
     /// Whether an agent was put to sleep by an explicit user action.
@@ -1884,9 +1888,20 @@ impl Core {
                     e.pump(now, member, channel);
                 }
             }
-            Ok(())
+            Ok::<(), String>(())
         })
-        .await?
+        .await??;
+        if state == MembershipState::Active {
+            self.release_held_dispatches();
+        }
+        Ok(())
+    }
+
+    /// Re-checks dispatches held at roster release after a wake: one held
+    /// because its agent or chat membership was asleep is in flight, so
+    /// `try_pump` cannot release it (STRM-850).
+    fn release_held_dispatches(&self) {
+        let _ = self.tx.send(Cmd::RevalidateDispatches { attempt: 0 });
     }
 
     /// Whether this chat membership was explicitly force-slept by the user.
@@ -2924,24 +2939,29 @@ impl Actor {
         }
         let deferred = std::mem::take(&mut self.deferred_dispatches);
         let mut retry = Vec::new();
+        let mut blocked = Vec::new();
         for d in deferred {
             match self.engine.refresh_dispatch(&d) {
                 DispatchRefresh::Dispatch(d) => self.dispatch(d),
                 DispatchRefresh::Drop => {}
                 DispatchRefresh::Retry => retry.push(d),
+                // Released by the next wake (see `set_agent_lifecycle` and
+                // `set_chat_membership_lifecycle`), not by the backoff.
+                DispatchRefresh::Blocked => blocked.push(d),
             }
         }
+        let count = retry.len();
         self.deferred_dispatches = retry;
-        if self.deferred_dispatches.is_empty() {
+        self.deferred_dispatches.append(&mut blocked);
+        if count == 0 {
             return;
         }
         if attempt >= REVALIDATION_MAX_ATTEMPTS {
-            let count = self.deferred_dispatches.len();
             chaos_log::log(
                 chaos_log::Level::Error,
                 "chaos-core.host",
                 format!(
-                    "could not revalidate {count} held dispatch(es) after {} attempts; leaving them queued until the roster is released again",
+                    "could not revalidate {count} held dispatch(es) after {} attempts; leaving them queued until the roster is released again or the agent wakes",
                     attempt + 1
                 ),
             );
