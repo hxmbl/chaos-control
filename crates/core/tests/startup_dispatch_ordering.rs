@@ -119,6 +119,161 @@ async fn recovered_dispatches_wait_for_the_agent_roster() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_dispatch_is_retried_when_the_batch_read_fails_at_release() {
+    let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
+        .await
+        .unwrap();
+    let main = common::main_channel(&core).await.id;
+    core.set_roster_ready(false).await.unwrap();
+    let hx = core.human("hx", "Hx", main).await.unwrap();
+    let agent = FakeAgent::new(Script::default());
+    let probe = agent.clone();
+    let bot = core.add_agent(spec("bot", agent), main).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    core.post(hx.id, main, "@bot revalidate me", None)
+        .await
+        .unwrap();
+
+    // Hide the batches table so the release-time batch read fails.
+    let project = common::project_id();
+    let hidden = project.clone();
+    core.with_engine(move |e, _| {
+        e.store_mut()
+            .project_agents_mut(&hidden)
+            .unwrap()
+            .execute_batch("ALTER TABLE batches RENAME TO batches_hidden")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    core.set_roster_ready(true).await.unwrap();
+    // Release does not wait for session opening or delivery, so keep the
+    // table hidden long enough for a wrongly released dispatch (and the first
+    // two revalidations, at 250ms and 500ms) to reach the agent.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        core.held_dispatch_count().await.unwrap(),
+        1,
+        "a dispatch whose batch cannot be read stays held"
+    );
+    assert!(
+        probe.observed.lock().unwrap().prompts.is_empty(),
+        "a dispatch whose batch cannot be read must stay held, not be delivered"
+    );
+
+    // Once reads work again, the scheduled revalidation releases it.
+    core.with_engine(move |e, _| {
+        e.store_mut()
+            .project_agents_mut(&project)
+            .unwrap()
+            .execute_batch("ALTER TABLE batches_hidden RENAME TO batches")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let prompts = wait_for_prompt(&probe, 1).await;
+    assert!(
+        prompts.iter().any(|p| p.contains("revalidate me")),
+        "the held dispatch is delivered after the read succeeds again, got {prompts:#?}"
+    );
+    assert_eq!(prompts.len(), 1, "delivered exactly once, got {prompts:#?}");
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_dispatch_waits_for_a_wake_when_the_agent_fell_asleep() {
+    let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
+        .await
+        .unwrap();
+    let main = common::main_channel(&core).await.id;
+    core.set_roster_ready(false).await.unwrap();
+    let hx = core.human("hx", "Hx", main).await.unwrap();
+    let agent = FakeAgent::new(Script::default());
+    let probe = agent.clone();
+    let bot = core.add_agent(spec("bot", agent), main).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    core.post(hx.id, main, "@bot after the nap", None)
+        .await
+        .unwrap();
+
+    // Put to sleep while the dispatch is held: release must not deliver it.
+    core.set_agent_lifecycle(bot.id, LifecycleState::Sleeping, true)
+        .await
+        .unwrap();
+    core.set_roster_ready(true).await.unwrap();
+    // The release ran in the actor before set_roster_ready replied, so the
+    // dispatch is either still held or already handed to a session.
+    assert_eq!(
+        core.held_dispatch_count().await.unwrap(),
+        1,
+        "a sleeping agent's dispatch stays held at release"
+    );
+    assert!(
+        probe.observed.lock().unwrap().prompts.is_empty(),
+        "a sleeping agent must not receive a held dispatch"
+    );
+
+    // A ping wakes the agent (engine-side, not a Core lifecycle call) and
+    // releases the held dispatch, once.
+    core.post(hx.id, main, "@bot wake up", None).await.unwrap();
+    let prompts = wait_for_prompt(&probe, 1).await;
+    // The ping's own batch follows once the held turn ends, so only the first
+    // prompt is the held one.
+    assert!(
+        prompts.first().is_some_and(|p| p.contains("after the nap")),
+        "the held dispatch is delivered first after the wake, got {prompts:#?}"
+    );
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 0);
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_while_the_roster_is_not_ready_releases_at_the_next_release() {
+    let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
+        .await
+        .unwrap();
+    let main = common::main_channel(&core).await.id;
+    core.set_roster_ready(false).await.unwrap();
+    let hx = core.human("hx", "Hx", main).await.unwrap();
+    let agent = FakeAgent::new(Script::default());
+    let probe = agent.clone();
+    let bot = core.add_agent(spec("bot", agent), main).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    core.post(hx.id, main, "@bot parked", None).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Sleeping, true)
+        .await
+        .unwrap();
+    core.set_roster_ready(true).await.unwrap();
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 1);
+
+    // Wake while the roster is held again: nothing is released yet...
+    core.set_roster_ready(false).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 1);
+    assert!(probe.observed.lock().unwrap().prompts.is_empty());
+
+    // ...and the release itself delivers it.
+    core.set_roster_ready(true).await.unwrap();
+    assert_eq!(core.held_dispatch_count().await.unwrap(), 0);
+    let prompts = wait_for_prompt(&probe, 1).await;
+    assert!(
+        prompts.first().is_some_and(|p| p.contains("parked")),
+        "the parked dispatch is delivered at release, got {prompts:#?}"
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_dispatches_are_dropped_for_a_member_removed_from_that_project() {
     let (core, _events) = Core::start(HostConfig::default(), ManualClock::new(common::T0))
         .await
