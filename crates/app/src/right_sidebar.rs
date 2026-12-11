@@ -524,11 +524,19 @@ impl Render for RightSidebar {
                                 .max_h(px(MENTION_ROW * 3.))
                                 .overflow_y_scroll()
                                 .children(pending.into_iter().enumerate().map(|(i, row)| {
+                                    let channel = if row.channel.starts_with('#')
+                                        || row.channel.starts_with("channel ")
+                                    {
+                                        row.channel.to_string()
+                                    } else {
+                                        format!("#{}", row.channel)
+                                    };
                                     let tip = format!(
-                                        "{} asked to {} in {}{}",
+                                        "{} asked to {} in {} / {}{}",
                                         row.agent,
                                         row.action,
-                                        row.channel,
+                                        row.project,
+                                        channel,
                                         if row.detail.is_empty() {
                                             String::new()
                                         } else {
