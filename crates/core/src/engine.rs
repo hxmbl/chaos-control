@@ -975,11 +975,22 @@ impl Engine {
                 .map_err(|e| PostError::Store(e.to_string()))?
             {
                 if reason.is_ping() {
+                    let busy = self
+                        .store
+                        .in_flight_batch(target.id, channel)
+                        .ok()
+                        .flatten()
+                        .is_some();
                     let rt = self.rt.entry((target.id, channel)).or_default();
-                    rt.note = Some(Arc::from(format!(
+                    let expl = format!(
                         "@{} pinged, but no additional wake was created because this message already triggered one",
                         author.handle
-                    )));
+                    );
+                    rt.note = Some(Arc::from(if busy {
+                        format!("working — {expl}")
+                    } else {
+                        expl
+                    }));
                     self.publish_status(target.id, channel);
                 }
                 log_event(
@@ -1040,11 +1051,22 @@ impl Engine {
                         continue;
                     }
                     Damp::Paused => {
+                        let busy = self
+                            .store
+                            .in_flight_batch(target.id, channel)
+                            .ok()
+                            .flatten()
+                            .is_some();
                         let rt = self.rt.entry((target.id, channel)).or_default();
-                        rt.note = Some(Arc::from(format!(
+                        let expl = format!(
                             "@{} hit the ping-pong limit; a human mention lifts it",
                             author.handle
-                        )));
+                        );
+                        rt.note = Some(Arc::from(if busy {
+                            format!("working — {expl}")
+                        } else {
+                            expl
+                        }));
                         self.publish_status(target.id, channel);
                         log_event(
                             LogLevel::Debug,
@@ -1111,11 +1133,22 @@ impl Engine {
                 .map_err(|e| PostError::Store(e.to_string()))?;
             if !inserted {
                 if reason.is_ping() {
+                    let busy = self
+                        .store
+                        .in_flight_batch(target.id, channel)
+                        .ok()
+                        .flatten()
+                        .is_some();
                     let rt = self.rt.entry((target.id, channel)).or_default();
-                    rt.note = Some(Arc::from(format!(
+                    let expl = format!(
                         "@{} pinged, but no additional wake was created because this message already triggered one",
                         author.handle
-                    )));
+                    );
+                    rt.note = Some(Arc::from(if busy {
+                        format!("working — {expl}")
+                    } else {
+                        expl
+                    }));
                     self.publish_status(target.id, channel);
                 }
                 log_event(
