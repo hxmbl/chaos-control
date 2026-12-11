@@ -2821,6 +2821,18 @@ impl Actor {
                 reply,
             } => {
                 let session = match self.slots.get(&(agent, channel)) {
+                    // The session is on an adapter a startup registration
+                    // replaced and closes at the next dispatch, so an
+                    // instruction there would not reach the session that
+                    // resumes the work. Say so rather than claim delivery
+                    // (STRM-857).
+                    Some(Slot { retire: true, .. }) => {
+                        let _ = reply.send(Err(
+                            "session is being replaced (its agent's adapter changed during startup)"
+                                .to_string(),
+                        ));
+                        return;
+                    }
                     Some(Slot {
                         state: SlotState::Ready { session, .. },
                         ..

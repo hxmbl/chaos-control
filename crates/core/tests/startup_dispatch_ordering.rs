@@ -500,3 +500,51 @@ async fn startup_session_on_a_replaced_adapter_is_replaced_at_the_next_turn() {
     core.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Stop and check chat doesn't hand its instruction to a session that is
+/// about to be replaced: the replacement would resume the work without it.
+/// It reports the instruction as not delivered instead (STRM-857).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_and_check_skips_a_session_on_a_replaced_adapter() {
+    let dir = temp_db("rebind-instruction");
+    let provisional = FakeAgent::new(Script::default());
+    let provisional_probe = provisional.clone();
+    let (core, room) = fresh_start(&dir, adapter("bot", provisional)).await;
+    core.post(room.hx, room.main, "@bot first turn", None)
+        .await
+        .unwrap();
+    wait_for_prompt(&provisional_probe, 1).await;
+    let replacement = FakeAgent::new(Script::default());
+    core.add_agent(spec("bot", replacement), room.main)
+        .await
+        .unwrap();
+
+    let outcome = core
+        .stop_and_check_chat(room.bot, chaos_core::lifecycle::LifecycleScope::Global)
+        .await
+        .unwrap();
+    assert!(
+        outcome.instructed.is_empty(),
+        "no instruction is claimed for a session being replaced, got {outcome:?}"
+    );
+    let refresh = core
+        .context_refresh(room.bot, room.main)
+        .await
+        .unwrap()
+        .expect("the refresh is recorded");
+    assert!(!refresh.instruction_delivered);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !provisional_probe
+            .observed
+            .lock()
+            .unwrap()
+            .prompts
+            .iter()
+            .any(|p| p.contains("runtime instruction")),
+        "the replaced session never gets the instruction"
+    );
+    core.roster_ready().await.unwrap();
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
