@@ -124,6 +124,208 @@ async fn restart(dir: &Path) -> Core {
     restarted
 }
 
+/// An adapter whose sessions never finish opening, standing in for a
+/// provisional registration that is replaced while its session is opening.
+struct NeverOpens {
+    opens: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl chaos_core::adapter::AgentAdapter for NeverOpens {
+    fn describe(&self) -> String {
+        "never opens".into()
+    }
+
+    fn probe(&self) -> futures::future::BoxFuture<'_, chaos_core::adapter::Probe> {
+        Box::pin(async { chaos_core::adapter::Probe::Plausible })
+    }
+
+    fn open(
+        &self,
+        _req: chaos_core::adapter::OpenSession,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<Arc<dyn chaos_core::adapter::AgentSession>, chaos_core::adapter::AgentError>,
+    > {
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(futures::future::pending())
+    }
+}
+
+/// Starts a fresh core (still in its startup window: nobody has called
+/// `roster_ready`) with `hx` and `bot` registered on `first`.
+async fn fresh_start(
+    dir: &Path,
+    first: Arc<dyn chaos_core::adapter::AgentAdapter>,
+) -> (Core, Room) {
+    let (core, _events) = Core::start(config(dir), ManualClock::new(common::T0))
+        .await
+        .unwrap();
+    let main = common::main_channel(&core).await.id;
+    let hx = core.human("hx", "Hx", main).await.unwrap();
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                adapter: first,
+                ..spec("bot", FakeAgent::new(Script::default()))
+            },
+            main,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    (
+        core,
+        Room {
+            main,
+            hx: hx.id,
+            bot: bot.id,
+        },
+    )
+}
+
+/// New work in the startup window opens a session on the agent registered
+/// so far. When a later registration replaces that adapter while the session
+/// is still opening, the turn moves to the new adapter (STRM-857).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_work_opening_on_a_replaced_adapter_moves_to_the_new_one() {
+    let dir = temp_db("rebind-opening");
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (core, room) = fresh_start(
+        &dir,
+        Arc::new(NeverOpens {
+            opens: opens.clone(),
+        }),
+    )
+    .await;
+    core.post(room.hx, room.main, "@bot during startup", None)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while opens.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "no session opened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let agent = FakeAgent::new(Script::default());
+    let probe = agent.clone();
+    core.add_agent(spec("bot", agent), room.main).await.unwrap();
+    let prompts = wait_for_prompt(&probe, 1).await;
+    assert!(
+        prompts.iter().any(|p| p.contains("during startup")),
+        "the turn opens on the adapter that replaced the provisional one, got {prompts:#?}"
+    );
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+    core.roster_ready().await.unwrap();
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session already open on the provisional adapter keeps the turn it is
+/// running, but the agent's next turn opens on the adapter that replaced it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_session_on_a_replaced_adapter_is_replaced_at_the_next_turn() {
+    let dir = temp_db("rebind-open");
+    // The first turn waits on a gate, so it is still running when the adapter
+    // is replaced and the second turn is queued behind it.
+    let provisional = FakeAgent::new(Script {
+        turns: vec![Turn {
+            steps: vec![Step::Gate("first".into())],
+            stop: None,
+        }],
+        ..Script::default()
+    });
+    let provisional_probe = provisional.clone();
+    let (core, room) = fresh_start(&dir, adapter("bot", provisional)).await;
+    core.post(room.hx, room.main, "@bot first turn", None)
+        .await
+        .unwrap();
+    let prompts = wait_for_prompt(&provisional_probe, 1).await;
+    assert!(
+        prompts.iter().any(|p| p.contains("first turn")),
+        "the first turn runs on the adapter registered so far, got {prompts:#?}"
+    );
+
+    let agent = FakeAgent::new(Script::default());
+    let probe = agent.clone();
+    core.add_agent(spec("bot", agent), room.main).await.unwrap();
+    core.post(room.hx, room.main, "@bot second turn", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        probe.observed.lock().unwrap().prompts.is_empty(),
+        "the second turn waits for the first, which keeps running"
+    );
+    assert_in_flight(&core, room.bot, room.main).await;
+
+    // The first turn finishes on its own session; only then does the next
+    // turn go out, on the replacing adapter.
+    provisional_probe.gates.open("first");
+    let prompts = wait_for_prompt(&probe, 1).await;
+    assert!(
+        prompts.iter().any(|p| p.contains("second turn")),
+        "the next turn opens on the replacing adapter, got {prompts:#?}"
+    );
+    assert_eq!(
+        provisional_probe.observed.lock().unwrap().prompts.len(),
+        1,
+        "the replaced adapter's session gets no further turns"
+    );
+    core.roster_ready().await.unwrap();
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stop and check chat doesn't hand its instruction to a session that is
+/// about to be replaced: the replacement would resume the work without it.
+/// It reports the instruction as not delivered instead (STRM-857).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_and_check_skips_a_session_on_a_replaced_adapter() {
+    let dir = temp_db("rebind-instruction");
+    let provisional = FakeAgent::new(Script::default());
+    let provisional_probe = provisional.clone();
+    let (core, room) = fresh_start(&dir, adapter("bot", provisional)).await;
+    core.post(room.hx, room.main, "@bot first turn", None)
+        .await
+        .unwrap();
+    wait_for_prompt(&provisional_probe, 1).await;
+    let replacement = FakeAgent::new(Script::default());
+    core.add_agent(spec("bot", replacement), room.main)
+        .await
+        .unwrap();
+
+    let outcome = core
+        .stop_and_check_chat(room.bot, chaos_core::lifecycle::LifecycleScope::Global)
+        .await
+        .unwrap();
+    assert!(
+        outcome.instructed.is_empty(),
+        "no instruction is claimed for a session being replaced, got {outcome:?}"
+    );
+    let refresh = core
+        .context_refresh(room.bot, room.main)
+        .await
+        .unwrap()
+        .expect("the refresh is recorded");
+    assert!(!refresh.instruction_delivered);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !provisional_probe
+            .observed
+            .lock()
+            .unwrap()
+            .prompts
+            .iter()
+            .any(|p| p.contains("runtime instruction")),
+        "the replaced session never gets the instruction"
+    );
+    core.roster_ready().await.unwrap();
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovered_dispatches_wait_for_the_agent_roster() {
     let dir = temp_db("roster");
@@ -362,207 +564,5 @@ async fn held_dispatches_are_dropped_for_a_member_removed_from_that_project() {
         "held work is not replayed to a member removed from that project, got {prompts:#?}"
     );
     restarted.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// An adapter whose sessions never finish opening, standing in for a
-/// provisional registration that is replaced while its session is opening.
-struct NeverOpens {
-    opens: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl chaos_core::adapter::AgentAdapter for NeverOpens {
-    fn describe(&self) -> String {
-        "never opens".into()
-    }
-
-    fn probe(&self) -> futures::future::BoxFuture<'_, chaos_core::adapter::Probe> {
-        Box::pin(async { chaos_core::adapter::Probe::Plausible })
-    }
-
-    fn open(
-        &self,
-        _req: chaos_core::adapter::OpenSession,
-    ) -> futures::future::BoxFuture<
-        '_,
-        Result<Arc<dyn chaos_core::adapter::AgentSession>, chaos_core::adapter::AgentError>,
-    > {
-        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(futures::future::pending())
-    }
-}
-
-/// Starts a fresh core (still in its startup window: nobody has called
-/// `roster_ready`) with `hx` and `bot` registered on `first`.
-async fn fresh_start(
-    dir: &Path,
-    first: Arc<dyn chaos_core::adapter::AgentAdapter>,
-) -> (Core, Room) {
-    let (core, _events) = Core::start(config(dir), ManualClock::new(common::T0))
-        .await
-        .unwrap();
-    let main = common::main_channel(&core).await.id;
-    let hx = core.human("hx", "Hx", main).await.unwrap();
-    let bot = core
-        .add_agent(
-            AgentSpec {
-                adapter: first,
-                ..spec("bot", FakeAgent::new(Script::default()))
-            },
-            main,
-        )
-        .await
-        .unwrap();
-    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
-        .await
-        .unwrap();
-    (
-        core,
-        Room {
-            main,
-            hx: hx.id,
-            bot: bot.id,
-        },
-    )
-}
-
-/// New work in the startup window opens a session on the agent registered
-/// so far. When a later registration replaces that adapter while the session
-/// is still opening, the turn moves to the new adapter (STRM-857).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_work_opening_on_a_replaced_adapter_moves_to_the_new_one() {
-    let dir = temp_db("rebind-opening");
-    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (core, room) = fresh_start(
-        &dir,
-        Arc::new(NeverOpens {
-            opens: opens.clone(),
-        }),
-    )
-    .await;
-    core.post(room.hx, room.main, "@bot during startup", None)
-        .await
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while opens.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        assert!(tokio::time::Instant::now() < deadline, "no session opened");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let agent = FakeAgent::new(Script::default());
-    let probe = agent.clone();
-    core.add_agent(spec("bot", agent), room.main).await.unwrap();
-    let prompts = wait_for_prompt(&probe, 1).await;
-    assert!(
-        prompts.iter().any(|p| p.contains("during startup")),
-        "the turn opens on the adapter that replaced the provisional one, got {prompts:#?}"
-    );
-    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
-    core.roster_ready().await.unwrap();
-    core.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A session already open on the provisional adapter keeps the turn it is
-/// running, but the agent's next turn opens on the adapter that replaced it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_session_on_a_replaced_adapter_is_replaced_at_the_next_turn() {
-    let dir = temp_db("rebind-open");
-    // The first turn waits on a gate, so it is still running when the adapter
-    // is replaced and the second turn is queued behind it.
-    let provisional = FakeAgent::new(Script {
-        turns: vec![Turn {
-            steps: vec![Step::Gate("first".into())],
-            stop: None,
-        }],
-        ..Script::default()
-    });
-    let provisional_probe = provisional.clone();
-    let (core, room) = fresh_start(&dir, adapter("bot", provisional)).await;
-    core.post(room.hx, room.main, "@bot first turn", None)
-        .await
-        .unwrap();
-    let prompts = wait_for_prompt(&provisional_probe, 1).await;
-    assert!(
-        prompts.iter().any(|p| p.contains("first turn")),
-        "the first turn runs on the adapter registered so far, got {prompts:#?}"
-    );
-
-    let agent = FakeAgent::new(Script::default());
-    let probe = agent.clone();
-    core.add_agent(spec("bot", agent), room.main).await.unwrap();
-    core.post(room.hx, room.main, "@bot second turn", None)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        probe.observed.lock().unwrap().prompts.is_empty(),
-        "the second turn waits for the first, which keeps running"
-    );
-    assert_in_flight(&core, room.bot, room.main).await;
-
-    // The first turn finishes on its own session; only then does the next
-    // turn go out, on the replacing adapter.
-    provisional_probe.gates.open("first");
-    let prompts = wait_for_prompt(&probe, 1).await;
-    assert!(
-        prompts.iter().any(|p| p.contains("second turn")),
-        "the next turn opens on the replacing adapter, got {prompts:#?}"
-    );
-    assert_eq!(
-        provisional_probe.observed.lock().unwrap().prompts.len(),
-        1,
-        "the replaced adapter's session gets no further turns"
-    );
-    core.roster_ready().await.unwrap();
-    core.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Stop and check chat doesn't hand its instruction to a session that is
-/// about to be replaced: the replacement would resume the work without it.
-/// It reports the instruction as not delivered instead (STRM-857).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_and_check_skips_a_session_on_a_replaced_adapter() {
-    let dir = temp_db("rebind-instruction");
-    let provisional = FakeAgent::new(Script::default());
-    let provisional_probe = provisional.clone();
-    let (core, room) = fresh_start(&dir, adapter("bot", provisional)).await;
-    core.post(room.hx, room.main, "@bot first turn", None)
-        .await
-        .unwrap();
-    wait_for_prompt(&provisional_probe, 1).await;
-    let replacement = FakeAgent::new(Script::default());
-    core.add_agent(spec("bot", replacement), room.main)
-        .await
-        .unwrap();
-
-    let outcome = core
-        .stop_and_check_chat(room.bot, chaos_core::lifecycle::LifecycleScope::Global)
-        .await
-        .unwrap();
-    assert!(
-        outcome.instructed.is_empty(),
-        "no instruction is claimed for a session being replaced, got {outcome:?}"
-    );
-    let refresh = core
-        .context_refresh(room.bot, room.main)
-        .await
-        .unwrap()
-        .expect("the refresh is recorded");
-    assert!(!refresh.instruction_delivered);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        !provisional_probe
-            .observed
-            .lock()
-            .unwrap()
-            .prompts
-            .iter()
-            .any(|p| p.contains("runtime instruction")),
-        "the replaced session never gets the instruction"
-    );
-    core.roster_ready().await.unwrap();
-    core.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
