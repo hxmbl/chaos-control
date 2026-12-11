@@ -828,11 +828,12 @@ impl Render for RightSidebar {
                                                 .when_some(presence, |row, p| {
                                                     row.child(
                                                         div()
-                                                            .flex_none()
+                                                            .max_w(px(128.))
+                                                            .ellipsis()
                                                             .type_style(text::SMALL)
                                                             .text_color(t.ink_soft)
-                                                            .child(SharedString::from(format!(
-                                                                "· {p}"
+                                                            .child(truncated(SharedString::from(
+                                                                format!("· {p}"),
                                                             ))),
                                                     )
                                                 }),
