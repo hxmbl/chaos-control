@@ -100,13 +100,14 @@ impl ApprovalNotice {
 const MAX_APPROVAL_NOTICES: usize = 8;
 
 /// A pending permission request as the right sidebar shows it: what was asked
-/// for, which agent asked, and what it affects (the channel). The full choices
-/// stay in the pane; this row exists so a request is hard to miss at a glance.
+/// for, which agent asked, and what it affects (project/channel). The full
+/// choices stay in the pane; this row exists so a request is hard to miss.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingApprovalRow {
     pub id: Arc<str>,
     pub agent: Arc<str>,
     pub action: Arc<str>,
+    pub project: Arc<str>,
     pub channel: Arc<str>,
     pub detail: Arc<str>,
 }
@@ -117,6 +118,7 @@ pub struct PendingApprovalRow {
 fn pending_approval_row(
     request: &ApprovalRequest,
     agent: Arc<str>,
+    project: Arc<str>,
     channel: Arc<str>,
 ) -> PendingApprovalRow {
     let detail = request
@@ -136,6 +138,7 @@ fn pending_approval_row(
         id: request.cc_request_id.as_str().into(),
         agent,
         action: request.operation.action.clone(),
+        project,
         channel,
         detail,
     }
@@ -811,6 +814,21 @@ impl ChatStore {
         &self.approval_notices
     }
 
+    fn approval_source(&self, channel: ct::ChannelId) -> (Arc<str>, Arc<str>) {
+        let Some(attached) = &self.core else {
+            return (Arc::from("Unknown project"), Arc::from("unknown channel"));
+        };
+        if let Some(open) = &attached.link.open
+            && let Some(ch) = open.channels.iter().find(|c| c.id == channel)
+        {
+            return (open.project.name.clone(), ch.name.clone());
+        }
+        (
+            Arc::from("Another project"),
+            Arc::from(format!("channel {}", channel.0)),
+        )
+    }
+
     /// Pending permission requests, oldest first, for the right sidebar's
     /// at-a-glance surface (STRM-757).
     pub fn pending_approval_rows(&self) -> Vec<PendingApprovalRow> {
@@ -827,17 +845,8 @@ impl ChatStore {
                     .iter()
                     .find(|agent| agent.member == request.agent)
                     .map_or_else(|| Arc::from("Agent"), |agent| agent.name.clone());
-                let channel = attached
-                    .link
-                    .open
-                    .as_ref()
-                    .and_then(|open| {
-                        open.channels
-                            .iter()
-                            .find(|channel| channel.id == request.channel)
-                    })
-                    .map_or_else(|| Arc::from("this channel"), |channel| channel.name.clone());
-                pending_approval_row(request, agent, channel)
+                let (project, channel) = self.approval_source(request.channel);
+                pending_approval_row(request, agent, project, channel)
             })
             .collect()
     }
@@ -3012,10 +3021,13 @@ impl ChatStore {
                 })
                 .collect(),
         };
+        let (project, channel) = self.approval_source(request.channel);
         Some(PaneContent::Approval(ApprovalQuestion {
             id: Arc::from(request.cc_request_id.as_str()),
             agent,
             action: request.operation.action.clone(),
+            project,
+            channel,
             summary: request.operation.summary.clone(),
             arguments: request
                 .operation
@@ -5652,10 +5664,16 @@ mod apply_core_event_tests {
             requested_at: 1,
             context: None,
         };
-        let row = pending_approval_row(&request, Arc::from("Hy4"), Arc::from("main"));
+        let row = pending_approval_row(
+            &request,
+            Arc::from("Hy4"),
+            Arc::from("Chaos Control"),
+            Arc::from("main"),
+        );
         assert_eq!(&*row.id, "req-1");
         assert_eq!(&*row.agent, "Hy4");
         assert_eq!(&*row.action, "shell");
+        assert_eq!(&*row.project, "Chaos Control");
         assert_eq!(&*row.channel, "main");
         assert_eq!(
             &*row.detail, "delete ./build",
@@ -5664,7 +5682,12 @@ mod apply_core_event_tests {
 
         let mut without_summary = request.clone();
         without_summary.operation.summary = None;
-        let row = pending_approval_row(&without_summary, Arc::from("Hy4"), Arc::from("main"));
+        let row = pending_approval_row(
+            &without_summary,
+            Arc::from("Hy4"),
+            Arc::from("Chaos Control"),
+            Arc::from("main"),
+        );
         assert_eq!(&*row.detail, "Bash", "tool name is the next honest detail");
     }
 

@@ -1064,6 +1064,12 @@ fn identity_text(q: &model::ProjectQuestion) -> String {
 
 fn approval_text(q: &model::ApprovalQuestion) -> String {
     let mut text = format!("{} requests permission for {}.", q.agent, q.action);
+    let channel = if q.channel.starts_with('#') || q.channel.starts_with("channel ") {
+        q.channel.to_string()
+    } else {
+        format!("#{}", q.channel)
+    };
+    text.push_str(&format!("\n\nSource: {} / {}", q.project, channel));
     if let Some(summary) = &q.summary {
         text.push_str(&format!("\n\nRequested operation: {summary}"));
     }
