@@ -100,13 +100,14 @@ impl ApprovalNotice {
 const MAX_APPROVAL_NOTICES: usize = 8;
 
 /// A pending permission request as the right sidebar shows it: what was asked
-/// for, which agent asked, and what it affects (the channel). The full choices
-/// stay in the pane; this row exists so a request is hard to miss at a glance.
+/// for, which agent asked, and what it affects (project/channel). The full
+/// choices stay in the pane; this row exists so a request is hard to miss.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingApprovalRow {
     pub id: Arc<str>,
     pub agent: Arc<str>,
     pub action: Arc<str>,
+    pub project: Arc<str>,
     pub channel: Arc<str>,
     pub detail: Arc<str>,
 }
@@ -117,6 +118,7 @@ pub struct PendingApprovalRow {
 fn pending_approval_row(
     request: &ApprovalRequest,
     agent: Arc<str>,
+    project: Arc<str>,
     channel: Arc<str>,
 ) -> PendingApprovalRow {
     let detail = request
@@ -136,6 +138,7 @@ fn pending_approval_row(
         id: request.cc_request_id.as_str().into(),
         agent,
         action: request.operation.action.clone(),
+        project,
         channel,
         detail,
     }
@@ -811,6 +814,21 @@ impl ChatStore {
         &self.approval_notices
     }
 
+    fn approval_source(&self, channel: ct::ChannelId) -> (Arc<str>, Arc<str>) {
+        let Some(attached) = &self.core else {
+            return (Arc::from("Unknown project"), Arc::from("unknown channel"));
+        };
+        if let Some(open) = &attached.link.open
+            && let Some(ch) = open.channels.iter().find(|c| c.id == channel)
+        {
+            return (open.project.name.clone(), ch.name.clone());
+        }
+        (
+            Arc::from("Another project"),
+            Arc::from(format!("channel {}", channel.0)),
+        )
+    }
+
     /// Pending permission requests, oldest first, for the right sidebar's
     /// at-a-glance surface (STRM-757).
     pub fn pending_approval_rows(&self) -> Vec<PendingApprovalRow> {
@@ -827,17 +845,8 @@ impl ChatStore {
                     .iter()
                     .find(|agent| agent.member == request.agent)
                     .map_or_else(|| Arc::from("Agent"), |agent| agent.name.clone());
-                let channel = attached
-                    .link
-                    .open
-                    .as_ref()
-                    .and_then(|open| {
-                        open.channels
-                            .iter()
-                            .find(|channel| channel.id == request.channel)
-                    })
-                    .map_or_else(|| Arc::from("this channel"), |channel| channel.name.clone());
-                pending_approval_row(request, agent, channel)
+                let (project, channel) = self.approval_source(request.channel);
+                pending_approval_row(request, agent, project, channel)
             })
             .collect()
     }
@@ -1315,6 +1324,21 @@ impl ChatStore {
         .detach();
     }
 
+    /// App channels in the open project with at least one agent working a turn
+    /// right now, for the sidebar's working indicator (STRM-760). Channel ids
+    /// repeat across projects, so only the open project's channels are mapped.
+    pub fn working_channels(&self) -> HashSet<Id> {
+        let Some(attached) = &self.core else {
+            return HashSet::new();
+        };
+        let Some(open) = &attached.link.open else {
+            return HashSet::new();
+        };
+        let open_ids: Vec<ct::ChannelId> = open.channels.iter().map(|c| c.id).collect();
+        let members: Vec<ct::MemberId> = attached.link.agents.iter().map(|a| a.member).collect();
+        working_channel_ids(attached.agent_statuses.values(), &open_ids, &members)
+    }
+
     /// Agents actively working in `channel`, as `(display name, verb)` pairs in
     /// a stable order. Derived from authoritative per-agent/per-channel core
     /// status (an in-flight turn reported as Active with a "working" presence).
@@ -1330,11 +1354,7 @@ impl ChatStore {
             .agent_statuses
             .values()
             .filter(|s| s.channel == main && s.glow == ct::Glow::Active)
-            .filter(|s| {
-                s.presence
-                    .as_deref()
-                    .is_some_and(|p| p == "working" || p.starts_with("working:"))
-            })
+            .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
             .filter_map(|s| {
                 let name = attached
                     .link
@@ -1498,9 +1518,11 @@ impl ChatStore {
             .unwrap_or_else(|| Arc::from("Someone"))
     }
 
-    /// The human at this keyboard has seen #main up to its newest message
-    /// while it is the selected channel. Core ignores a cursor that would not
-    /// move, so repeating this is cheap.
+    /// The human at this keyboard has seen #main up to the newest message
+    /// this view has actually applied while it is the selected channel. Acking
+    /// the channel head here would advance past messages that arrived in core
+    /// but have not reached the view yet; the cursor can't move back. Core
+    /// ignores a cursor that would not move, so repeating this is cheap.
     fn mark_main_read(&mut self, cx: &mut Context<Self>) {
         let Some(attached) = &self.core else {
             return;
@@ -1508,12 +1530,13 @@ impl ChatStore {
         if attached.channel != self.selected || attached.by_seq.is_empty() {
             return;
         }
+        let through = attached.by_seq.keys().next_back().copied();
         let core = attached.link.core.clone();
         let (Some(human), Some(main)) = (attached.link.human, attached.link.main()) else {
             return;
         };
         cx.spawn(async move |_, _| {
-            if let Err(e) = core.mark_read(human, main, None).await {
+            if let Err(e) = core.mark_read(human, main, through).await {
                 crate::debug::log(
                     crate::debug::Level::Error,
                     "store",
@@ -2369,15 +2392,16 @@ impl ChatStore {
         }
     }
 
-    /// Loads current agent statuses from core for the new project's main channel
-    /// after a project swap (STRM-811). Without this, agents that are working in
-    /// the new project incorrectly appear as Sleeping because agent_statuses
-    /// is cleared during the swap.
+    /// Loads current agent statuses from core for every channel in the new
+    /// project after a project swap (STRM-811). Without this, agents that are
+    /// working in the new project incorrectly appear as Sleeping because
+    /// agent_statuses is cleared during the swap. Every channel is polled so the
+    /// sidebar's per-chat working indicator is right immediately (STRM-760).
     fn load_agent_statuses_for(
         &mut self,
         generation: u64,
         project: ct::ProjectId,
-        main_channel: ct::ChannelId,
+        channels: Vec<ct::ChannelId>,
         cx: &mut Context<Self>,
     ) {
         let Some(attached) = &self.core else {
@@ -2388,8 +2412,10 @@ impl ChatStore {
         cx.spawn(async move |this, cx| {
             let mut statuses = HashMap::new();
             for agent in agents {
-                if let Ok(status) = core.status(agent, main_channel).await {
-                    statuses.insert((agent, main_channel), status);
+                for channel in &channels {
+                    if let Ok(status) = core.status(agent, *channel).await {
+                        statuses.insert((agent, *channel), status);
+                    }
                 }
             }
             this.update(cx, |store, cx| {
@@ -3009,10 +3035,13 @@ impl ChatStore {
                 })
                 .collect(),
         };
+        let (project, channel) = self.approval_source(request.channel);
         Some(PaneContent::Approval(ApprovalQuestion {
             id: Arc::from(request.cc_request_id.as_str()),
             agent,
             action: request.operation.action.clone(),
+            project,
+            channel,
             summary: request.operation.summary.clone(),
             arguments: request
                 .operation
@@ -3317,12 +3346,13 @@ impl ChatStore {
         self.workspace.mentions.clear();
         let main = open.main.id;
         let project_id = open.project.id.clone();
+        let channels: Vec<ct::ChannelId> = open.channels.iter().map(|c| c.id).collect();
         attached.link.open = Some(open);
         self.core = Some(attached);
         self.load_ping_answers_for(generation, project_id.clone(), cx);
         self.load_nicknames_for(generation, project_id.clone(), cx);
         self.load_former_project_agents_for(generation, project_id.clone(), cx);
-        self.load_agent_statuses_for(generation, project_id.clone(), main, cx);
+        self.load_agent_statuses_for(generation, project_id.clone(), channels, cx);
         self.restore_last_selected_channel(&project_id.to_string(), cx);
         self.persist_recents(None);
         self.refresh_chats(cx);
@@ -3756,6 +3786,32 @@ fn core_channel(channel: Id) -> Option<ct::ChannelId> {
     Some(ct::ChannelId(i64::from(
         channel.0.checked_sub(CORE_CHANNEL_BASE)?,
     )))
+}
+
+/// True when an agent's presence means a turn is in flight (`working` or the
+/// activity form `working: <label>`), as opposed to idle, retrying or red.
+fn is_working_presence(presence: &str) -> bool {
+    presence == "working" || presence.starts_with("working:")
+}
+
+/// App channels in `open` where at least one status is an Active agent whose
+/// presence says it is working a turn. Statuses from other projects can share
+/// channel numbers, so `open` filters them out (STRM-760). Only `members`
+/// (the agents still attached) count: a removed agent keeps its last cached
+/// status, and core sends no clearing status after the removal.
+fn working_channel_ids<'a>(
+    statuses: impl IntoIterator<Item = &'a chaos_core::engine::AgentStatus>,
+    open: &[ct::ChannelId],
+    members: &[ct::MemberId],
+) -> HashSet<Id> {
+    statuses
+        .into_iter()
+        .filter(|s| members.contains(&s.agent))
+        .filter(|s| s.glow == ct::Glow::Active)
+        .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
+        .filter(|s| open.contains(&s.channel))
+        .map(|s| channel_id(s.channel))
+        .collect()
 }
 
 fn core_member(agent: Id) -> Option<ct::MemberId> {
@@ -5369,6 +5425,47 @@ mod apply_core_event_tests {
     }
 
     #[test]
+    fn working_channels_are_active_working_channels_of_the_open_project() {
+        let status =
+            |agent: i64, channel: i64, glow: ct::Glow, presence: Option<&str>| AgentStatus {
+                agent: ct::MemberId(agent),
+                channel: ct::ChannelId(channel),
+                glow,
+                presence: presence.map(Arc::from),
+            };
+        // Each negative case has a channel of its own, so dropping any one
+        // filter puts that channel in the result.
+        let open: Vec<ct::ChannelId> = (4..=9).map(ct::ChannelId).collect();
+        let members: Vec<ct::MemberId> = (5..=10).map(ct::MemberId).collect();
+        let statuses = [
+            status(5, 4, ct::Glow::Active, Some("working")),
+            // Active without a working presence is busy-but-idle/retrying, not
+            // a turn in flight.
+            status(
+                6,
+                5,
+                ct::Glow::Active,
+                Some("retrying delivery (2 failed 1m ago)"),
+            ),
+            status(7, 6, ct::Glow::Active, Some("working: running tests")),
+            // Not working, whatever the presence says.
+            status(8, 7, ct::Glow::Sleeping, Some("working")),
+            // No presence at all.
+            status(10, 8, ct::Glow::Active, None),
+            // Another project's channel number (ids repeat per project).
+            status(9, 1, ct::Glow::Active, Some("working")),
+            // A removed agent's last cached status.
+            status(11, 9, ct::Glow::Active, Some("working")),
+        ];
+
+        let ids = working_channel_ids(statuses.iter(), &open, &members);
+        let expected: HashSet<Id> = [channel_id(ct::ChannelId(4)), channel_id(ct::ChannelId(6))]
+            .into_iter()
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
     fn unresponsive_status_beats_a_healthy_channel_regardless_of_order() {
         let agent = ct::MemberId(5);
         let main = ct::ChannelId(1);
@@ -5649,10 +5746,16 @@ mod apply_core_event_tests {
             requested_at: 1,
             context: None,
         };
-        let row = pending_approval_row(&request, Arc::from("Hy4"), Arc::from("main"));
+        let row = pending_approval_row(
+            &request,
+            Arc::from("Hy4"),
+            Arc::from("Chaos Control"),
+            Arc::from("main"),
+        );
         assert_eq!(&*row.id, "req-1");
         assert_eq!(&*row.agent, "Hy4");
         assert_eq!(&*row.action, "shell");
+        assert_eq!(&*row.project, "Chaos Control");
         assert_eq!(&*row.channel, "main");
         assert_eq!(
             &*row.detail, "delete ./build",
@@ -5661,7 +5764,12 @@ mod apply_core_event_tests {
 
         let mut without_summary = request.clone();
         without_summary.operation.summary = None;
-        let row = pending_approval_row(&without_summary, Arc::from("Hy4"), Arc::from("main"));
+        let row = pending_approval_row(
+            &without_summary,
+            Arc::from("Hy4"),
+            Arc::from("Chaos Control"),
+            Arc::from("main"),
+        );
         assert_eq!(&*row.detail, "Bash", "tool name is the next honest detail");
     }
 

@@ -16,7 +16,8 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, ElementId, FontStyle, FontWeight, Hsla,
-    SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, prelude::*, px,
+    Pixels, SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, prelude::*,
+    px,
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use syntect::{
@@ -30,6 +31,10 @@ use ui::{
 };
 
 use crate::mention_highlight::{self, KnownMentions};
+
+/// Extra spacer in a rendered blank line. The normal block gap contributes the
+/// rest; only consecutive paragraphs receive this, not other block boundaries.
+const PARAGRAPH_BREAK: Pixels = px(18.5);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct InlineStyle {
@@ -367,6 +372,8 @@ struct Renderer<'a> {
     theme: &'a ui::Theme,
     base_style: &'a gpui::TextStyle,
     blocks: Vec<AnyElement>,
+    /// Whether the last top-level block was a paragraph.
+    last_block_paragraph: bool,
     para_spans: Vec<Span>,
     style_stack: Vec<InlineStyle>,
     blockquote_depth: usize,
@@ -407,6 +414,7 @@ impl<'a> Renderer<'a> {
             theme,
             base_style,
             blocks: Vec::new(),
+            last_block_paragraph: false,
             para_spans: Vec::new(),
             style_stack: vec![InlineStyle::default()],
             blockquote_depth: 0,
@@ -463,15 +471,21 @@ impl<'a> Renderer<'a> {
         }
         let spans = std::mem::take(&mut self.para_spans);
         let heading = self.pending_heading.take();
+        let paragraph = heading.is_none();
         let element = self.render_inline_paragraph(spans, heading);
         if self.in_table_cell {
             self.current_table_row.push(element);
             return;
         }
-        self.push_block(element);
+        if paragraph && self.in_list_item == 0 && self.blockquote_depth == 0 {
+            self.push_paragraph(element);
+        } else {
+            self.push_block(element);
+        }
     }
 
     fn push_block(&mut self, element: AnyElement) {
+        self.last_block_paragraph = false;
         let element = self.wrap_blockquote(element);
         if self.in_list_item > 0
             && let Some(item) = self.item_block_stack.last_mut()
@@ -480,6 +494,16 @@ impl<'a> Renderer<'a> {
             return;
         }
         self.blocks.push(element);
+    }
+
+    fn push_paragraph(&mut self, element: AnyElement) {
+        let element = self.wrap_blockquote(element);
+        if self.last_block_paragraph {
+            self.blocks
+                .push(div().h(PARAGRAPH_BREAK).flex_none().into_any_element());
+        }
+        self.blocks.push(element);
+        self.last_block_paragraph = true;
     }
 
     fn wrap_blockquote(&self, mut element: AnyElement) -> AnyElement {
@@ -610,7 +634,11 @@ impl<'a> Renderer<'a> {
                     let id = ElementId::Name(format!("md-link-{a}-{link_idx}").into());
                     link_idx += 1;
                     let tip = dest.clone();
-                    let mut link_el = div().id(id).tooltip(Tooltip::text(tip));
+                    // A segment is a flex item: without `min_w_0` it refuses to
+                    // shrink below its longest word, so a long link or a long
+                    // run of text between mentions overflows the message and is
+                    // clipped at the right edge in narrow windows (STRM-767).
+                    let mut link_el = div().id(id).min_w_0().tooltip(Tooltip::text(tip));
                     if is_safe {
                         let url = dest.clone();
                         link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
@@ -627,13 +655,18 @@ impl<'a> Renderer<'a> {
                             format!("md-mention-{a}-{}-{}", hit.identity, link_idx).into(),
                         );
                         link_idx += 1;
-                        let mention_el = div().id(id).tooltip(Tooltip::text(info)).child(styled);
+                        let mention_el = div()
+                            .id(id)
+                            .min_w_0()
+                            .tooltip(Tooltip::text(info))
+                            .child(styled);
                         container = container.child(mention_el);
                     } else {
-                        container = container.child(div().whitespace_normal().child(styled));
+                        container =
+                            container.child(div().min_w_0().whitespace_normal().child(styled));
                     }
                 } else {
-                    container = container.child(div().whitespace_normal().child(styled));
+                    container = container.child(div().min_w_0().whitespace_normal().child(styled));
                 }
             }
             offset = end;
@@ -1639,6 +1672,30 @@ mod tests {
             .iter()
             .map(|range| &source[range.clone()])
             .collect()
+    }
+
+    #[test]
+    fn consecutive_paragraphs_insert_a_blank_line() {
+        let theme = ui::Theme::light();
+        let known = KnownMentions::new();
+        let style = base_style();
+        let mut renderer = Renderer::new(&known, None, theme.ink_soft, &theme, &style, "test");
+        renderer.run(Parser::new_ext("one\n\ntwo", Options::empty()));
+        renderer.flush_paragraph();
+        assert_eq!(renderer.blocks.len(), 3);
+    }
+
+    #[test]
+    fn a_blockquote_next_to_a_paragraph_gets_no_blank_line() {
+        let theme = ui::Theme::light();
+        let known = KnownMentions::new();
+        let style = base_style();
+        for source in ["one\n\n> two", "> one\n\ntwo"] {
+            let mut renderer = Renderer::new(&known, None, theme.ink_soft, &theme, &style, "test");
+            renderer.run(Parser::new_ext(source, Options::empty()));
+            renderer.flush_paragraph();
+            assert_eq!(renderer.blocks.len(), 2, "{source:?}");
+        }
     }
 
     #[test]

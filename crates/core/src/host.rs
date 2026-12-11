@@ -23,8 +23,8 @@ use crate::{
         ApprovalRequest, ApprovalResolution, ApprovalScope,
     },
     engine::{
-        AgentStatus, CoreEvent, Dispatch, Effect, Engine, PostError, PostRequest, Reacted,
-        StanceRequest,
+        AgentStatus, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError, PostRequest,
+        Reacted, StanceRequest,
     },
     lifecycle::{
         ContextRefresh, ControlOutcome, DeliveryDecision, InterruptOutcome, LifecycleScope,
@@ -240,6 +240,16 @@ enum Cmd {
         member: MemberId,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Retries held dispatches whose batch could not be read at release.
+    /// Sent by the host itself after a backoff (STRM-850).
+    RevalidateDispatches {
+        attempt: u32,
+    },
+    /// How many dispatches the host is holding (waiting for their agent to
+    /// register, for a batch read, or for a sleeping agent). For tests.
+    HeldDispatches {
+        reply: oneshot::Sender<usize>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -270,6 +280,16 @@ pub struct Core {
 }
 
 const GONE: &str = "chaos-control core has stopped";
+
+/// How many times a held dispatch whose batch could not be read at release is
+/// retried before it is left queued for a later roster release (STRM-850).
+const REVALIDATION_MAX_ATTEMPTS: u32 = 8;
+
+/// Backoff between held-dispatch revalidations: 250ms, 500ms, 1s, ... 30s.
+fn revalidation_delay(attempt: u32) -> std::time::Duration {
+    let millis = 250u64.saturating_mul(1u64 << attempt.min(7));
+    std::time::Duration::from_millis(millis.min(30_000))
+}
 
 /// Why [`Core::start`] failed.
 #[derive(Debug)]
@@ -1171,6 +1191,9 @@ impl Core {
             tx: tx.clone(),
             events: events_tx,
             alive: true,
+            deferred_dispatches: Vec::new(),
+            blocked_dispatches: Vec::new(),
+            revalidation_exhausted: false,
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -1487,6 +1510,18 @@ impl Core {
         )
         .await?;
         Ok(mm)
+    }
+
+    /// How many dispatches are held rather than delivered: waiting for their
+    /// agent to register, for a batch read to succeed, or for a sleeping agent
+    /// to wake.
+    #[doc(hidden)]
+    pub async fn held_dispatch_count(&self) -> Result<usize, String> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::HeldDispatches { reply })
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())
     }
 
     /// Releases dispatches held while the startup roster was being registered.
@@ -2431,6 +2466,16 @@ struct Actor {
     tx: mpsc::UnboundedSender<Cmd>,
     events: mpsc::UnboundedSender<CoreEvent>,
     alive: bool,
+    /// Released dispatches whose batch could not be read, retried after a
+    /// backoff (STRM-850).
+    deferred_dispatches: Vec<Dispatch>,
+    /// Released dispatches whose agent or chat membership was asleep. Each
+    /// engine command re-checks them, so any wake (an explicit activation or
+    /// a ping) releases them (STRM-850).
+    blocked_dispatches: Vec<Dispatch>,
+    /// The read-retry chain for `deferred_dispatches` ran out of attempts, so
+    /// nothing will retry them until the next engine command restarts it.
+    revalidation_exhausted: bool,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2508,7 +2553,11 @@ impl Actor {
     fn handle(&mut self, cmd: Cmd) {
         let now = self.clock.now();
         match cmd {
-            Cmd::Engine(f) => f(&mut self.engine, now),
+            Cmd::Engine(f) => {
+                f(&mut self.engine, now);
+                // The command may have woken an agent or a chat membership.
+                self.recheck_blocked_dispatches();
+            }
             Cmd::AddAgent {
                 spec,
                 channel,
@@ -2519,11 +2568,17 @@ impl Actor {
             }
             Cmd::RosterReady { reply } => {
                 self.starting = false;
+                // Agents still unknown now are misconfigured: their held work
+                // is refreshed like any other and then fails in `open`.
                 let deferred = std::mem::take(&mut self.deferred);
                 for (_, dispatches) in deferred {
                     for d in dispatches {
-                        self.dispatch(d);
+                        self.release_held(d);
                     }
+                }
+                // Read retries that ran out get another chain at release.
+                if self.revalidation_exhausted && !self.deferred_dispatches.is_empty() {
+                    self.revalidate_dispatches(0);
                 }
                 let _ = reply.send(());
             }
@@ -2534,6 +2589,14 @@ impl Actor {
             } => {
                 let r = self.remove_member(&project, member, now);
                 let _ = reply.send(r);
+            }
+            Cmd::RevalidateDispatches { attempt } => {
+                self.revalidate_dispatches(attempt);
+            }
+            Cmd::HeldDispatches { reply } => {
+                let waiting: usize = self.deferred.values().map(Vec::len).sum();
+                let _ = reply
+                    .send(waiting + self.deferred_dispatches.len() + self.blocked_dispatches.len());
             }
             Cmd::Opened {
                 agent,
@@ -2834,10 +2897,12 @@ impl Actor {
                 cwd: agent_cwd,
             },
         );
-        // Dispatch anything that was waiting for this agent's adapter.
+        // Release anything that was waiting for this agent's adapter. It was
+        // composed before registration set the agent's ping answers, so it is
+        // refreshed first (see `release_held`).
         if let Some(dispatches) = self.deferred.remove(&member.id) {
             for d in dispatches {
-                self.dispatch(d);
+                self.release_held(d);
             }
         }
         let tx = self.tx.clone();
@@ -2860,6 +2925,19 @@ impl Actor {
             .engine
             .leave_project(now, project, member)
             .map_err(|e| e.to_string())?;
+        // Work held for this member must not be replayed on a channel of the
+        // project it just left, even if it registers again later (for another
+        // project); its work elsewhere stays.
+        if let Some(waiting) = self.deferred.get_mut(&member) {
+            waiting.retain(|d| !channels.contains(&d.channel));
+            if waiting.is_empty() {
+                self.deferred.remove(&member);
+            }
+        }
+        self.deferred_dispatches
+            .retain(|d| !(d.agent == member && channels.contains(&d.channel)));
+        self.blocked_dispatches
+            .retain(|d| !(d.agent == member && channels.contains(&d.channel)));
         for ch in channels {
             if let Some(slot) = self.slots.remove(&(member, ch)) {
                 self.tokens.revoke(&slot.token);
@@ -2904,6 +2982,102 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// Releases a dispatch held while its agent was not registered yet.
+    ///
+    /// Registration may have changed what the prompt advertises (e.g. an
+    /// agent's own ping answers), and a batch may have been settled or failed
+    /// while it was held: recompose it, or drop it. If its batch cannot be
+    /// read, neither delivering nor dropping is safe, so keep it held and
+    /// retry after a backoff; if its agent fell asleep, park it until a wake
+    /// (STRM-850).
+    fn release_held(&mut self, d: Dispatch) {
+        match self.engine.refresh_dispatch(&d) {
+            DispatchRefresh::Dispatch(d) => self.dispatch(d),
+            DispatchRefresh::Drop => {}
+            DispatchRefresh::Blocked => self.blocked_dispatches.push(d),
+            DispatchRefresh::Retry => self.hold_for_retry(d),
+        }
+    }
+
+    /// Queues a dispatch whose batch could not be read and makes sure one
+    /// revalidation chain is pending for it.
+    fn hold_for_retry(&mut self, d: Dispatch) {
+        // A non-empty queue that has not run out already has a retry pending.
+        let idle = self.deferred_dispatches.is_empty() || self.revalidation_exhausted;
+        self.deferred_dispatches.push(d);
+        if idle {
+            self.revalidation_exhausted = false;
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(revalidation_delay(0)).await;
+                let _ = tx.send(Cmd::RevalidateDispatches { attempt: 1 });
+            });
+        }
+    }
+
+    /// Re-checks dispatches parked because their agent or chat membership was
+    /// asleep. Runs after every engine command, since a wake can come from an
+    /// explicit activation or from a ping in a post, and the batch is still
+    /// in flight so `try_pump` cannot release it (STRM-850). A no-op unless
+    /// something is parked.
+    fn recheck_blocked_dispatches(&mut self) {
+        // Read retries that ran out have no retry pending; restart them so
+        // storage that has recovered releases the work (one chain at a time).
+        if self.revalidation_exhausted && !self.deferred_dispatches.is_empty() {
+            self.revalidation_exhausted = false;
+            self.revalidate_dispatches(0);
+        }
+        if self.blocked_dispatches.is_empty() {
+            return;
+        }
+        let blocked = std::mem::take(&mut self.blocked_dispatches);
+        for d in blocked {
+            self.release_held(d);
+        }
+    }
+
+    fn revalidate_dispatches(&mut self, attempt: u32) {
+        if attempt == 0 {
+            self.revalidation_exhausted = false;
+        }
+        let deferred = std::mem::take(&mut self.deferred_dispatches);
+        let mut retry = Vec::new();
+        for d in deferred {
+            match self.engine.refresh_dispatch(&d) {
+                DispatchRefresh::Dispatch(d) => self.dispatch(d),
+                DispatchRefresh::Drop => {}
+                DispatchRefresh::Retry => retry.push(d),
+                // Released by the next wake, not by the backoff.
+                DispatchRefresh::Blocked => self.blocked_dispatches.push(d),
+            }
+        }
+        self.deferred_dispatches = retry;
+        if self.deferred_dispatches.is_empty() {
+            return;
+        }
+        let count = self.deferred_dispatches.len();
+        if attempt >= REVALIDATION_MAX_ATTEMPTS {
+            chaos_log::log(
+                chaos_log::Level::Error,
+                "chaos-core.host",
+                format!(
+                    "could not revalidate {count} held dispatch(es) after {} attempts; leaving them queued until the next engine command (such as a wake) or roster release",
+                    attempt + 1
+                ),
+            );
+            self.revalidation_exhausted = true;
+            return;
+        }
+        let delay = revalidation_delay(attempt);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(Cmd::RevalidateDispatches {
+                attempt: attempt + 1,
+            });
+        });
     }
 
     fn dispatch(&mut self, d: Dispatch) {

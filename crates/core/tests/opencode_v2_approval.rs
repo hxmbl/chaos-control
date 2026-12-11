@@ -13,8 +13,9 @@ use chaos_core::{
         ApprovalOutcome, ApprovalOutcomeState, ApprovalRequest,
     },
     opencode_v2::{OpenCodeV2Adapter, OpenCodeV2Config},
-    types::{ChannelId, MemberId},
+    types::{BatchId, ChannelId, MemberId},
 };
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -1117,6 +1118,286 @@ async fn v2_question_form_is_dismissed_so_the_turn_can_continue() {
     assert!(
         label.contains("not supported"),
         "activity should say questions are unsupported, got {label:?}"
+    );
+    session.close().await;
+}
+
+/// Serves one SSE frame after the test delivers a prompt, then keeps the stream
+/// open so a turn failure cannot be mistaken for the stream closing.
+async fn question_sse(
+    prompted: Arc<tokio::sync::Notify>,
+    frame: &'static str,
+) -> axum::response::sse::Sse<
+    impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+> {
+    prompted.notified().await;
+    let events = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+        axum::response::sse::Event::default().data(frame),
+    )])
+    .chain(futures::stream::pending());
+    axum::response::sse::Sse::new(events).keep_alive(axum::response::sse::KeepAlive::default())
+}
+
+#[tokio::test]
+async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let prompted = Arc::new(tokio::sync::Notify::new());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/session/s1/prompt",
+            post({
+                let prompted = prompted.clone();
+                move || {
+                    let prompted = prompted.clone();
+                    async move {
+                        prompted.notify_one();
+                        Json(serde_json::json!({ "data": {} }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/event",
+            get({
+                let prompted = prompted.clone();
+                move || {
+                    question_sse(
+                        prompted.clone(),
+                        r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"s1","title":"Questions","fields":[]}}}"#,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/session/s1/form/frm_1",
+            delete({
+                let attempts = attempts.clone();
+                move || {
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "provider body: private question title",
+                        )
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: None,
+        })
+        .await
+        .expect("open session");
+    session
+        .deliver(BatchId(9), Arc::from("hello"))
+        .await
+        .expect("prompt accepted");
+
+    let (turn, accepted, error) = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = event_rx.recv().await {
+            if let AgentEvent::TurnFailed {
+                turn,
+                accepted,
+                error,
+            } = event
+            {
+                return (turn, accepted, error);
+            }
+        }
+        panic!("event channel closed without a turn failure");
+    })
+    .await
+    .expect("a failed dismissal ends the turn instead of leaving it pending");
+
+    assert_eq!(turn, BatchId(9));
+    assert!(accepted, "the prompt was accepted before the form arrived");
+    assert!(
+        error.message.contains("dismiss question form frm_1"),
+        "the failure should name the form: {:?}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("private question title"),
+        "provider response bodies must not reach the turn failure: {:?}",
+        error.message
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        3,
+        "a dismissal is retried a bounded number of times before failing the turn"
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+async fn v2_failed_question_reject_ends_the_turn_and_redacts_the_body() {
+    failed_question_reject_ends_the_turn_and_redacts(StatusCode::INTERNAL_SERVER_ERROR).await;
+}
+
+/// A 200 whose body is not JSON fails the reply too; its body is provider
+/// text and must not reach the turn failure either (STRM-847).
+#[tokio::test]
+async fn v2_question_reject_with_a_non_json_ok_body_redacts_the_body() {
+    failed_question_reject_ends_the_turn_and_redacts(StatusCode::OK).await;
+}
+
+async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let prompted = Arc::new(tokio::sync::Notify::new());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/session/s1/prompt",
+            post({
+                let prompted = prompted.clone();
+                move || {
+                    let prompted = prompted.clone();
+                    async move {
+                        prompted.notify_one();
+                        Json(serde_json::json!({ "data": {} }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/event",
+            get({
+                let prompted = prompted.clone();
+                move || {
+                    question_sse(
+                        prompted.clone(),
+                        r#"{"type":"permission.asked","data":{"id":"p-question","sessionID":"s1","action":"question","resources":["*"]}}"#,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/session/s1/permission/p-question/reply",
+            post({
+                let attempts = attempts.clone();
+                move |Json(_body): Json<Value>| {
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        (
+                            status,
+                            "provider body: private question title",
+                        )
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+            approval_broker: None,
+        })
+        .await
+        .expect("open session");
+    session
+        .deliver(BatchId(9), Arc::from("hello"))
+        .await
+        .expect("prompt accepted");
+
+    let (turn, accepted, error) = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = event_rx.recv().await {
+            if let AgentEvent::TurnFailed {
+                turn,
+                accepted,
+                error,
+            } = event
+            {
+                return (turn, accepted, error);
+            }
+        }
+        panic!("event channel closed without a turn failure");
+    })
+    .await
+    .expect("a failed rejection ends the turn instead of leaving it pending");
+
+    assert_eq!(turn, BatchId(9));
+    assert!(
+        accepted,
+        "the prompt was accepted before the request arrived"
+    );
+    assert!(
+        error
+            .message
+            .contains("deny question permission p-question"),
+        "the failure should name the request: {:?}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("private question title"),
+        "provider response bodies must not reach the turn failure: {:?}",
+        error.message
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        3,
+        "a rejection is retried a bounded number of times before failing the turn"
     );
     session.close().await;
 }

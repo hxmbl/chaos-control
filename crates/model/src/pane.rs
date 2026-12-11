@@ -174,6 +174,10 @@ pub struct ApprovalQuestion {
     pub id: Arc<str>,
     pub agent: Arc<str>,
     pub action: Arc<str>,
+    /// Where the request came from: project name.
+    pub project: Arc<str>,
+    /// Where the request came from: channel name.
+    pub channel: Arc<str>,
     pub summary: Option<Arc<str>>,
     pub arguments: Option<Arc<str>>,
     pub choices: Vec<ApprovalChoice>,
@@ -457,6 +461,8 @@ mod tests {
             id: Arc::from("approval-1"),
             agent: Arc::from("OpenCode"),
             action: Arc::from("shell"),
+            project: Arc::from("Chaos Control"),
+            channel: Arc::from("main"),
             summary: Some(Arc::from("echo OK")),
             arguments: Some(Arc::from(r#"{"command":"echo OK"}"#)),
             choices: vec![
