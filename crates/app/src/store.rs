@@ -1315,6 +1315,20 @@ impl ChatStore {
         .detach();
     }
 
+    /// App channels in the open project with at least one agent working a turn
+    /// right now, for the sidebar's working indicator (STRM-760). Channel ids
+    /// repeat across projects, so only the open project's channels are mapped.
+    pub fn working_channels(&self) -> HashSet<Id> {
+        let Some(attached) = &self.core else {
+            return HashSet::new();
+        };
+        let Some(open) = &attached.link.open else {
+            return HashSet::new();
+        };
+        let open_ids: Vec<ct::ChannelId> = open.channels.iter().map(|c| c.id).collect();
+        working_channel_ids(attached.agent_statuses.values(), &open_ids)
+    }
+
     /// Agents actively working in `channel`, as `(display name, verb)` pairs in
     /// a stable order. Derived from authoritative per-agent/per-channel core
     /// status (an in-flight turn reported as Active with a "working" presence).
@@ -1330,11 +1344,7 @@ impl ChatStore {
             .agent_statuses
             .values()
             .filter(|s| s.channel == main && s.glow == ct::Glow::Active)
-            .filter(|s| {
-                s.presence
-                    .as_deref()
-                    .is_some_and(|p| p == "working" || p.starts_with("working:"))
-            })
+            .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
             .filter_map(|s| {
                 let name = attached
                     .link
@@ -2369,15 +2379,16 @@ impl ChatStore {
         }
     }
 
-    /// Loads current agent statuses from core for the new project's main channel
-    /// after a project swap (STRM-811). Without this, agents that are working in
-    /// the new project incorrectly appear as Sleeping because agent_statuses
-    /// is cleared during the swap.
+    /// Loads current agent statuses from core for every channel in the new
+    /// project after a project swap (STRM-811). Without this, agents that are
+    /// working in the new project incorrectly appear as Sleeping because
+    /// agent_statuses is cleared during the swap. Every channel is polled so the
+    /// sidebar's per-chat working indicator is right immediately (STRM-760).
     fn load_agent_statuses_for(
         &mut self,
         generation: u64,
         project: ct::ProjectId,
-        main_channel: ct::ChannelId,
+        channels: Vec<ct::ChannelId>,
         cx: &mut Context<Self>,
     ) {
         let Some(attached) = &self.core else {
@@ -2388,8 +2399,10 @@ impl ChatStore {
         cx.spawn(async move |this, cx| {
             let mut statuses = HashMap::new();
             for agent in agents {
-                if let Ok(status) = core.status(agent, main_channel).await {
-                    statuses.insert((agent, main_channel), status);
+                for channel in &channels {
+                    if let Ok(status) = core.status(agent, *channel).await {
+                        statuses.insert((agent, *channel), status);
+                    }
                 }
             }
             this.update(cx, |store, cx| {
@@ -3317,12 +3330,13 @@ impl ChatStore {
         self.workspace.mentions.clear();
         let main = open.main.id;
         let project_id = open.project.id.clone();
+        let channels: Vec<ct::ChannelId> = open.channels.iter().map(|c| c.id).collect();
         attached.link.open = Some(open);
         self.core = Some(attached);
         self.load_ping_answers_for(generation, project_id.clone(), cx);
         self.load_nicknames_for(generation, project_id.clone(), cx);
         self.load_former_project_agents_for(generation, project_id.clone(), cx);
-        self.load_agent_statuses_for(generation, project_id.clone(), main, cx);
+        self.load_agent_statuses_for(generation, project_id.clone(), channels, cx);
         self.restore_last_selected_channel(&project_id.to_string(), cx);
         self.persist_recents(None);
         self.refresh_chats(cx);
@@ -3756,6 +3770,28 @@ fn core_channel(channel: Id) -> Option<ct::ChannelId> {
     Some(ct::ChannelId(i64::from(
         channel.0.checked_sub(CORE_CHANNEL_BASE)?,
     )))
+}
+
+/// True when an agent's presence means a turn is in flight (`working` or the
+/// activity form `working: <label>`), as opposed to idle, retrying or red.
+fn is_working_presence(presence: &str) -> bool {
+    presence == "working" || presence.starts_with("working:")
+}
+
+/// App channels in `open` where at least one status is an Active agent whose
+/// presence says it is working a turn. Statuses from other projects can share
+/// channel numbers, so `open` filters them out (STRM-760).
+fn working_channel_ids<'a>(
+    statuses: impl IntoIterator<Item = &'a chaos_core::engine::AgentStatus>,
+    open: &[ct::ChannelId],
+) -> HashSet<Id> {
+    statuses
+        .into_iter()
+        .filter(|s| s.glow == ct::Glow::Active)
+        .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
+        .filter(|s| open.contains(&s.channel))
+        .map(|s| channel_id(s.channel))
+        .collect()
 }
 
 fn core_member(agent: Id) -> Option<ct::MemberId> {
@@ -5366,6 +5402,42 @@ mod apply_core_event_tests {
             "the newer live status wins"
         );
         assert_eq!(statuses[&(ct::MemberId(6), main)].glow, ct::Glow::Active);
+    }
+
+    #[test]
+    fn working_channels_are_active_working_channels_of_the_open_project() {
+        let status =
+            |agent: i64, channel: i64, glow: ct::Glow, presence: Option<&str>| AgentStatus {
+                agent: ct::MemberId(agent),
+                channel: ct::ChannelId(channel),
+                glow,
+                presence: presence.map(Arc::from),
+            };
+        let open = [ct::ChannelId(4), ct::ChannelId(5)];
+        let statuses = [
+            status(5, 4, ct::Glow::Active, Some("working")),
+            // Active without a working presence is busy-but-idle/retrying, not
+            // a turn in flight.
+            status(
+                6,
+                4,
+                ct::Glow::Active,
+                Some("retrying delivery (2 failed 1m ago)"),
+            ),
+            status(7, 5, ct::Glow::Active, Some("working: running tests")),
+            // Not working, whatever the presence says.
+            status(8, 5, ct::Glow::Sleeping, Some("working")),
+            // Another project's channel number (ids repeat per project).
+            status(9, 1, ct::Glow::Active, Some("working")),
+            // No presence at all.
+            status(10, 6, ct::Glow::Active, None),
+        ];
+
+        let ids = working_channel_ids(statuses.iter(), &open);
+        let expected: HashSet<Id> = [channel_id(ct::ChannelId(4)), channel_id(ct::ChannelId(5))]
+            .into_iter()
+            .collect();
+        assert_eq!(ids, expected);
     }
 
     #[test]
