@@ -120,6 +120,8 @@ pub struct Conversation {
     menu_focus: FocusHandle,
     /// Focus handles for reply-quote controls, so Tab focus can reveal them.
     quote_focus: HashMap<Id, (FocusHandle, Subscription)>,
+    /// Focus handles for pinned-strip entries, so Tab focus can reach them.
+    pin_focus: HashMap<Id, FocusHandle>,
     this: WeakEntity<Self>,
     _store_events: Subscription,
 }
@@ -144,8 +146,10 @@ impl Conversation {
                 this.hover_anim = None;
                 this.ping = None;
                 this.menu = None;
-                // Quote handles/subscriptions belong to the old channel's rows.
+                // Quote and pinned-strip handles belong to the old channel's
+                // rows.
                 this.quote_focus.clear();
+                this.pin_focus.clear();
                 cx.notify();
             }
             StoreEvent::Reveal { channel, index } if *channel == this.channel => {
@@ -217,6 +221,7 @@ impl Conversation {
             menu: None,
             menu_focus: cx.focus_handle(),
             quote_focus: HashMap::new(),
+            pin_focus: HashMap::new(),
             this: cx.entity().downgrade(),
             _store_events: subscription,
         }
@@ -325,17 +330,43 @@ impl Conversation {
     }
 
     fn jump_to_message(&mut self, message_id: Id, window: &mut Window, cx: &mut Context<Self>) {
-        let index = if let Some(index) = self.store.read(cx).log(self.channel).and_then(|log| {
-            (0..log.len()).find(|&ix| log.get(ix).is_some_and(|m| m.id == message_id))
-        }) {
-            index
-        } else {
-            let Some(index) = self.store.update(cx, |s, cx| {
+        let loaded = self.store.read(cx).log(self.channel).is_some_and(|log| {
+            (0..log.len()).any(|ix| log.get(ix).is_some_and(|m| m.id == message_id))
+        });
+        if loaded {
+            self.scroll_to_jump_target(message_id, window, cx);
+            return;
+        }
+        if self
+            .store
+            .update(cx, |s, cx| {
                 s.ensure_pinned_message_loaded(self.channel, message_id, cx)
-            }) else {
-                return;
-            };
-            index
+            })
+            .is_none()
+        {
+            return;
+        }
+        // The list applies the queued `Inserted` row after this frame, and
+        // applying it shifts the scroll anchor. Jump once the row exists:
+        // scrolling now lands short, and the frame-end guard would stand
+        // down on the anchor change.
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.scroll_to_jump_target(message_id, window, cx);
+        });
+    }
+
+    /// Scrolls so `message_id` lands a couple of rows from the top, re-found
+    /// by id in case the log moved since the caller looked.
+    fn scroll_to_jump_target(
+        &mut self,
+        message_id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.store.read(cx).log(self.channel).and_then(|log| {
+            (0..log.len()).find(|&ix| log.get(ix).is_some_and(|m| m.id == message_id))
+        }) else {
+            return;
         };
         // Scroll to a couple of messages above the target so the jump lands
         // with preceding context in view (as search reveal does), even before
@@ -1168,46 +1199,78 @@ impl Conversation {
 
     fn render_pinned_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *cx.theme();
-        let store = self.store.read(cx);
         let channel = self.channel;
-        let pinned = store.pinned_messages(channel);
+        let pinned = self.store.read(cx).pinned_messages(channel);
         if pinned.is_empty() {
             return None;
         }
 
+        // One focus stop per entry, so a keyboard-only user can open a pin.
+        let handles: Vec<FocusHandle> = pinned
+            .iter()
+            .map(|pin| {
+                if let Some(handle) = self.pin_focus.get(&pin.message_id) {
+                    handle.clone()
+                } else {
+                    // The tab-stop flag lives on the handle itself for
+                    // tracked elements.
+                    let handle = cx.focus_handle().tab_stop(true);
+                    self.pin_focus.insert(pin.message_id, handle.clone());
+                    handle
+                }
+            })
+            .collect();
+
         let this = cx.entity().downgrade();
         let hover = t.hover;
-        let items = pinned.into_iter().enumerate().map(move |(i, pin)| {
-            let this = this.clone();
-            let message_id = pin.message_id;
-            let preview = SharedString::from(pin.preview.to_string());
-            div()
-                .id(("pinned-jump", i))
-                .flex()
-                .items_center()
-                .gap(space::X1_5)
-                .min_w_0()
-                .px(space::X2)
-                .py(space::X1)
-                .rounded(radius::MD)
-                .type_style(text::SMALL)
-                .text_color(t.ink_soft)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    this.update(cx, |c, cx| c.jump_to_message(message_id, window, cx))
-                        .ok();
-                })
-                .child(icon(IconName::PushPin, icons::SM, t.muted))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .ellipsis()
-                        .child(truncated(preview)),
-                )
-        });
+        let items = pinned
+            .into_iter()
+            .zip(handles)
+            .enumerate()
+            .map(move |(i, (pin, handle))| {
+                let this = this.clone();
+                let this_key = this.clone();
+                let message_id = pin.message_id;
+                let preview = SharedString::from(pin.preview.to_string());
+                div()
+                    .id(("pinned-jump", i))
+                    .track_focus(&handle)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .flex()
+                    .items_center()
+                    .gap(space::X1_5)
+                    .min_w_0()
+                    .px(space::X2)
+                    .py(space::X1)
+                    .rounded(radius::MD)
+                    .type_style(text::SMALL)
+                    .text_color(t.ink_soft)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .focus(move |s| s.bg(hover))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        this.update(cx, |c, cx| c.jump_to_message(message_id, window, cx))
+                            .ok();
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        let key = event.keystroke.key.as_str();
+                        if key == "enter" || key == "space" {
+                            this_key
+                                .update(cx, |c, cx| c.jump_to_message(message_id, window, cx))
+                                .ok();
+                        }
+                    })
+                    .child(icon(IconName::PushPin, icons::SM, t.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .ellipsis()
+                            .child(truncated(preview)),
+                    )
+            });
 
         Some(
             div()

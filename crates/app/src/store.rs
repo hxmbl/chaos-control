@@ -21,6 +21,7 @@ use chaos_core::{
     types as ct,
 };
 use gpui::{Context, EventEmitter, Task};
+use model::pane::{REPLY_QUOTE_CHARS, quote_line};
 use model::{
     Agent, AgentState, ApprovalChoice, ApprovalQuestion, Author, ChannelLog, CorpusChannel, Id,
     Message, PaneActionKind, PaneContent, ProjectEntry, ProjectQuestion, ProjectQuestionKind,
@@ -202,7 +203,9 @@ pub enum StoreEvent {
     /// change or go, so their heights may change).
     Reactions { channel: Id, rows: Vec<usize> },
     /// Message pins changed on these rows of `channel` (a pinned row may gain
-    /// or lose its header/marker, so its height may change).
+    /// or lose its header/marker, so its height may change). `rows` is empty
+    /// when only the pinned strip changed (every affected pin sits outside
+    /// the loaded window).
     Pins { channel: Id, rows: Vec<usize> },
     /// Sending a human message failed; the composer keeps its draft.
     SendFailed {
@@ -1616,7 +1619,31 @@ impl ChatStore {
         attached.seen.insert(core_id, insert_at);
         let reply_row = reply_to_core.and_then(|r| attached.seen.get(&r).copied());
 
-        let reply_to = reply_row.and_then(|ix| self.logs.get(&channel)?.get(ix).map(ReplyRef::to));
+        let reply_to = reply_row
+            .and_then(|ix| self.logs.get(&channel)?.get(ix).map(ReplyRef::to))
+            .or_else(|| {
+                // The parent can be pinned off-window itself: quote it from
+                // the pin cache so the link works whichever pin is jumped to
+                // first.
+                let parent = attached.pin_cache.get(&reply_to_core?)?;
+                let is_linked_agent = parent
+                    .author
+                    .is_some_and(|id| attached.link.agents.iter().any(|a| a.member == id));
+                let known_agent = parent
+                    .author
+                    .is_some_and(|id| attached.agent_ids.contains(&id));
+                let author = match parent.author {
+                    _ if parent.origin == ct::Origin::System => Author::System,
+                    None => Author::System,
+                    Some(id) if is_linked_agent || known_agent => Author::Agent(agent_id(id)),
+                    Some(_) => Author::Human,
+                };
+                Some(ReplyRef {
+                    message: Id(CORE_MESSAGE_BASE.saturating_add(parent.id.0 as u32)),
+                    author,
+                    quote: quote_line(&parent.body, REPLY_QUOTE_CHARS),
+                })
+            });
         let message = Message {
             id: Id(CORE_MESSAGE_BASE.saturating_add(msg.id.0 as u32)),
             author,
@@ -2002,10 +2029,9 @@ impl ChatStore {
                                 .as_ref()
                                 .is_none_or(|a| a.generation != generation)
                         {
-                            if let Some(a) = &mut store.core {
-                                a.pin_snapshot_inflight = false;
-                                a.buffered_pin_changes.clear();
-                            }
+                            // A newer attachment owns the pin snapshot state
+                            // now; its buffer and in-flight flag are not this
+                            // load's to clear.
                             return;
                         }
                         if let Some(ref msgs) = pinned_messages {
@@ -2013,9 +2039,8 @@ impl ChatStore {
                         }
                         if let Some(pins) = pins {
                             store.finish_pin_snapshot(pins, cx);
-                        } else if let Some(a) = &mut store.core {
-                            a.pin_snapshot_inflight = false;
-                            a.buffered_pin_changes.clear();
+                        } else {
+                            store.finish_pin_snapshot_failed(cx);
                         }
                     });
                     if ok.is_err() {
@@ -2091,7 +2116,14 @@ impl ChatStore {
                         // Only a message in the open #main is read here.
                         let main_message = matches!(&event, CoreEvent::Message(m)
                             if store.core.as_ref().and_then(|a| a.link.main()) == Some(m.channel));
+                        // A live pin can name a message outside the loaded
+                        // window; fetch its payload for the strip once the pin
+                        // is applied.
+                        let live_pin = matches!(&event, CoreEvent::Pin { pinned: true, .. });
                         store.apply_core_event(event, cx);
+                        if live_pin {
+                            store.fetch_missing_pin_payloads(cx);
+                        }
                         if main_message {
                             store.mark_main_read(cx);
                         }
@@ -3562,10 +3594,8 @@ impl ChatStore {
                                 .is_none_or(|o| o.project.id.to_string() != project_id)
                     })
                 {
-                    if let Some(a) = &mut store.core {
-                        a.pin_snapshot_inflight = false;
-                        a.buffered_pin_changes.clear();
-                    }
+                    // A newer attachment owns the pin snapshot state now; its
+                    // buffer and in-flight flag are not this load's to clear.
                     return;
                 }
                 if let Some(ref msgs) = pinned_messages {
@@ -3573,9 +3603,8 @@ impl ChatStore {
                 }
                 if let Some(pins) = pins {
                     store.finish_pin_snapshot(pins, cx);
-                } else if let Some(a) = &mut store.core {
-                    a.pin_snapshot_inflight = false;
-                    a.buffered_pin_changes.clear();
+                } else {
+                    store.finish_pin_snapshot_failed(cx);
                 }
             })
             .ok();
@@ -4011,12 +4040,12 @@ impl ChatStore {
                 } else {
                     pins.retain(|m| *m != message);
                 }
-                if let Some(row) = row {
-                    cx.emit(StoreEvent::Pins {
-                        channel: app_channel,
-                        rows: vec![row],
-                    });
-                }
+                // The strip can change without any loaded row changing (an
+                // off-window pin), so emit even when no row needs re-measuring.
+                cx.emit(StoreEvent::Pins {
+                    channel: app_channel,
+                    rows: row.into_iter().collect(),
+                });
                 cx.notify();
             }
             CoreEvent::Models { .. } => {}
@@ -4101,8 +4130,9 @@ impl ChatStore {
         }
     }
 
-    /// Installs a pin snapshot and replays pin changes that arrived while it
-    /// was being fetched, so a stale await cannot erase a live unpin/pin.
+    /// Installs a pin snapshot and replays the pin changes that arrived
+    /// while it was being fetched, so a stale await cannot erase a live
+    /// unpin/pin.
     fn finish_pin_snapshot(&mut self, pins: Vec<ct::MessageId>, cx: &mut Context<Self>) {
         let Some(attached) = &mut self.core else {
             return;
@@ -4122,16 +4152,36 @@ impl ChatStore {
             }
         }
 
-        attached.pins = pins;
+        // The snapshot already reflects any buffered change core applied
+        // before the read, so only each message's last buffered state changes
+        // the list: the snapshot keeps its order for the pins it lists, and
+        // pins the buffer introduces land at the head in event order, as live
+        // pins do. (Core's pin events carry no ordering token, so a pin the
+        // snapshot already lists keeps the snapshot's position even if the
+        // buffer re-pinned it.)
+        let mut net: Vec<(ct::MessageId, bool)> = Vec::new();
         for (message, pinned) in buffered {
-            if pinned {
-                if !attached.pins.contains(&message) {
-                    attached.pins.insert(0, message);
-                }
+            if let Some(entry) = net.iter_mut().find(|(id, _)| *id == message) {
+                entry.1 = pinned;
             } else {
-                attached.pins.retain(|m| *m != message);
+                net.push((message, pinned));
             }
         }
+        let mut next: Vec<ct::MessageId> = pins
+            .iter()
+            .copied()
+            .filter(|id| {
+                net.iter()
+                    .find(|(m, _)| m == id)
+                    .is_none_or(|(_, pinned)| *pinned)
+            })
+            .collect();
+        for (message, pinned) in &net {
+            if *pinned && !pins.contains(message) {
+                next.insert(0, *message);
+            }
+        }
+        attached.pins = next;
 
         for id in &attached.pins {
             if let Some(row) = attached.seen.get(id).copied() {
@@ -4140,13 +4190,80 @@ impl ChatStore {
         }
         affected.sort_unstable();
         affected.dedup();
-        if !affected.is_empty() {
-            cx.emit(StoreEvent::Pins {
-                channel: attached.channel,
-                rows: affected,
-            });
-        }
+        // The strip can change without any loaded row changing (every
+        // restored pin off-window), so emit even when no row needs
+        // re-measuring.
+        let app_channel = attached.channel;
+        cx.emit(StoreEvent::Pins {
+            channel: app_channel,
+            rows: affected,
+        });
         cx.notify();
+        self.fetch_missing_pin_payloads(cx);
+    }
+
+    /// The pin snapshot read failed: stop buffering and apply the changes
+    /// buffered during the await to the pins already held, so a live pin or
+    /// unpin is not lost. Retrying the failed snapshot is a separate concern.
+    fn finish_pin_snapshot_failed(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.core.as_ref().map(|a| a.pins.clone()) else {
+            return;
+        };
+        self.finish_pin_snapshot(current, cx);
+    }
+
+    /// Fetches payloads for pinned messages that are neither in the loaded
+    /// log nor the pin cache, so the strip can show a pin that arrived live
+    /// (or was replayed) after the snapshot's payload request was made. A
+    /// result is published only while it still belongs to the active project
+    /// and the message is still pinned.
+    fn fetch_missing_pin_payloads(&mut self, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref() else {
+            return;
+        };
+        let missing: Vec<ct::MessageId> = attached
+            .pins
+            .iter()
+            .copied()
+            .filter(|id| !attached.seen.contains_key(id) && !attached.pin_cache.contains_key(id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let Some(main) = attached.link.main() else {
+            return;
+        };
+        let generation = attached.generation;
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(messages) = core.messages(main, missing).await else {
+                return;
+            };
+            this.update(cx, |store, cx| {
+                let Some(attached) = store.core.as_mut() else {
+                    return;
+                };
+                if attached.generation != generation || attached.link.main() != Some(main) {
+                    return;
+                }
+                let mut changed = false;
+                for message in messages {
+                    if attached.pins.contains(&message.id) {
+                        attached.pin_cache.insert(message.id, message);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.emit(StoreEvent::Pins {
+                        channel: attached.channel,
+                        rows: Vec::new(),
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A local notice in the selected channel (e.g. a post core refused).
