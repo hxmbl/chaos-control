@@ -89,12 +89,14 @@ impl Sidebar {
 
     /// One chat: its project badge, the channel name and the project it lives
     /// in. Unread is a dot on the right, never colour text (colour means
-    /// status).
+    /// status). A dashed circle marks a chat with an agent working right now
+    /// (STRM-760).
     fn render_chat(
         &self,
         project: &ChatProject,
         chat: &ChatEntry,
         selected: bool,
+        working: bool,
         can_open: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -119,6 +121,11 @@ impl Sidebar {
                 Some(path) => format!("Launch Chaos Control in {path} to open it"),
                 None => "Not linked to a folder on this computer".to_string(),
             }
+        };
+        let tooltip = if working {
+            format!("{tooltip} · working")
+        } else {
+            tooltip
         };
 
         div().h(px(CHAT_ROW)).pb(space::X1).child(
@@ -158,6 +165,13 @@ impl Sidebar {
                                 .child(truncated(project_name)),
                         ),
                 )
+                .when(working, |p| {
+                    p.child(div().flex_none().child(icon(
+                        IconName::CircleDashed,
+                        icons::SM,
+                        t.accent,
+                    )))
+                })
                 .when(chat.unread, |p| {
                     p.child(
                         div()
@@ -232,13 +246,14 @@ impl Render for Sidebar {
         let t = *cx.theme();
         // Clone the small catalogue so the store borrow ends before the rows
         // borrow `cx` mutably (listeners and tooltips).
-        let (catalog, selected, can_open, has_source) = {
+        let (catalog, selected, can_open, has_source, working) = {
             let store = self.store.read(cx);
             (
                 store.chats().to_vec(),
                 store.selected(),
                 store.has_core(),
                 store.has_chat_source(),
+                store.working_channels(),
             )
         };
         let quick_links: Vec<_> = self
@@ -281,8 +296,15 @@ impl Render for Sidebar {
                 for chat in &project.chats {
                     let is_selected = project.current && chat.channel == selected;
                     rows.push(
-                        self.render_chat(project, chat, is_selected, can_open, cx)
-                            .into_any_element(),
+                        self.render_chat(
+                            project,
+                            chat,
+                            is_selected,
+                            working.contains(&chat.channel),
+                            can_open,
+                            cx,
+                        )
+                        .into_any_element(),
                     );
                 }
             }
@@ -308,7 +330,7 @@ impl Render for Sidebar {
                 }
                 for chat in &project.chats {
                     rows.push(
-                        self.render_chat(project, chat, false, can_open, cx)
+                        self.render_chat(project, chat, false, false, can_open, cx)
                             .into_any_element(),
                     );
                 }
