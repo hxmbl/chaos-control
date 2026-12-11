@@ -1326,7 +1326,8 @@ impl ChatStore {
             return HashSet::new();
         };
         let open_ids: Vec<ct::ChannelId> = open.channels.iter().map(|c| c.id).collect();
-        working_channel_ids(attached.agent_statuses.values(), &open_ids)
+        let members: Vec<ct::MemberId> = attached.link.agents.iter().map(|a| a.member).collect();
+        working_channel_ids(attached.agent_statuses.values(), &open_ids, &members)
     }
 
     /// Agents actively working in `channel`, as `(display name, verb)` pairs in
@@ -3780,13 +3781,17 @@ fn is_working_presence(presence: &str) -> bool {
 
 /// App channels in `open` where at least one status is an Active agent whose
 /// presence says it is working a turn. Statuses from other projects can share
-/// channel numbers, so `open` filters them out (STRM-760).
+/// channel numbers, so `open` filters them out (STRM-760). Only `members`
+/// (the agents still attached) count: a removed agent keeps its last cached
+/// status, and core sends no clearing status after the removal.
 fn working_channel_ids<'a>(
     statuses: impl IntoIterator<Item = &'a chaos_core::engine::AgentStatus>,
     open: &[ct::ChannelId],
+    members: &[ct::MemberId],
 ) -> HashSet<Id> {
     statuses
         .into_iter()
+        .filter(|s| members.contains(&s.agent))
         .filter(|s| s.glow == ct::Glow::Active)
         .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
         .filter(|s| open.contains(&s.channel))
@@ -5413,28 +5418,33 @@ mod apply_core_event_tests {
                 glow,
                 presence: presence.map(Arc::from),
             };
-        let open = [ct::ChannelId(4), ct::ChannelId(5)];
+        // Each negative case has a channel of its own, so dropping any one
+        // filter puts that channel in the result.
+        let open: Vec<ct::ChannelId> = (4..=9).map(ct::ChannelId).collect();
+        let members: Vec<ct::MemberId> = (5..=10).map(ct::MemberId).collect();
         let statuses = [
             status(5, 4, ct::Glow::Active, Some("working")),
             // Active without a working presence is busy-but-idle/retrying, not
             // a turn in flight.
             status(
                 6,
-                4,
+                5,
                 ct::Glow::Active,
                 Some("retrying delivery (2 failed 1m ago)"),
             ),
-            status(7, 5, ct::Glow::Active, Some("working: running tests")),
+            status(7, 6, ct::Glow::Active, Some("working: running tests")),
             // Not working, whatever the presence says.
-            status(8, 5, ct::Glow::Sleeping, Some("working")),
+            status(8, 7, ct::Glow::Sleeping, Some("working")),
+            // No presence at all.
+            status(10, 8, ct::Glow::Active, None),
             // Another project's channel number (ids repeat per project).
             status(9, 1, ct::Glow::Active, Some("working")),
-            // No presence at all.
-            status(10, 6, ct::Glow::Active, None),
+            // A removed agent's last cached status.
+            status(11, 9, ct::Glow::Active, Some("working")),
         ];
 
-        let ids = working_channel_ids(statuses.iter(), &open);
-        let expected: HashSet<Id> = [channel_id(ct::ChannelId(4)), channel_id(ct::ChannelId(5))]
+        let ids = working_channel_ids(statuses.iter(), &open, &members);
+        let expected: HashSet<Id> = [channel_id(ct::ChannelId(4)), channel_id(ct::ChannelId(6))]
             .into_iter()
             .collect();
         assert_eq!(ids, expected);
