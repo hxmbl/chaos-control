@@ -463,12 +463,20 @@ async fn startup_work_opening_on_a_replaced_adapter_moves_to_the_new_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A session already open on the provisional adapter keeps the turn it ran
-/// there, but the agent's next turn opens on the adapter that replaced it.
+/// A session already open on the provisional adapter keeps the turn it is
+/// running, but the agent's next turn opens on the adapter that replaced it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_session_on_a_replaced_adapter_is_replaced_at_the_next_turn() {
     let dir = temp_db("rebind-open");
-    let provisional = FakeAgent::new(Script::default());
+    // The first turn waits on a gate, so it is still running when the adapter
+    // is replaced and the second turn is queued behind it.
+    let provisional = FakeAgent::new(Script {
+        turns: vec![Turn {
+            steps: vec![Step::Gate("first".into())],
+            stop: None,
+        }],
+        ..Script::default()
+    });
     let provisional_probe = provisional.clone();
     let (core, room) = fresh_start(&dir, adapter("bot", provisional)).await;
     core.post(room.hx, room.main, "@bot first turn", None)
@@ -486,6 +494,16 @@ async fn startup_session_on_a_replaced_adapter_is_replaced_at_the_next_turn() {
     core.post(room.hx, room.main, "@bot second turn", None)
         .await
         .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        probe.observed.lock().unwrap().prompts.is_empty(),
+        "the second turn waits for the first, which keeps running"
+    );
+    assert_in_flight(&core, room.bot, room.main).await;
+
+    // The first turn finishes on its own session; only then does the next
+    // turn go out, on the replacing adapter.
+    provisional_probe.gates.open("first");
     let prompts = wait_for_prompt(&probe, 1).await;
     assert!(
         prompts.iter().any(|p| p.contains("second turn")),
