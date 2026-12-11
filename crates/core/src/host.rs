@@ -209,6 +209,12 @@ enum Cmd {
         fallback_close: bool,
         reply: oneshot::Sender<Vec<(ChannelId, InterruptOutcome)>>,
     },
+    /// Startup recovery has registered every agent it is going to register.
+    /// Dispatches held while the roster was being built are released now, and
+    /// later dispatches for an unknown agent fail as before.
+    RosterReady {
+        reply: oneshot::Sender<()>,
+    },
     /// A session was closed as the fallback for an interrupt the integration
     /// could not confirm. Drop the owned slot and settle the killed turn so a
     /// later message can reconnect instead of waiting on a dead session.
@@ -234,17 +240,13 @@ enum Cmd {
         member: MemberId,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    SetRosterReady {
-        ready: bool,
-        reply: oneshot::Sender<()>,
-    },
     /// Retries held dispatches whose batch could not be read at release.
     /// Sent by the host itself after a backoff (STRM-850).
     RevalidateDispatches {
         attempt: u32,
     },
-    /// How many dispatches the host is holding (not yet ready, read failed,
-    /// or asleep). For tests.
+    /// How many dispatches the host is holding (waiting for their agent to
+    /// register, for a batch read, or for a sleeping agent). For tests.
     HeldDispatches {
         reply: oneshot::Sender<usize>,
     },
@@ -1181,13 +1183,14 @@ impl Core {
             bridge: config.bridge,
             default_cwd: config.default_cwd,
             agents: HashMap::new(),
+            deferred: HashMap::new(),
+            starting: true,
             slots: HashMap::new(),
             approvals: approvals.clone(),
             next_epoch: 1,
             tx: tx.clone(),
             events: events_tx,
             alive: true,
-            roster_ready: true,
             deferred_dispatches: Vec::new(),
             blocked_dispatches: Vec::new(),
             revalidation_exhausted: false,
@@ -1509,11 +1512,9 @@ impl Core {
         Ok(mm)
     }
 
-    /// Holds dispatches until `ready`, then releases any that arrived while
-    /// `ready` was false. Used while the caller is registering agents at
-    /// startup; ordinary callers can leave dispatching enabled.
-    /// How many dispatches are held rather than delivered: waiting for the
-    /// roster, for a batch read to succeed, or for a sleeping agent to wake.
+    /// How many dispatches are held rather than delivered: waiting for their
+    /// agent to register, for a batch read to succeed, or for a sleeping agent
+    /// to wake.
     #[doc(hidden)]
     pub async fn held_dispatch_count(&self) -> Result<usize, String> {
         let (reply, wait) = oneshot::channel();
@@ -1523,10 +1524,17 @@ impl Core {
         wait.await.map_err(|_| GONE.to_string())
     }
 
-    pub async fn set_roster_ready(&self, ready: bool) -> Result<(), String> {
+    /// Releases dispatches held while the startup roster was being registered.
+    ///
+    /// Startup recovery runs before the app has built any adapters, so its
+    /// dispatches would otherwise fail with "this agent is not configured in
+    /// this run" (STRM-810). The app calls this once every agent it is going to
+    /// register has been added; agents still unknown at that point fail like
+    /// any other misconfigured dispatch.
+    pub async fn roster_ready(&self) -> Result<(), String> {
         let (reply, wait) = oneshot::channel();
         self.tx
-            .send(Cmd::SetRosterReady { ready, reply })
+            .send(Cmd::RosterReady { reply })
             .map_err(|_| GONE.to_string())?;
         wait.await.map_err(|_| GONE.to_string())
     }
@@ -2443,13 +2451,23 @@ struct Actor {
     bridge: Option<BridgeCommand>,
     default_cwd: PathBuf,
     agents: HashMap<MemberId, AgentEntry>,
+    /// Dispatches that arrived before their agent was registered. Startup
+    /// recovery can pump leftover batches before the roster exists (STRM-810),
+    /// so hold them until the roster is ready rather than failing the spawn
+    /// and waiting out a backoff.
+    deferred: HashMap<MemberId, Vec<Dispatch>>,
+    /// True until the startup roster has been registered (see
+    /// [`Core::roster_ready`]). Only then can an unregistered agent be called
+    /// a genuine configuration error.
+    starting: bool,
     slots: HashMap<(MemberId, ChannelId), Slot>,
     approvals: Arc<RuntimeApprovalBroker>,
     next_epoch: u64,
     tx: mpsc::UnboundedSender<Cmd>,
     events: mpsc::UnboundedSender<CoreEvent>,
     alive: bool,
-    roster_ready: bool,
+    /// Released dispatches whose batch could not be read, retried after a
+    /// backoff (STRM-850).
     deferred_dispatches: Vec<Dispatch>,
     /// Released dispatches whose agent or chat membership was asleep. Each
     /// engine command re-checks them, so any wake (an explicit activation or
@@ -2512,6 +2530,10 @@ fn sync_human_nickname(
 
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+        // Recovery queued its dispatches in `Engine::new`. Apply them before
+        // the first command, so they are held for the roster even when that
+        // command registers their agent (STRM-810).
+        self.apply_effects();
         while self.alive {
             let sleep = match self.engine.next_deadline() {
                 Some(t) => self.clock.sleep_until(t),
@@ -2548,6 +2570,22 @@ impl Actor {
                 let r = self.add_agent(spec, channel, now);
                 let _ = reply.send(r);
             }
+            Cmd::RosterReady { reply } => {
+                self.starting = false;
+                // Agents still unknown now are misconfigured: their held work
+                // is refreshed like any other and then fails in `open`.
+                let deferred = std::mem::take(&mut self.deferred);
+                for (_, dispatches) in deferred {
+                    for d in dispatches {
+                        self.release_held(d);
+                    }
+                }
+                // Read retries that ran out get another chain at release.
+                if self.revalidation_exhausted && !self.deferred_dispatches.is_empty() {
+                    self.revalidate_dispatches(0);
+                }
+                let _ = reply.send(());
+            }
             Cmd::RemoveMember {
                 project,
                 member,
@@ -2556,15 +2594,13 @@ impl Actor {
                 let r = self.remove_member(&project, member, now);
                 let _ = reply.send(r);
             }
-            Cmd::SetRosterReady { ready, reply } => {
-                self.set_roster_ready(ready);
-                let _ = reply.send(());
-            }
             Cmd::RevalidateDispatches { attempt } => {
                 self.revalidate_dispatches(attempt);
             }
             Cmd::HeldDispatches { reply } => {
-                let _ = reply.send(self.deferred_dispatches.len() + self.blocked_dispatches.len());
+                let waiting: usize = self.deferred.values().map(Vec::len).sum();
+                let _ = reply
+                    .send(waiting + self.deferred_dispatches.len() + self.blocked_dispatches.len());
             }
             Cmd::Opened {
                 agent,
@@ -2865,6 +2901,11 @@ impl Actor {
                 cwd: agent_cwd,
             },
         );
+        // Work recovered for this member before it registered stays held
+        // until `roster_ready`, not released here: during startup a later
+        // registration can still replace this binding (a model member sharing
+        // a plain agent's handle) or roster cleanup can remove the member, so
+        // this adapter isn't necessarily the one that should receive it.
         let tx = self.tx.clone();
         let id = member.id;
         tokio::spawn(async move {
@@ -2885,8 +2926,15 @@ impl Actor {
             .engine
             .leave_project(now, project, member)
             .map_err(|e| e.to_string())?;
-        // Work held until the roster is ready must not be replayed to a
-        // member that just left this project; its work elsewhere stays.
+        // Work held for this member must not be replayed on a channel of the
+        // project it just left, even if it registers again later (for another
+        // project); its work elsewhere stays.
+        if let Some(waiting) = self.deferred.get_mut(&member) {
+            waiting.retain(|d| !channels.contains(&d.channel));
+            if waiting.is_empty() {
+                self.deferred.remove(&member);
+            }
+        }
         self.deferred_dispatches
             .retain(|d| !(d.agent == member && channels.contains(&d.channel)));
         self.blocked_dispatches
@@ -2937,32 +2985,45 @@ impl Actor {
         }
     }
 
-    fn set_roster_ready(&mut self, ready: bool) {
-        self.roster_ready = ready;
-        if !ready {
-            return;
-        }
-        self.revalidate_dispatches(0);
-        // A wake while the roster was not ready skipped the recheck.
-        self.recheck_blocked_dispatches();
-    }
-
-    /// Releases held dispatches once the roster is ready.
+    /// Releases a dispatch held while its agent was not registered yet.
     ///
     /// Registration may have changed what the prompt advertises (e.g. an
     /// agent's own ping answers), and a batch may have been settled or failed
-    /// while it was held: recompose each one, or drop it. If its batch cannot
-    /// be read, neither delivering nor dropping is safe, so keep it held and
-    /// retry after a backoff (STRM-850).
+    /// while it was held: recompose it, or drop it. If its batch cannot be
+    /// read, neither delivering nor dropping is safe, so keep it held and
+    /// retry after a backoff; if its agent fell asleep, park it until a wake
+    /// (STRM-850).
+    fn release_held(&mut self, d: Dispatch) {
+        match self.engine.refresh_dispatch(&d) {
+            DispatchRefresh::Dispatch(d) => self.dispatch(d),
+            DispatchRefresh::Drop => {}
+            DispatchRefresh::Blocked => self.blocked_dispatches.push(d),
+            DispatchRefresh::Retry => self.hold_for_retry(d),
+        }
+    }
+
+    /// Queues a dispatch whose batch could not be read and makes sure one
+    /// revalidation chain is pending for it.
+    fn hold_for_retry(&mut self, d: Dispatch) {
+        // A non-empty queue that has not run out already has a retry pending.
+        let idle = self.deferred_dispatches.is_empty() || self.revalidation_exhausted;
+        self.deferred_dispatches.push(d);
+        if idle {
+            self.revalidation_exhausted = false;
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(revalidation_delay(0)).await;
+                let _ = tx.send(Cmd::RevalidateDispatches { attempt: 1 });
+            });
+        }
+    }
+
     /// Re-checks dispatches parked because their agent or chat membership was
     /// asleep. Runs after every engine command, since a wake can come from an
     /// explicit activation or from a ping in a post, and the batch is still
     /// in flight so `try_pump` cannot release it (STRM-850). A no-op unless
     /// something is parked.
     fn recheck_blocked_dispatches(&mut self) {
-        if !self.roster_ready {
-            return;
-        }
         // Read retries that ran out have no retry pending; restart them so
         // storage that has recovered releases the work (one chain at a time).
         if self.revalidation_exhausted && !self.deferred_dispatches.is_empty() {
@@ -2973,31 +3034,12 @@ impl Actor {
             return;
         }
         let blocked = std::mem::take(&mut self.blocked_dispatches);
-        let mut retry = false;
         for d in blocked {
-            match self.engine.refresh_dispatch(&d) {
-                DispatchRefresh::Dispatch(d) => self.dispatch(d),
-                DispatchRefresh::Drop => {}
-                DispatchRefresh::Blocked => self.blocked_dispatches.push(d),
-                DispatchRefresh::Retry => {
-                    self.deferred_dispatches.push(d);
-                    retry = true;
-                }
-            }
-        }
-        if retry {
-            let tx = self.tx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(revalidation_delay(0)).await;
-                let _ = tx.send(Cmd::RevalidateDispatches { attempt: 1 });
-            });
+            self.release_held(d);
         }
     }
 
     fn revalidate_dispatches(&mut self, attempt: u32) {
-        if !self.roster_ready {
-            return;
-        }
         if attempt == 0 {
             self.revalidation_exhausted = false;
         }
@@ -3040,10 +3082,6 @@ impl Actor {
     }
 
     fn dispatch(&mut self, d: Dispatch) {
-        if !self.roster_ready {
-            self.deferred_dispatches.push(d);
-            return;
-        }
         let key = (d.agent, d.channel);
         match self.slots.get_mut(&key) {
             Some(Slot {
@@ -3086,6 +3124,14 @@ impl Actor {
     fn open(&mut self, d: Dispatch) {
         let (agent, channel) = (d.agent, d.channel);
         let Some(entry) = self.agents.get(&agent) else {
+            // Startup recovery pumps leftovers before the app registers the
+            // roster (STRM-810). Hold the dispatch for an agent that may still
+            // be about to register; once startup is over, an unknown agent is
+            // a real configuration error.
+            if self.starting {
+                self.deferred.entry(agent).or_default().push(d);
+                return;
+            }
             let now = self.clock.now();
             self.engine.delivery_failed(
                 now,
