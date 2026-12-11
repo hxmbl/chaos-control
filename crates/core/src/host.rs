@@ -2453,8 +2453,8 @@ struct Actor {
     agents: HashMap<MemberId, AgentEntry>,
     /// Dispatches that arrived before their agent was registered. Startup
     /// recovery can pump leftover batches before the roster exists (STRM-810),
-    /// so hold them until the agent is registered rather than failing the
-    /// spawn and waiting out a backoff.
+    /// so hold them until the roster is ready rather than failing the spawn
+    /// and waiting out a backoff.
     deferred: HashMap<MemberId, Vec<Dispatch>>,
     /// True until the startup roster has been registered (see
     /// [`Core::roster_ready`]). Only then can an unregistered agent be called
@@ -2897,14 +2897,11 @@ impl Actor {
                 cwd: agent_cwd,
             },
         );
-        // Release anything that was waiting for this agent's adapter. It was
-        // composed before registration set the agent's ping answers, so it is
-        // refreshed first (see `release_held`).
-        if let Some(dispatches) = self.deferred.remove(&member.id) {
-            for d in dispatches {
-                self.release_held(d);
-            }
-        }
+        // Work recovered for this member before it registered stays held
+        // until `roster_ready`, not released here: during startup a later
+        // registration can still replace this binding (a model member sharing
+        // a plain agent's handle) or roster cleanup can remove the member, so
+        // this adapter isn't necessarily the one that should receive it.
         let tx = self.tx.clone();
         let id = member.id;
         tokio::spawn(async move {

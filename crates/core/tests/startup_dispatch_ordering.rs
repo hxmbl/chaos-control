@@ -142,6 +142,16 @@ async fn recovered_dispatches_wait_for_the_agent_roster() {
         "the recovered dispatch waits for its agent to register"
     );
 
+    // A first registration for the same member is replaced before startup
+    // finishes (as a model member can replace a plain agent sharing its
+    // handle): the held work must not go to the adapter it replaced.
+    let replaced = FakeAgent::new(Script::default());
+    let replaced_probe = replaced.clone();
+    restarted
+        .add_agent(spec("bot", replaced), room.main)
+        .await
+        .unwrap();
+
     // Registration turns answer reactions off for this agent; the held
     // prompt was composed before that and must be refreshed on release.
     let recovered_prompts = FakeAgent::new(Script::default());
@@ -149,7 +159,14 @@ async fn recovered_dispatches_wait_for_the_agent_roster() {
     let mut plain = spec("bot", recovered_prompts);
     plain.ping_answers = Some(PingAnswers::Only(Vec::new()));
     restarted.add_agent(plain, room.main).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        probe.observed.lock().unwrap().prompts.is_empty(),
+        "nothing recovered is dispatched before the roster is ready"
+    );
+    assert_eq!(restarted.held_dispatch_count().await.unwrap(), 1);
 
+    restarted.roster_ready().await.unwrap();
     let prompts = wait_for_prompt(&probe, 1).await;
     assert!(
         prompts.iter().any(|p| p.contains("@bot recovered work")),
@@ -165,8 +182,11 @@ async fn recovered_dispatches_wait_for_the_agent_roster() {
         !prompts.iter().any(|p| p.contains("react with chat_react")),
         "released prompt must not advertise answer reactions, got {prompts:#?}"
     );
+    assert!(
+        replaced_probe.observed.lock().unwrap().prompts.is_empty(),
+        "the replaced registration never receives the recovered work"
+    );
 
-    restarted.roster_ready().await.unwrap();
     restarted.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -202,6 +222,7 @@ async fn held_dispatch_is_retried_when_the_batch_read_fails_at_release() {
         .add_agent(spec("bot", agent), room.main)
         .await
         .unwrap();
+    restarted.roster_ready().await.unwrap();
     // Release does not wait for session opening or delivery, so keep the
     // table hidden long enough for a wrongly released dispatch (and the first
     // two revalidations, at 250ms and 500ms) to reach the agent.
@@ -234,7 +255,6 @@ async fn held_dispatch_is_retried_when_the_batch_read_fails_at_release() {
         "the held dispatch is delivered after the read succeeds again, got {prompts:#?}"
     );
     assert_eq!(prompts.len(), 1, "delivered exactly once, got {prompts:#?}");
-    restarted.roster_ready().await.unwrap();
     restarted.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -262,8 +282,8 @@ async fn held_dispatch_waits_for_a_wake_when_the_agent_fell_asleep() {
         .await
         .unwrap();
     restarted.roster_ready().await.unwrap();
-    // The release ran in the actor before add_agent replied, so the dispatch
-    // is either still held or already handed to a session.
+    // The release ran in the actor before roster_ready replied, so the
+    // dispatch is either still held or already handed to a session.
     assert_eq!(
         restarted.held_dispatch_count().await.unwrap(),
         1,
@@ -330,6 +350,7 @@ async fn held_dispatches_are_dropped_for_a_member_removed_from_that_project() {
         .add_agent(spec("bot", agent), other_main)
         .await
         .unwrap();
+    restarted.roster_ready().await.unwrap();
 
     let prompts = wait_for_prompt(&probe, 1).await;
     assert!(
@@ -346,7 +367,6 @@ async fn held_dispatches_are_dropped_for_a_member_removed_from_that_project() {
             .any(|p| p.contains("work in the first project")),
         "held work is not replayed to a member removed from that project, got {prompts:#?}"
     );
-    restarted.roster_ready().await.unwrap();
     restarted.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
