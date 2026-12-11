@@ -573,7 +573,14 @@ impl Conversation {
                                 )
                             })
                             .child(
+                                // A clock is one short, unbreakable word: keep it
+                                // on one line even when the gutter is narrower
+                                // than the glyphs ("00:00" is ~39px at CAPTION).
+                                // Without this GPUI wraps it inside the 32px
+                                // avatar column, leaving a two-line timestamp
+                                // (STRM-767).
                                 div()
+                                    .whitespace_nowrap()
                                     .type_style(text::CAPTION)
                                     .text_color(t.muted)
                                     .child(clock(message.sent_at)),
