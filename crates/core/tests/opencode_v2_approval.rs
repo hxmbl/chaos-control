@@ -1122,6 +1122,46 @@ async fn v2_question_form_is_dismissed_so_the_turn_can_continue() {
     session.close().await;
 }
 
+/// Counts `POST /api/session/{id}/interrupt` calls.
+fn interrupt_route(interrupts: Arc<std::sync::atomic::AtomicUsize>) -> axum::routing::MethodRouter {
+    post(move || {
+        let interrupts = interrupts.clone();
+        async move {
+            interrupts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Json(serde_json::json!({ "data": { "interrupted": true } }))
+        }
+    })
+}
+
+/// After a question reply fails for good, the session retires: OpenCode would
+/// fold the next prompt into the execution still waiting on the question, and
+/// that execution's terminal event would settle the next turn (STRM-855). It
+/// reports `Exited` so the host opens a fresh session, and interrupts the
+/// stuck execution so the server cancels the pending question.
+async fn expect_retired(
+    event_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    interrupts: &std::sync::atomic::AtomicUsize,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = event_rx.recv().await {
+            if let AgentEvent::Exited { .. } = event {
+                return;
+            }
+        }
+        panic!("event channel closed without the session exiting");
+    })
+    .await
+    .expect("a session left waiting on a question is retired, not reused");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while interrupts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stuck execution is interrupted so the server cancels the question"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Serves one SSE frame after the test delivers a prompt, then keeps the stream
 /// open so a turn failure cannot be mistaken for the stream closing.
 async fn question_sse(
@@ -1143,6 +1183,7 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let attempts = Arc::new(AtomicUsize::new(0));
+    let interrupts = Arc::new(AtomicUsize::new(0));
     let prompted = Arc::new(tokio::sync::Notify::new());
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -1190,7 +1231,8 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
                     }
                 }
             }),
-        );
+        )
+        .route("/api/session/s1/interrupt", interrupt_route(interrupts.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1259,6 +1301,7 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
         3,
         "a dismissal is retried a bounded number of times before failing the turn"
     );
+    expect_retired(&mut event_rx, &interrupts).await;
     session.close().await;
 }
 
@@ -1278,6 +1321,7 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let attempts = Arc::new(AtomicUsize::new(0));
+    let interrupts = Arc::new(AtomicUsize::new(0));
     let prompted = Arc::new(tokio::sync::Notify::new());
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -1325,7 +1369,8 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
                     }
                 }
             }),
-        );
+        )
+        .route("/api/session/s1/interrupt", interrupt_route(interrupts.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1399,5 +1444,6 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
         3,
         "a rejection is retried a bounded number of times before failing the turn"
     );
+    expect_retired(&mut event_rx, &interrupts).await;
     session.close().await;
 }
