@@ -974,6 +974,14 @@ impl Engine {
                 .trigger_exists(id)
                 .map_err(|e| PostError::Store(e.to_string()))?
             {
+                if reason.is_ping() {
+                    let rt = self.rt.entry((target.id, channel)).or_default();
+                    rt.note = Some(Arc::from(format!(
+                        "@{} pinged, but no additional wake was created because this message already triggered one",
+                        author.handle
+                    )));
+                    self.publish_status(target.id, channel);
+                }
                 log_event(
                     LogLevel::Debug,
                     target.id,
@@ -1032,6 +1040,12 @@ impl Engine {
                         continue;
                     }
                     Damp::Paused => {
+                        let rt = self.rt.entry((target.id, channel)).or_default();
+                        rt.note = Some(Arc::from(format!(
+                            "@{} hit the ping-pong limit; a human mention lifts it",
+                            author.handle
+                        )));
+                        self.publish_status(target.id, channel);
                         log_event(
                             LogLevel::Debug,
                             target.id,
@@ -1096,6 +1110,14 @@ impl Engine {
                 )
                 .map_err(|e| PostError::Store(e.to_string()))?;
             if !inserted {
+                if reason.is_ping() {
+                    let rt = self.rt.entry((target.id, channel)).or_default();
+                    rt.note = Some(Arc::from(format!(
+                        "@{} pinged, but no additional wake was created because this message already triggered one",
+                        author.handle
+                    )));
+                    self.publish_status(target.id, channel);
+                }
                 log_event(
                     LogLevel::Debug,
                     target.id,

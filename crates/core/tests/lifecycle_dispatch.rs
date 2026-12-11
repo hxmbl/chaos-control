@@ -263,3 +263,63 @@ async fn dropped_ping_does_not_clear_forced_chat_sleep() {
         MembershipState::Sleeping
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retriggered_explicit_ping_explains_no_additional_wake() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", empty_script()).await;
+    let posted = h.core.post(h.hx.id, h.main, "@bot hi", None).await.unwrap();
+    h.quiesce().await;
+
+    // Retriggering an already-handled message is a no-op for dispatch, but an
+    // explicit ping should not disappear without an explanation.
+    h.core.retrigger(posted.id).await.unwrap();
+
+    let status = h.core.status(bot.id, h.main).await.unwrap();
+    let presence = status
+        .presence
+        .expect("an explanation for the ignored ping");
+    assert!(
+        presence.contains("no additional wake was created"),
+        "unexpected presence: {presence}"
+    );
+    assert!(
+        presence.contains("already triggered"),
+        "unexpected presence: {presence}"
+    );
+}
+
+#[test]
+fn paused_ping_pong_republishes_its_reason() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+    s.ensure_project(&p, "Test", None, 0).unwrap();
+    let ch = s.ensure_channel(&p, "main", 0).unwrap();
+    let hx = s.ensure_member(MemberKind::Human, "hx", "Hx").unwrap();
+    let a = s.ensure_member(MemberKind::Agent, "a", "A").unwrap();
+    let bot = s.ensure_member(MemberKind::Agent, "bot", "Bot").unwrap();
+    s.join_project(&p, hx.id, 0).unwrap();
+    s.join_project(&p, a.id, 0).unwrap();
+    s.join_project(&p, bot.id, 0).unwrap();
+    s.join(ch.id, &a, 20, 0).unwrap();
+    s.join(ch.id, &bot, 20, 0).unwrap();
+    s.set_agent_lifecycle(a.id, LifecycleState::Active, false)
+        .unwrap();
+    s.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .unwrap();
+
+    let policy = Policy {
+        max_alternations: 1,
+        ..Policy::default()
+    };
+    let mut e = Engine::new(s, policy, 0).unwrap();
+
+    e.post(1, ping(a.id, ch.id, "@bot first")).unwrap();
+    let _ = e.take_effects();
+    e.post(2, ping(bot.id, ch.id, "@a first")).unwrap();
+    let _ = e.take_effects();
+    e.post(3, ping(a.id, ch.id, "@bot again")).unwrap();
+
+    let presence = e.status(bot.id, ch.id).presence.expect("ping-pong reason");
+    assert!(presence.contains("ping-pong limit"), "{presence}");
+}
