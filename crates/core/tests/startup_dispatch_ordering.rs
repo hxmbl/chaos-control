@@ -114,14 +114,13 @@ async fn assert_in_flight(core: &Core, bot: MemberId, channel: ChannelId) {
     assert_eq!(dispatched.attempts, 1);
 }
 
-/// Restarts on `dir` the way the app does: recovery runs before any agent is
-/// registered, so its dispatches wait for the roster.
+/// Restarts on `dir`: recovery runs before any agent is registered, so its
+/// dispatches wait for the roster. Nothing else touches core first, so the
+/// next command (often `add_agent`) is the first one the actor handles.
 async fn restart(dir: &Path) -> Core {
     let (restarted, _events) = Core::start(config(dir), ManualClock::new(common::T0 + 1))
         .await
         .unwrap();
-    // Mimic startup touching core before agents are registered.
-    restarted.with_engine(|_, _| ()).await.unwrap();
     restarted
 }
 
@@ -136,15 +135,10 @@ async fn recovered_dispatches_wait_for_the_agent_roster() {
     core.shutdown().await;
 
     let restarted = restart(&dir).await;
-    assert_eq!(
-        restarted.held_dispatch_count().await.unwrap(),
-        1,
-        "the recovered dispatch waits for its agent to register"
-    );
-
-    // A first registration for the same member is replaced before startup
-    // finishes (as a model member can replace a plain agent sharing its
-    // handle): the held work must not go to the adapter it replaced.
+    // Registering is the first command after the restart, and that first
+    // registration is replaced before startup finishes (as a model member can
+    // replace a plain agent sharing its handle): the held work must not go to
+    // the adapter it replaced.
     let replaced = FakeAgent::new(Script::default());
     let replaced_probe = replaced.clone();
     restarted

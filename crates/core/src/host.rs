@@ -2530,6 +2530,10 @@ fn sync_human_nickname(
 
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+        // Recovery queued its dispatches in `Engine::new`. Apply them before
+        // the first command, so they are held for the roster even when that
+        // command registers their agent (STRM-810).
+        self.apply_effects();
         while self.alive {
             let sleep = match self.engine.next_deadline() {
                 Some(t) => self.clock.sleep_until(t),
