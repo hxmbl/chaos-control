@@ -220,7 +220,11 @@ impl Http {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_str(&body).map_err(|e| {
-            AgentError::new(AgentErrorKind::Protocol, format!("GET {path}: {e}: {body}"))
+            // The body is provider text; keep it out of the error (STRM-847).
+            AgentError::new(
+                AgentErrorKind::Protocol,
+                format!("GET {path}: response is not JSON: {e}"),
+            )
         })
     }
 
@@ -245,9 +249,11 @@ impl Http {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_str(&body).map_err(|e| {
+            // The body is provider text; keep it out of the error, which can
+            // end a turn and be shown in the channel (STRM-847).
             AgentError::new(
                 AgentErrorKind::Protocol,
-                format!("{method} {path}: {e}: {body}"),
+                format!("{method} {path}: response is not JSON: {e}"),
             )
         })
     }
@@ -607,12 +613,18 @@ async fn stream_events(inner: Arc<SessionInner>) {
         };
         parser.push(&bytes);
         while let Some(frame) = parser.next_frame() {
-            inner.mapper.lock().unwrap().observe(&frame);
+            let turn = {
+                let mut mapper = inner.mapper.lock().unwrap();
+                mapper.observe(&frame);
+                mapper.turn
+            };
             // Awaiting a user decision inline would stall this SSE loop, so
             // approval and question replies are handled on their own task
             // while events keep flowing. One task per frame keeps the loop's
             // scheduling identical to a frame that needs no reply.
-            tokio::spawn(answer_frame(Arc::clone(&inner), frame.data.clone()));
+            // `turn` is the turn this frame belongs to, so a late reply
+            // failure can only end that turn, never a later one.
+            tokio::spawn(answer_frame(Arc::clone(&inner), turn, frame.data.clone()));
             let events = inner.mapper.lock().unwrap().handle(&frame);
             for event in events {
                 inner.events.emit(event);
@@ -648,7 +660,7 @@ const QUESTION_REPLY_ATTEMPTS: usize = 3;
 /// `form.created` and the tool waits for a reply. CC has no question UI, so the
 /// form is cancelled with a message. The tool returns that message to the model
 /// as tool output, which lets the turn finish.
-async fn answer_form(inner: Arc<SessionInner>, value: serde_json::Value) {
+async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: serde_json::Value) {
     let data = value.get("data").unwrap_or(&value);
     let Some(form) = data.get("form") else {
         return;
@@ -709,8 +721,9 @@ async fn answer_form(inner: Arc<SessionInner>, value: serde_json::Value) {
         );
         // The provider is still waiting on the form, so returning here would
         // leave the turn pending forever. Fail it visibly instead.
-        fail_in_flight(
+        fail_turn(
             &inner,
+            turn,
             &AgentError::new(
                 error.kind,
                 format!(
@@ -732,18 +745,22 @@ fn approval_decision_is_correlated(
 
 /// Dispatches a frame that may need a provider reply without blocking the SSE
 /// loop. Every other frame parses and returns immediately.
-async fn answer_frame(inner: Arc<SessionInner>, frame_data: String) {
+async fn answer_frame(inner: Arc<SessionInner>, turn: Option<BatchId>, frame_data: String) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame_data) else {
         return;
     };
     match value.get("type").and_then(|t| t.as_str()) {
-        Some("permission.asked") => answer_permission(inner, value).await,
-        Some("form.created") => answer_form(inner, value).await,
+        Some("permission.asked") => answer_permission(inner, turn, value).await,
+        Some("form.created") => answer_form(inner, turn, value).await,
         _ => {}
     }
 }
 
-async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
+async fn answer_permission(
+    inner: Arc<SessionInner>,
+    frame_turn: Option<BatchId>,
+    value: serde_json::Value,
+) {
     let data = value.get("data").unwrap_or(&value);
     if data.get("sessionID").and_then(|s| s.as_str()) != Some(&*inner.session_id) {
         return;
@@ -829,8 +846,9 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
                 );
                 // The question tool is still waiting: end the turn visibly
                 // rather than leaving it pending with an open event stream.
-                fail_in_flight(
+                fail_turn(
                     &inner,
+                    frame_turn,
                     &AgentError::new(
                         error.kind,
                         format!(
@@ -1035,6 +1053,30 @@ async fn answer_permission(inner: Arc<SessionInner>, value: serde_json::Value) {
                 })
                 .await;
         }
+    }
+}
+
+/// Fails `turn` only while it is still the turn in flight. A reply task can
+/// outlive its turn (interrupted, ended), and the host may already have sent
+/// the next turn on this session; that one must not be failed (STRM-847).
+fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) {
+    let Some(turn) = turn else {
+        return;
+    };
+    let taken = {
+        let mut mapper = inner.mapper.lock().unwrap();
+        if mapper.turn == Some(turn) {
+            mapper.take_turn()
+        } else {
+            None
+        }
+    };
+    if let Some(turn) = taken {
+        inner.events.emit(AgentEvent::TurnFailed {
+            turn,
+            accepted: true,
+            error: error.clone(),
+        });
     }
 }
 

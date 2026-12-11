@@ -1264,6 +1264,17 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
 
 #[tokio::test]
 async fn v2_failed_question_reject_ends_the_turn_and_redacts_the_body() {
+    failed_question_reject_ends_the_turn_and_redacts(StatusCode::INTERNAL_SERVER_ERROR).await;
+}
+
+/// A 200 whose body is not JSON fails the reply too; its body is provider
+/// text and must not reach the turn failure either (STRM-847).
+#[tokio::test]
+async fn v2_question_reject_with_a_non_json_ok_body_redacts_the_body() {
+    failed_question_reject_ends_the_turn_and_redacts(StatusCode::OK).await;
+}
+
+async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -1308,7 +1319,7 @@ async fn v2_failed_question_reject_ends_the_turn_and_redacts_the_body() {
                     async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
                         (
-                            StatusCode::INTERNAL_SERVER_ERROR,
+                            status,
                             "provider body: private question title",
                         )
                     }
