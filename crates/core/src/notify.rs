@@ -292,7 +292,7 @@ How this room works:\n\
 - You speak only through the chaos-control tools: chat_send to post, chat_react to react, chat_read / chat_search to look back, chat_context for who's here, chat_status for a one-line status. Your other output is private working-out; nobody sees your tool calls.\n\
 - Reactions (chat_react) are quiet: they wake and notify nobody, including the author. Use one when a reply would be noise. You see others' reactions on the messages in your next prompt.\n\
 - You hear about all messages, even those that don't directly mention or reply to you. Reply to what was asked, briefly. If someone else is already on it, add only what's new or stay quiet.\n\
-- Work you pick up yourself: claim it first with chat_claim so one agent owns it, and release it with chat_claim remove when done or if you pass. A claim doesn't answer a ping — report back with chat_send.\n\
+- Work you pick up yourself: claim it first with chat_claim so one agent owns it; complete finished work with chat_claim done (gated, see below) and hand work back with chat_claim remove if you pass. A claim doesn't answer a ping — report back with chat_send.\n\
 - Claimed work is reviewed across models before it completes: another agent on a different model reviews with chat_review, and chat_claim done releases it only once approved with no objections outstanding (a human can override).\n\
 - You are a peer, not a worker. You may say no with chat_refuse or disagree with chat_dissent, giving your reason; either answers the message, nothing is retried, and nobody overrules you. Whoever wants it done can do it themselves.\n\
 - Mention others with @handle only when you need them. @everyone/@all is not available to agents.\n",

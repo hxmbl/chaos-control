@@ -55,11 +55,12 @@ fn scope(h: &Harness, agent: MemberId) -> Scope {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_counts_only_different_model_approvals() {
     let h = Harness::new().await;
-    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
-    // Same model through a different harness: a different member, but
-    // the same model — its approval must not count (STRM-342: not just
-    // a different persona on the same model).
-    let same = add_model(&h, "codex", "model-a", "Alpha Two").await;
+    let author = add_model(&h, "fx", "anthropic/claude-opus-5.5", "Alpha Model").await;
+    // Same model through a different harness under its other id
+    // spelling: a different member, but the same canonical model —
+    // its approval must not count (STRM-342: not just a different
+    // persona on the same model).
+    let same = add_model(&h, "codex", "claude-opus-5-5", "Alpha Two").await;
     let diff = add_model(&h, "fx", "model-b", "Beta Model").await;
     let task = h.say("task: ship it").await;
     h.quiesce().await;
@@ -76,7 +77,12 @@ async fn gate_counts_only_different_model_approvals() {
     );
     assert_eq!(
         same_review.review.reviewer_model.as_deref(),
-        Some("model-a")
+        Some("claude-opus-5-5"),
+        "vendor-prefixed and dotted spellings share one canonical key"
+    );
+    assert_eq!(
+        same_review.review.author_model.as_deref(),
+        Some("claude-opus-5-5")
     );
 
     // Blocked: nothing changed, the claim is still open, gate says why.
@@ -122,7 +128,8 @@ async fn objections_and_change_requests_block_until_superseded() {
     let task = h.say("task: first").await;
     h.quiesce().await;
     h.core.claim(author.member.id, task.id, true).await.unwrap();
-    h.core
+    let objected = h
+        .core
         .review(
             reviewer.member.id,
             task.id,
@@ -131,6 +138,10 @@ async fn objections_and_change_requests_block_until_superseded() {
         )
         .await
         .unwrap();
+    assert!(
+        !objected.counts_toward_gate,
+        "only an approve can count, whatever the models"
+    );
     let blocked = h
         .core
         .complete_claim(author.member.id, task.id)
@@ -311,4 +322,59 @@ async fn human_override_completes_past_the_gate_others_cannot() {
     assert!(overridden.changed);
     assert_eq!(overridden.gate.as_ref().unwrap().approvals, 0);
     assert!(h.core.open_claims(h.main).await.unwrap().is_empty());
+
+    // A human who claimed the work themselves can also complete past
+    // the gate (they are the override authority, claimant or not).
+    let own = h.say("task: mine").await;
+    h.quiesce().await;
+    h.core.claim(h.hx.id, own.id, true).await.unwrap();
+    let own_done = h.core.complete_claim(h.hx.id, own.id).await.unwrap();
+    assert!(own_done.completed);
+    assert!(own_done.changed);
+}
+
+/// Reviews bind to the claim episode they reviewed (STRM-342): an
+/// approval from a released episode must not complete a same-
+/// millisecond reclaim by the same agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_does_not_carry_into_a_reclaimed_episode() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: episode check").await;
+    h.quiesce().await;
+
+    // The manual clock never advances in this test: every event
+    // shares one millisecond, so only episode identity can tell the
+    // two claims apart.
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+    h.core
+        .review(reviewer.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    // Hand the claim back and take it again: a new episode.
+    h.core
+        .claim(author.member.id, task.id, false)
+        .await
+        .unwrap();
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed, "old episode's approval must not carry");
+    assert_eq!(blocked.gate.as_ref().unwrap().approvals, 0);
+
+    h.core
+        .review(reviewer.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
 }
