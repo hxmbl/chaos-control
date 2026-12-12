@@ -332,9 +332,10 @@ struct Attached {
     /// Bounded retry budget for a failed pin payload fetch; a fresh pin or
     /// snapshot resets it.
     pin_payload_retries: u8,
-    /// Messages a live reaction event touched: newer than any reactions
-    /// snapshot in flight, so a read must not replace their live state.
-    reactions_live: HashSet<ct::MessageId>,
+    /// Reaction identities touched by live events: newer than any reactions
+    /// snapshot in flight, so hydration must not overwrite that live state.
+    /// Keyed by (message, member, emoji).
+    reactions_live: HashSet<(ct::MessageId, ct::MemberId, Arc<str>)>,
     /// The newest seq applied to the log from core. Read receipts ack through
     /// this, not through rows inserted for navigation (a pinned-message
     /// jump), which may never have been shown as channel history.
@@ -1759,19 +1760,17 @@ impl ChatStore {
         let Some(attached) = &self.core else {
             return;
         };
-        if attached.channel != self.selected {
+        let Some(through) =
+            Self::read_ack_watermark(attached.max_applied_seq, attached.channel, self.selected)
+        else {
             return;
-        }
-        // Ack only what was applied to the log from core: a row inserted for
-        // a pinned-message jump is navigation, not shown history, and its
-        // seq must not cover messages the view has not applied.
-        let through = attached.max_applied_seq;
+        };
         let core = attached.link.core.clone();
         let (Some(human), Some(main)) = (attached.link.human, attached.link.main()) else {
             return;
         };
         cx.spawn(async move |_, _| {
-            if let Err(e) = core.mark_read(human, main, through).await {
+            if let Err(e) = core.mark_read(human, main, Some(through)).await {
                 crate::debug::log(
                     crate::debug::Level::Error,
                     "store",
@@ -1780,6 +1779,21 @@ impl ChatStore {
             }
         })
         .detach();
+    }
+
+    /// The seq a read receipt may advance to: only a message actually applied
+    /// to the log. `None` means nothing has been applied (e.g. switched away
+    /// and back before history loaded), so no ack should be sent - acking with
+    /// an absent watermark would be interpreted as the channel head.
+    fn read_ack_watermark(
+        max_applied_seq: Option<ct::Seq>,
+        attached_channel: Id,
+        selected: Id,
+    ) -> Option<ct::Seq> {
+        if attached_channel != selected {
+            return None;
+        }
+        max_applied_seq
     }
 
     /// Switches to `channel` and reveals `message`, resolving its row now:
@@ -4103,7 +4117,7 @@ impl ChatStore {
                 // A live change is newer than any reactions snapshot in
                 // flight; load_reactions keeps it over the read.
                 if let Some(a) = self.core.as_mut() {
-                    a.reactions_live.insert(message);
+                    a.reactions_live.insert((message, member, emoji.clone()));
                 }
                 let row = seen.get(&message).copied();
                 let list = reactions.entry(message).or_default();
@@ -4209,22 +4223,7 @@ impl ChatStore {
         let Some(attached) = &mut self.core else {
             return;
         };
-        let mut rows = Vec::new();
-        let mut fresh: HashMap<ct::MessageId, Vec<ct::Reaction>> = HashMap::new();
-        for r in reactions {
-            if attached.link.main() == Some(r.channel) {
-                fresh.entry(r.message).or_default().push(r);
-            }
-        }
-        for (message, list) in fresh {
-            if attached.reactions_live.contains(&message) {
-                continue;
-            }
-            if let Some(&row) = attached.seen.get(&message) {
-                rows.push(row);
-            }
-            attached.reactions.insert(message, list);
-        }
+        let mut rows = Self::reconcile_loaded_reactions(attached, reactions);
         if !rows.is_empty() {
             rows.sort_unstable();
             cx.emit(StoreEvent::Reactions {
@@ -4233,6 +4232,90 @@ impl ChatStore {
             });
         }
         cx.notify();
+    }
+
+    /// Merges a persisted reactions snapshot into live state. Reactions whose
+    /// (message, member, emoji) identity was touched by a live event keep the
+    /// live state (so live adds/removals win). Untouched identities come from
+    /// the persisted snapshot. Returns rows that changed.
+    fn reconcile_loaded_reactions(
+        attached: &mut Attached,
+        reactions: Vec<ct::Reaction>,
+    ) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut fresh: HashMap<ct::MessageId, Vec<ct::Reaction>> = HashMap::new();
+        for r in reactions {
+            if attached.link.main() == Some(r.channel) {
+                fresh.entry(r.message).or_default().push(r);
+            }
+        }
+        for (message, persisted) in fresh {
+            let merged = Self::merge_reactions_for_message(
+                attached.reactions.get(&message),
+                persisted,
+                &attached.reactions_live,
+                message,
+            );
+            if let Some(&row) = attached.seen.get(&message) {
+                rows.push(row);
+            }
+            attached.reactions.insert(message, merged);
+        }
+        rows
+    }
+
+    /// Identity-level reaction merge for one message.
+    ///
+    /// - Identities touched by live events keep the current live state
+    ///   (preserving live additions and live removals).
+    /// - Identities not touched by live events come from the persisted
+    ///   snapshot.
+    ///
+    /// This makes hydration order-independent: the same final state results
+    /// whether live events arrived before or after the snapshot was loaded.
+    fn merge_reactions_for_message(
+        live: Option<&Vec<ct::Reaction>>,
+        persisted: Vec<ct::Reaction>,
+        reactions_live: &HashSet<(ct::MessageId, ct::MemberId, Arc<str>)>,
+        message: ct::MessageId,
+    ) -> Vec<ct::Reaction> {
+        let live_touched = |member: ct::MemberId, emoji: &Arc<str>| {
+            reactions_live.contains(&(message, member, emoji.clone()))
+        };
+
+        let any_live_touched = live
+            .is_some_and(|l| l.iter().any(|r| live_touched(r.member, &r.emoji)))
+            || persisted.iter().any(|r| live_touched(r.member, &r.emoji));
+        if !any_live_touched {
+            return persisted;
+        }
+
+        let mut merged: Vec<ct::Reaction> = Vec::new();
+        let mut seen: HashSet<(ct::MemberId, Arc<str>)> = HashSet::new();
+
+        for r in persisted {
+            if live_touched(r.member, &r.emoji) {
+                continue;
+            }
+            let key = (r.member, r.emoji.clone());
+            if seen.insert(key) {
+                merged.push(r);
+            }
+        }
+
+        if let Some(live) = live {
+            for r in live {
+                if !live_touched(r.member, &r.emoji) {
+                    continue;
+                }
+                let key = (r.member, r.emoji.clone());
+                if seen.insert(key) {
+                    merged.push(r.clone());
+                }
+            }
+        }
+
+        merged
     }
 
     /// Caches pinned message payloads so the strip can preview and jump to pins
@@ -6404,6 +6487,203 @@ mod apply_core_event_tests {
         assert_eq!(
             store.core.as_ref().unwrap().ping_answers,
             Some(vec!["👍".to_string()])
+        );
+    }
+
+    #[test]
+    fn read_ack_watermark_requires_applied_history() {
+        let channel = Id(10);
+        // No applied history: switching away/back before history loads must not ack.
+        assert_eq!(ChatStore::read_ack_watermark(None, channel, channel), None);
+        // Applied history: ack through the applied seq only.
+        assert_eq!(
+            ChatStore::read_ack_watermark(Some(42), channel, channel),
+            Some(42)
+        );
+        // Different selected channel: never ack.
+        assert_eq!(
+            ChatStore::read_ack_watermark(Some(42), channel, Id(99)),
+            None
+        );
+    }
+
+    #[test]
+    fn load_reactions_merges_persisted_and_live_by_identity() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let mut store = store_with_main(app_channel);
+        let generation = store.bump_project_generation();
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        attach_core_for_project(&mut store, generation, app_channel, project);
+
+        let human = ct::MemberId(1);
+        let other = ct::MemberId(2);
+        let msg = ct::MessageId(7);
+
+        let attached = store.core.as_mut().unwrap();
+        attached.seen.insert(msg, 0);
+        // Live event added B before hydration; A existed only in persisted snapshot.
+        attached.reactions.insert(
+            msg,
+            vec![ct::Reaction {
+                message: msg,
+                channel: main,
+                member: other,
+                emoji: Arc::from("🔥"),
+                created_at: 200,
+            }],
+        );
+        attached
+            .reactions_live
+            .insert((msg, other, Arc::from("🔥")));
+
+        let persisted = vec![
+            ct::Reaction {
+                message: msg,
+                channel: main,
+                member: human,
+                emoji: Arc::from("👍"),
+                created_at: 100,
+            },
+            ct::Reaction {
+                message: msg,
+                channel: main,
+                member: other,
+                emoji: Arc::from("🔥"),
+                created_at: 100,
+            },
+        ];
+
+        let rows = ChatStore::reconcile_loaded_reactions(attached, persisted);
+        assert_eq!(rows, vec![0]);
+
+        let list = attached.reactions.get(&msg).unwrap();
+        assert!(
+            list.iter()
+                .any(|r| r.member == human && r.emoji.as_ref() == "👍"),
+            "persisted untouched reaction A must survive hydration"
+        );
+        assert!(
+            list.iter()
+                .any(|r| r.member == other && r.emoji.as_ref() == "🔥"),
+            "live-added reaction B must survive hydration"
+        );
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn load_reactions_preserves_live_removal_and_is_order_independent() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let human = ct::MemberId(1);
+        let other = ct::MemberId(2);
+        let msg = ct::MessageId(7);
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        let persisted = vec![ct::Reaction {
+            message: msg,
+            channel: main,
+            member: human,
+            emoji: Arc::from("👍"),
+            created_at: 100,
+        }];
+
+        // Case 1: live removal/addition happened before hydration.
+        let mut store = store_with_main(app_channel);
+        let generation = store.bump_project_generation();
+        attach_core_for_project(&mut store, generation, app_channel, project.clone());
+        {
+            let attached = store.core.as_mut().unwrap();
+            attached.seen.insert(msg, 0);
+            // A was removed live (identity touched, not present in live state).
+            attached.reactions.insert(msg, vec![]);
+            attached
+                .reactions_live
+                .insert((msg, human, Arc::from("👍")));
+            // B was added live.
+            attached
+                .reactions
+                .get_mut(&msg)
+                .unwrap()
+                .push(ct::Reaction {
+                    message: msg,
+                    channel: main,
+                    member: other,
+                    emoji: Arc::from("🔥"),
+                    created_at: 200,
+                });
+            attached
+                .reactions_live
+                .insert((msg, other, Arc::from("🔥")));
+            let rows = ChatStore::reconcile_loaded_reactions(attached, persisted.clone());
+            assert_eq!(rows, vec![0]);
+        }
+        let list = store.core.as_ref().unwrap().reactions.get(&msg).unwrap();
+        assert!(
+            !list
+                .iter()
+                .any(|r| r.member == human && r.emoji.as_ref() == "👍"),
+            "live removal must not be restored by hydration"
+        );
+        assert!(
+            list.iter()
+                .any(|r| r.member == other && r.emoji.as_ref() == "🔥"),
+            "live addition must be preserved"
+        );
+        assert_eq!(list.len(), 1);
+        let final_state = list.clone();
+
+        // Case 2: hydration first, then live events, then late hydration.
+        let mut store2 = store_with_main(app_channel);
+        let generation2 = store2.bump_project_generation();
+        attach_core_for_project(&mut store2, generation2, app_channel, project);
+        {
+            let attached = store2.core.as_mut().unwrap();
+            attached.seen.insert(msg, 0);
+            // Hydration first.
+            let rows = ChatStore::reconcile_loaded_reactions(attached, persisted.clone());
+            assert_eq!(rows, vec![0]);
+            // Live removal of A.
+            if let Some(list) = attached.reactions.get_mut(&msg) {
+                list.retain(|r| !(r.member == human && r.emoji.as_ref() == "👍"));
+            }
+            attached
+                .reactions_live
+                .insert((msg, human, Arc::from("👍")));
+            // Live addition of B.
+            attached
+                .reactions
+                .entry(msg)
+                .or_default()
+                .push(ct::Reaction {
+                    message: msg,
+                    channel: main,
+                    member: other,
+                    emoji: Arc::from("🔥"),
+                    created_at: 200,
+                });
+            attached
+                .reactions_live
+                .insert((msg, other, Arc::from("🔥")));
+            // Late hydration arrives after live events.
+            let rows = ChatStore::reconcile_loaded_reactions(attached, persisted);
+            assert_eq!(rows, vec![0]);
+        }
+        let list2 = store2.core.as_ref().unwrap().reactions.get(&msg).unwrap();
+        assert!(
+            !list2
+                .iter()
+                .any(|r| r.member == human && r.emoji.as_ref() == "👍"),
+            "live removal must remain after late hydration"
+        );
+        assert!(
+            list2
+                .iter()
+                .any(|r| r.member == other && r.emoji.as_ref() == "🔥"),
+            "live addition must remain after late hydration"
+        );
+        assert_eq!(
+            list2, &final_state,
+            "final reaction state must be order-independent"
         );
     }
 
