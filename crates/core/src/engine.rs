@@ -415,6 +415,15 @@ impl GateSummary {
     pub fn passes(&self) -> bool {
         self.approvals >= 1 && self.objected.is_empty() && self.changes_requested.is_empty()
     }
+
+    /// The persisted audit form stored on the claim release
+    /// (STRM-342): the gate state the completion closed under.
+    pub fn snapshot(&self) -> String {
+        format!(
+            "approvals={} objected={:?} changes_requested={:?}",
+            self.approvals, self.objected, self.changes_requested
+        )
+    }
 }
 
 /// What [`Engine::review`] recorded.
@@ -1593,7 +1602,7 @@ impl Engine {
             let timed_out_previous = match &open {
                 Some(previous) => {
                     self.store
-                        .close_open_claim(m.channel, message, now, "timeout")?;
+                        .close_open_claim(m.channel, message, now, "timeout", None)?;
                     self.push_claim_event(m.channel, message, previous.agent, false);
                     true
                 }
@@ -1605,14 +1614,17 @@ impl Engine {
                 .store
                 .agent_worktree(member, m.channel)?
                 .map(|w| w.path);
-            let mine = Claim {
+            let mut mine = Claim {
+                id: 0,
                 channel: m.channel,
                 message,
                 agent: member,
                 claimed_at: now,
                 worktree_path,
             };
-            if self.store.insert_claim(&mine)? {
+            let inserted_id = self.store.insert_claim(&mine)?;
+            if inserted_id != 0 {
+                mine.id = inserted_id;
                 self.effects.push(Effect::Event(Box::new(CoreEvent::Claim {
                     channel: m.channel,
                     message,
@@ -1658,7 +1670,7 @@ impl Engine {
                         .member(member)?
                         .is_some_and(|mm| mm.kind == MemberKind::Human);
                     let mine = open.agent == member;
-                    if !gate.passes() && mine {
+                    if !gate.passes() && mine && !is_human {
                         return Ok(ClaimOutcome {
                             changed: false,
                             claim: Some(open.clone()),
@@ -1677,9 +1689,14 @@ impl Engine {
                         });
                     }
                     let reason = if gate.passes() { "done" } else { "override" };
-                    let changed = self
-                        .store
-                        .close_open_claim(m.channel, message, now, reason)?;
+                    let snapshot = gate.snapshot();
+                    let changed = self.store.close_open_claim(
+                        m.channel,
+                        message,
+                        now,
+                        reason,
+                        Some(&snapshot),
+                    )?;
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
                     }
@@ -1732,9 +1749,13 @@ impl Engine {
                             gate: None,
                         });
                     }
-                    let changed =
-                        self.store
-                            .close_open_claim(m.channel, message, now, "force_released")?;
+                    let changed = self.store.close_open_claim(
+                        m.channel,
+                        message,
+                        now,
+                        "force_released",
+                        None,
+                    )?;
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
                     }
@@ -1945,20 +1966,16 @@ impl Engine {
         })));
     }
 
-    /// The member's model key (`model_members` model id, else its model
-    /// name), lowercased for comparison; `None` when the member has no
-    /// model row (humans, legacy harness agents).
+    /// The member's canonical model key via the shared harness
+    /// grouping (`anthropic/claude-opus-5.5` on fx and
+    /// `claude-opus-5-5` on Claude Code are one model); `None` when
+    /// the member has no model row (humans, legacy harness agents).
     fn model_key(&self, member: MemberId) -> Result<Option<Arc<str>>, PostError> {
         let mm = crate::roster::model_member(self.conn(), member)
             .map_err(|e| PostError::Store(e.to_string()))?;
         Ok(mm.map(|mm| {
-            Arc::from(
-                mm.model
-                    .as_deref()
-                    .unwrap_or(mm.model_name.as_ref())
-                    .trim()
-                    .to_ascii_lowercase(),
-            )
+            let info = crate::harness::ModelInfo::new(mm.model.as_deref(), mm.model_name.as_ref());
+            Arc::from(crate::harness::model_key(&mm.harness, &info))
         }))
     }
 
@@ -2016,6 +2033,7 @@ impl Engine {
                 .filter(|n| !n.is_empty())
                 .map(|n| Arc::from(n.chars().take(500).collect::<String>())),
             created_at: now,
+            claim_id: Some(open.id),
         };
         self.store.insert_review(&review)?;
         self.effects.push(Effect::Event(Box::new(CoreEvent::Review {
@@ -2024,8 +2042,8 @@ impl Engine {
             member: reviewer,
             outcome,
         })));
-        let counts_toward_gate =
-            Self::counts_toward_gate(&review.reviewer_model, &review.author_model);
+        let counts_toward_gate = outcome == ReviewOutcome::Approve
+            && Self::counts_toward_gate(&review.reviewer_model, &review.author_model);
         Ok(Reviewed {
             review,
             counts_toward_gate,
@@ -2043,7 +2061,7 @@ impl Engine {
     ) -> Result<GateSummary, PostError> {
         let mut latest: HashMap<MemberId, Review> = HashMap::new();
         for r in self.store.reviews_for_message(channel, message)? {
-            if r.author == open.agent && r.created_at >= open.claimed_at {
+            if r.claim_id == Some(open.id) {
                 latest.insert(r.reviewer, r);
             }
         }

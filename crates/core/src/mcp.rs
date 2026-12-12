@@ -201,7 +201,8 @@ pub fn tools() -> Vec<Tool> {
             schema(
                 json!({"type": "object", "required": ["message_id"], "properties": {
                     "message_id": {"type": "integer", "description": "The message to claim or release (in this project)."},
-                    "remove": {"type": "boolean", "description": "Release your claim instead of claiming."}
+                    "remove": {"type": "boolean", "description": "Release your claim instead of claiming."},
+                    "done": {"type": "boolean", "description": "Complete the claimed work through the cross-model review gate (implies release; STRM-342)."}
                 }}),
             ),
         ),
@@ -664,7 +665,7 @@ pub fn call_tool(
                 "ping_answer_reactions": engine.ping_answers(scope.agent, scope.channel).to_list(),
                 "recent_reactions": engine.store().recent_reactions(scope.channel, 10)?
                     .iter().map(|r| recent_reaction_view(engine, r)).collect::<Vec<_>>(),
-                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; release it when done) — a claim does not answer a ping, so still report back, and claimed work completes only after a different-model review approves it (chat_review / chat_claim done). If you want isolation, chat_worktree creates your own git worktree to work in by path. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
+                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; complete finished work with chat_claim done:true, hand it back with remove:true) — a claim does not answer a ping, so still report back, and claimed work completes only after a different-model review approves it (chat_review / chat_claim done). If you want isolation, chat_worktree creates your own git worktree to work in by path. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
             }))
         }
         "chat_read" => {

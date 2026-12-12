@@ -2111,22 +2111,24 @@ impl Store {
         open_claims(self.project_workspace(&project)?, channel)
     }
     /// Records `claim` as open, unless the message already has an open
-    /// claim or is not in `claim.channel`. Returns whether it was
-    /// inserted (STRM-340).
-    pub fn insert_claim(&self, claim: &Claim) -> Result<bool> {
+    /// claim or is not in `claim.channel`. Returns the new claim
+    /// episode's id, or 0 when nothing was inserted (STRM-340).
+    pub fn insert_claim(&self, claim: &Claim) -> Result<i64> {
         let project = self
             .project_for_channel(claim.channel)
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         insert_claim(self.project_workspace(&project)?, claim)
     }
     /// Closes the open claim on `message` with `reason`, whoever holds
-    /// it. Returns whether a claim was open (STRM-340).
+    /// it, persisting `gate` (the review-gate snapshot) when given.
+    /// Returns whether a claim was open (STRM-340).
     pub fn close_open_claim(
         &self,
         channel: ChannelId,
         message: MessageId,
         now: Millis,
         reason: &str,
+        gate: Option<&str>,
     ) -> Result<bool> {
         let project = self
             .project_for_channel(channel)
@@ -2137,6 +2139,7 @@ impl Store {
             message,
             now,
             reason,
+            gate,
         )
     }
     /// Closes `agent`'s open claim on `message` with `reason`, leaving
@@ -2849,6 +2852,15 @@ CREATE TABLE reviews (
 );
 CREATE INDEX reviews_by_target ON reviews (target_id, created_at, id);
 CREATE INDEX reviews_by_channel ON reviews (channel_id, created_at, id);
+"#,
+    // Review-gate audit hardening (STRM-342 review): the release
+    // record persists the gate snapshot it closed under, and each
+    // review binds to the claim episode (claims.id) it reviewed, so
+    // a same-millisecond reclaim cannot inherit the old episode's
+    // approvals through a timestamp filter.
+    r#"
+ALTER TABLE claims ADD COLUMN release_gate TEXT;
+ALTER TABLE reviews ADD COLUMN claim_id INTEGER;
 "#,
 ];
 
@@ -5034,15 +5046,16 @@ pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
 
 // ---------- claims (STRM-340) ----------
 
-const CLAIM_COLS: &str = "channel_id, message_id, agent_id, claimed_at, worktree_path";
+const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at, worktree_path";
 
 fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
     Ok(Claim {
-        channel: ChannelId(r.get(0)?),
-        message: MessageId(r.get(1)?),
-        agent: MemberId(r.get(2)?),
-        claimed_at: r.get::<_, i64>(3)? as Millis,
-        worktree_path: r.get::<_, Option<String>>(4)?.map(Arc::from),
+        id: r.get(0)?,
+        channel: ChannelId(r.get(1)?),
+        message: MessageId(r.get(2)?),
+        agent: MemberId(r.get(3)?),
+        claimed_at: r.get::<_, i64>(4)? as Millis,
+        worktree_path: r.get::<_, Option<String>>(5)?.map(Arc::from),
     })
 }
 
@@ -5072,8 +5085,8 @@ pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
 /// Records a claim as open. The insert selects through `messages` and
 /// WHERE NOT EXISTS an open claim, so a message from another channel,
 /// or one already claimed, inserts nothing.
-pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<bool> {
-    Ok(c.execute(
+pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
+    let inserted = c.execute(
         "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state, worktree_path)
          SELECT channel_id, id, ?3, ?4, 'open', ?5 FROM messages
          WHERE id = ?1 AND channel_id = ?2
@@ -5085,21 +5098,29 @@ pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<bool> {
             claim.claimed_at as i64,
             claim.worktree_path.as_ref().map(|p| p.as_ref()),
         ],
-    )? == 1)
+    )?;
+    Ok(if inserted == 1 {
+        c.last_insert_rowid()
+    } else {
+        0
+    })
 }
 
-/// Closes whoever's open claim is on the message, recording why.
+/// Closes whoever's open claim is on the message, recording why and
+/// the gate snapshot (`gate`) the release closed under, when given.
 pub fn close_open_claim(
     c: &Connection,
     channel: ChannelId,
     message: MessageId,
     now: Millis,
     reason: &str,
+    gate: Option<&str>,
 ) -> Result<bool> {
     Ok(c.execute(
-        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
+        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4,
+                release_gate = ?5
          WHERE channel_id = ?1 AND message_id = ?2 AND state = 'open'",
-        params![channel.0, message.0, now as i64, reason],
+        params![channel.0, message.0, now as i64, reason, gate],
     )? == 1)
 }
 
@@ -5172,7 +5193,7 @@ pub fn delete_agent_worktree(c: &Connection, agent: MemberId, channel: ChannelId
 
 // ---------- reviews (STRM-342) ----------
 
-const REVIEW_COLS: &str = "channel_id, target_id, author_id, reviewer_id, reviewer_model, author_model, outcome, note, created_at";
+const REVIEW_COLS: &str = "channel_id, target_id, author_id, reviewer_id, reviewer_model, author_model, outcome, note, created_at, claim_id";
 
 fn review_from_row(r: &Row<'_>) -> rusqlite::Result<Review> {
     Ok(Review {
@@ -5185,13 +5206,16 @@ fn review_from_row(r: &Row<'_>) -> rusqlite::Result<Review> {
         outcome: ReviewOutcome::parse(&r.get::<_, String>(6)?).unwrap_or(ReviewOutcome::Object),
         note: r.get::<_, Option<String>>(7)?.map(Arc::from),
         created_at: r.get::<_, i64>(8)? as Millis,
+        claim_id: r.get(9)?,
     })
 }
 
 /// Records a review of claimed work.
 pub fn insert_review(c: &Connection, review: &Review) -> Result<()> {
     c.execute(
-        &format!("INSERT INTO reviews ({REVIEW_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        &format!(
+            "INSERT INTO reviews ({REVIEW_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
         params![
             review.channel.0,
             review.target.0,
@@ -5202,6 +5226,7 @@ pub fn insert_review(c: &Connection, review: &Review) -> Result<()> {
             review.outcome.as_str(),
             review.note.as_ref().map(|n| n.as_ref()),
             review.created_at as i64,
+            review.claim_id,
         ],
     )?;
     Ok(())
@@ -5216,7 +5241,7 @@ pub fn reviews_for_message(
     let mut stmt = c.prepare_cached(&format!(
         "SELECT {REVIEW_COLS} FROM reviews
          WHERE channel_id = ?1 AND target_id = ?2
-         ORDER BY created_at, id"
+         ORDER BY id"
     ))?;
     stmt.query_map(params![channel.0, target.0], review_from_row)?
         .collect()
@@ -5227,7 +5252,7 @@ pub fn recent_reviews(c: &Connection, channel: ChannelId, limit: usize) -> Resul
     let mut stmt = c.prepare_cached(&format!(
         "SELECT {REVIEW_COLS} FROM reviews
          WHERE channel_id = ?1
-         ORDER BY created_at DESC, id DESC LIMIT ?2"
+         ORDER BY id DESC LIMIT ?2"
     ))?;
     let mut rows: Vec<Review> = stmt
         .query_map(params![channel.0, limit as i64], review_from_row)?

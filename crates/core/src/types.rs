@@ -394,6 +394,9 @@ pub struct Receipt {
 /// human) stay in the store as history; this type is the open one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
+    /// The claim episode's row id: reviews bind to it (STRM-342), so a
+    /// reclaim starts a fresh gate even in the same millisecond.
+    pub id: i64,
     pub channel: ChannelId,
     pub message: MessageId,
     pub agent: MemberId,
@@ -457,6 +460,9 @@ pub struct Review {
     pub outcome: ReviewOutcome,
     pub note: Option<Arc<str>>,
     pub created_at: Millis,
+    /// The claim episode (`claims.id`) this review was recorded
+    /// against; the gate counts only reviews for the current episode.
+    pub claim_id: Option<i64>,
 }
 
 /// An agent's chosen git worktree for a channel (STRM-692): their own
