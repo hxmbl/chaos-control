@@ -647,12 +647,21 @@ precedence is `Unresponsive > global Sleeping > chat Sleeping`
 
 Presence is one line for the Agent Status tooltip. A red agent's reason wins;
 otherwise a busy agent shows `chat_status`, then `working: <activity>`, then
-the last runtime note, then `working`; an idle agent shows the last runtime
-note, then `chat_status`; a backing-off agent shows `retrying delivery (...)`.
+the last runtime note, then `working (no activity reported)` (STRM-797: a
+busy turn whose adapter reported no label names the silence); an idle agent
+shows the last runtime note, then `chat_status`; a backing-off agent shows
+`retrying delivery (...)`.
 With no in-memory note, an idle agent whose latest direct-ping obligation
 resolved `ignored` still shows "read, chose not to reply" (STRM-766) — the
 one presence note rebuilt from the store rather than engine memory.
 Never part of the chat log.
+
+The CLI log (same sink as the engine's dispatch/turn-ended lines, which
+carry outcome and duration) announces agent state changes with channel
+(`Bot #main state sleeping -> Active`) and meaningful activity changes
+(`Bot #main activity: checking Linear`); bare working flips — turns
+starting and ending with no label — stay quiet, so a quiet agent in the
+log is waiting, not merely between flips (STRM-797).
 
 ## Running it
 

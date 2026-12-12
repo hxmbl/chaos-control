@@ -727,7 +727,11 @@ impl Engine {
                 (Some(w), Some(n)) => Arc::from(format!("{w} — {n}")),
                 (Some(w), None) => w,
                 (None, Some(n)) => Arc::from(format!("working: {n}")),
-                (None, None) => Arc::from("working"),
+                // STRM-797: a busy turn with no agent status and no
+                // adapter activity label names the silence instead of
+                // a bare "working", so a labelled agent, an unlabelled
+                // working agent, and an idle one tell apart in logs.
+                (None, None) => Arc::from("working (no activity reported)"),
             })
         } else if rt.retry_at.is_some() {
             Some(with_suppressed(Arc::from(format!(

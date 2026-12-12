@@ -439,6 +439,33 @@ fn suppressed_ping_keeps_bare_working_status_readable_as_working() {
     );
 }
 
+/// STRM-797: a busy turn with no agent status and no adapter activity
+/// label says so, instead of a bare "working" that reads the same
+/// whether the adapter reported anything or not.
+#[test]
+fn busy_turn_without_activity_names_the_silence() {
+    let (mut e, hx, bot, ch) = engine();
+    e.post(1, ping(hx.id, ch, "@bot hi")).unwrap();
+    assert_eq!(
+        e.status(bot.id, ch).presence.as_deref(),
+        Some("working (no activity reported)")
+    );
+
+    // Once the adapter reports activity, the label takes over.
+    e.agent_event(
+        2,
+        bot.id,
+        ch,
+        AgentEvent::Activity {
+            label: Arc::from("running tests"),
+        },
+    );
+    assert_eq!(
+        e.status(bot.id, ch).presence.as_deref(),
+        Some("working: running tests")
+    );
+}
+
 /// A ping suppressed mid-turn must not hide an exit error: the exit error
 /// still reaches presence, with the explanation kept alongside it.
 #[test]
