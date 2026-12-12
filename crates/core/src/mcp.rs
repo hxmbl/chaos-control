@@ -352,6 +352,19 @@ fn message_view(engine: &Engine, m: &Message) -> Value {
     if !reactions.is_empty() {
         v["reactions"] = json!(reactions);
     }
+    // STRM-766: who was pinged by this message, read it, and chose not to
+    // reply — distinct from not delivered (still open) or unread (no
+    // obligation outcome yet).
+    if let Ok(ignored) = engine.store().read_no_reply_by(m.channel, m.id) {
+        let read_no_reply_by: Vec<Value> = ignored
+            .iter()
+            .filter_map(|id| engine.store().member(*id).ok().flatten())
+            .map(|a| json!({"handle": a.handle, "name": a.name}))
+            .collect();
+        if !read_no_reply_by.is_empty() {
+            v["read_no_reply_by"] = json!(read_no_reply_by);
+        }
+    }
     if truncated {
         v["truncated"] = json!(true);
     }
