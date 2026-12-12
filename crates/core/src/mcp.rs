@@ -207,9 +207,10 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_worktree",
-            "Get your own git worktree for this project (creating it if needed), or remove it with remove: true (STRM-692). Your worktree is a separate checkout on branch chaos/<you>, clean from HEAD, at the returned path: work there by that absolute path so parallel agents never touch each other's files. Getting it again returns the same worktree. Removing refuses while it has uncommitted changes; your branch is kept either way. Claims you place while you have a worktree record its path.",
+            "Get your own git worktree for this project (creating it if needed), or remove it with remove: true (STRM-692). Your worktree is a separate checkout on branch chaos/<you>-<channel>, clean from HEAD, at the returned path: work there by that absolute path so parallel agents never touch each other's files. Getting it again returns the same worktree. Removing refuses while it has uncommitted changes (ignored files only, e.g. build output, refuse too unless force: true discards them with the checkout); your branch is kept either way. Claims you place while you have a worktree record its path.",
             schema(json!({"type": "object", "properties": {
-                "remove": {"type": "boolean", "description": "Remove your worktree (only when clean) instead of getting or creating it."}
+                "remove": {"type": "boolean", "description": "Remove your worktree (only when clean) instead of getting or creating it."},
+                "force": {"type": "boolean", "description": "With remove: also discard ignored files (e.g. build output) with the checkout. Never discards tracked or untracked work."}
             }})),
         ),
         Tool::new(
@@ -401,6 +402,20 @@ fn message_view(engine: &Engine, m: &Message) -> Value {
         v["truncated"] = json!(true);
     }
     v
+}
+
+/// The `chat_worktree` result shape (STRM-692), shared by the in-actor
+/// handler and the host's off-actor tool path.
+pub(crate) fn worktree_tool_json(outcome: &crate::engine::WorktreeOutcome) -> Value {
+    json!({
+        "ok": true,
+        "worktree": outcome.path.as_ref().map(|p| json!({
+            "path": p,
+            "branch": outcome.branch.as_deref(),
+        })),
+        "created": outcome.created,
+        "removed": outcome.removed,
+    })
 }
 
 /// An open claim as JSON (STRM-340): the message, who holds it, and since
@@ -797,16 +812,9 @@ pub fn call_tool(
         }
         "chat_worktree" => {
             let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
-            let outcome = engine.worktree(now, scope.agent, scope.channel, remove)?;
-            Ok(json!({
-                "ok": true,
-                "worktree": outcome.path.as_ref().map(|p| json!({
-                    "path": p,
-                    "branch": outcome.branch.as_deref(),
-                })),
-                "created": outcome.created,
-                "removed": outcome.removed,
-            }))
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = engine.worktree(now, scope.agent, scope.channel, remove, force)?;
+            Ok(worktree_tool_json(&outcome))
         }
         "chat_emoji_search" => {
             let query = args

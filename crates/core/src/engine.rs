@@ -372,6 +372,58 @@ pub struct ClaimOutcome {
     pub timed_out_previous: bool,
 }
 
+/// Whether a [`WorktreePlan`] creates or removes the checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeAction {
+    Create,
+    Remove,
+}
+
+/// The git half of a worktree request (STRM-692), decided inside the
+/// actor by [`Engine::worktree_plan`] and executed outside it (the
+/// host's `spawn_blocking` path) via [`WorktreePlan::run_git`], then
+/// recorded by [`Engine::worktree_apply`]. Splitting plan/git/apply
+/// keeps a slow git subprocess (e.g. waiting on a `post-checkout`
+/// hook) from blocking the sole core actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreePlan {
+    pub action: WorktreeAction,
+    pub root: std::path::PathBuf,
+    pub path: std::path::PathBuf,
+    pub branch: String,
+    pub handle: Arc<str>,
+    pub channel: ChannelId,
+    /// Removal may discard ignored files with the checkout (see
+    /// `crate::worktree::remove`); tracked/untracked work always refuses.
+    pub force: bool,
+}
+
+impl WorktreePlan {
+    /// Runs the git side of the plan. Returns whether a create
+    /// actually created the directory (false for removals and reuse).
+    /// Bounded by the worktree module's subprocess timeout.
+    pub fn run_git(&self) -> Result<bool, String> {
+        match self.action {
+            WorktreeAction::Create => {
+                crate::worktree::ensure(&self.root, &self.handle, self.channel).map(|e| e.created)
+            }
+            WorktreeAction::Remove => {
+                crate::worktree::remove(&self.root, &self.path, self.force)?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// The outcome of planning a worktree request: either already settled
+/// (existing worktree reused, nothing to remove, stale row forgotten)
+/// or a [`WorktreePlan`] to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreePlanOutcome {
+    Planned(WorktreePlan),
+    Done(WorktreeOutcome),
+}
+
 /// What [`Engine::worktree`] did (STRM-692).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeOutcome {
@@ -1603,22 +1655,18 @@ impl Engine {
         }
     }
 
-    /// Gets (`remove` false) or removes (`remove` true) `agent`'s git
-    /// worktree for `channel`'s project (STRM-692): the agent choosing
-    /// to work in its own isolated checkout instead of the shared main
-    /// checkout. Created once from the main checkout's HEAD on branch
-    /// `chaos/<handle>` under `.chaos/worktrees/<handle>`; later calls
-    /// return the same worktree. Removal refuses while dirty and keeps
-    /// the branch either way. A live session's cwd does not move — the
-    /// caller works in the returned path — but the choice is recorded
-    /// and snapshotted onto claims (see [`Engine::claim`]).
-    pub fn worktree(
+    /// Decides a worktree request (STRM-692) inside the actor: checks,
+    /// resolves the project folder, and settles whatever needs no git
+    /// (reuse, nothing to remove, stale rows). Anything needing git
+    /// comes back as a [`WorktreePlan`] for the host to run outside
+    /// the actor, then [`Engine::worktree_apply`] records it.
+    pub fn worktree_plan(
         &mut self,
-        now: Millis,
         agent: MemberId,
         channel: ChannelId,
         remove: bool,
-    ) -> Result<WorktreeOutcome, PostError> {
+        force: bool,
+    ) -> Result<WorktreePlanOutcome, PostError> {
         if !self.store.is_member(channel, agent)? {
             return Err(PostError::NotMember);
         }
@@ -1635,76 +1683,156 @@ impl Engine {
             PostError::Worktree("this project has no folder on this machine".into())
         })?;
         let root = std::path::PathBuf::from(root.as_ref());
-        let handle = member.handle.as_ref();
+        let handle = member.handle.clone();
+        let det_path =
+            crate::worktree::path_for(&root, &handle, channel).map_err(PostError::Worktree)?;
+        let det_branch =
+            crate::worktree::branch_for(&handle, channel).map_err(PostError::Worktree)?;
 
         if remove {
-            let existing = match self.store.agent_worktree(agent, channel)? {
-                Some(w) => w,
+            return Ok(match self.store.agent_worktree(agent, channel)? {
+                Some(existing) => {
+                    let path = std::path::PathBuf::from(existing.path.as_ref());
+                    if crate::worktree::exists(&path) {
+                        WorktreePlanOutcome::Planned(WorktreePlan {
+                            action: WorktreeAction::Remove,
+                            root,
+                            path,
+                            branch: existing.branch.to_string(),
+                            handle,
+                            channel,
+                            force,
+                        })
+                    } else {
+                        // Directory already gone: forget the choice.
+                        self.store.delete_agent_worktree(agent, channel)?;
+                        WorktreePlanOutcome::Done(WorktreeOutcome {
+                            path: Some(existing.path),
+                            branch: Some(existing.branch),
+                            created: false,
+                            removed: true,
+                        })
+                    }
+                }
                 None => {
-                    // No recorded choice; clean up a stray directory at
-                    // the deterministic path if one is somehow there.
-                    let path =
-                        crate::worktree::path_for(&root, handle).map_err(PostError::Worktree)?;
-                    if !crate::worktree::exists(&path) {
-                        return Ok(WorktreeOutcome {
+                    if crate::worktree::exists(&det_path) {
+                        // No recorded choice; clean up a stray
+                        // directory at the deterministic path.
+                        WorktreePlanOutcome::Planned(WorktreePlan {
+                            action: WorktreeAction::Remove,
+                            root,
+                            path: det_path,
+                            branch: det_branch,
+                            handle,
+                            channel,
+                            force,
+                        })
+                    } else {
+                        WorktreePlanOutcome::Done(WorktreeOutcome {
                             path: None,
                             branch: None,
                             created: false,
                             removed: false,
-                        });
+                        })
                     }
-                    crate::worktree::remove(&root, &path).map_err(PostError::Worktree)?;
-                    return Ok(WorktreeOutcome {
-                        path: Some(Arc::from(path.to_string_lossy().into_owned())),
-                        branch: Some(Arc::from(
-                            crate::worktree::branch_for(handle).map_err(PostError::Worktree)?,
-                        )),
-                        created: false,
-                        removed: true,
-                    });
                 }
-            };
-            let path = std::path::PathBuf::from(existing.path.as_ref());
-            if crate::worktree::exists(&path) {
-                crate::worktree::remove(&root, &path).map_err(PostError::Worktree)?;
-            }
-            self.store.delete_agent_worktree(agent, channel)?;
-            return Ok(WorktreeOutcome {
-                path: Some(existing.path),
-                branch: Some(existing.branch),
-                created: false,
-                removed: true,
             });
         }
 
         if let Some(existing) = self.store.agent_worktree(agent, channel)? {
             if crate::worktree::exists(std::path::Path::new(existing.path.as_ref())) {
-                return Ok(WorktreeOutcome {
+                return Ok(WorktreePlanOutcome::Done(WorktreeOutcome {
                     path: Some(existing.path),
                     branch: Some(existing.branch),
                     created: false,
                     removed: false,
-                });
+                }));
             }
             // Stale row: the directory is gone, so forget it and recreate.
             self.store.delete_agent_worktree(agent, channel)?;
         }
-        let ensured = crate::worktree::ensure(&root, handle).map_err(PostError::Worktree)?;
-        let path: Arc<str> = Arc::from(ensured.path.to_string_lossy().into_owned());
-        let branch: Arc<str> = Arc::from(ensured.branch);
-        self.store.insert_agent_worktree(&AgentWorktree {
-            agent,
+        Ok(WorktreePlanOutcome::Planned(WorktreePlan {
+            action: WorktreeAction::Create,
+            root,
+            path: det_path,
+            branch: det_branch,
+            handle,
             channel,
-            path: path.clone(),
-            branch: branch.clone(),
-            created_at: now,
-        })?;
-        Ok(WorktreeOutcome {
-            path: Some(path),
-            branch: Some(branch),
-            created: ensured.created,
-            removed: false,
-        })
+            force,
+        }))
+    }
+
+    /// Records a finished worktree git step (STRM-692): inserts the
+    /// choice after a create, forgets it after a removal. `created`
+    /// is what the git step reported for a create.
+    pub fn worktree_apply(
+        &mut self,
+        now: Millis,
+        agent: MemberId,
+        channel: ChannelId,
+        plan: &WorktreePlan,
+        created: bool,
+    ) -> Result<WorktreeOutcome, PostError> {
+        let path: Arc<str> = Arc::from(plan.path.to_string_lossy().into_owned());
+        let branch: Arc<str> = Arc::from(plan.branch.clone());
+        match plan.action {
+            WorktreeAction::Create => {
+                self.store.insert_agent_worktree(&AgentWorktree {
+                    agent,
+                    channel,
+                    path: path.clone(),
+                    branch: branch.clone(),
+                    created_at: now,
+                })?;
+                Ok(WorktreeOutcome {
+                    path: Some(path),
+                    branch: Some(branch),
+                    created,
+                    removed: false,
+                })
+            }
+            WorktreeAction::Remove => {
+                self.store.delete_agent_worktree(agent, channel)?;
+                Ok(WorktreeOutcome {
+                    path: Some(path),
+                    branch: Some(branch),
+                    created: false,
+                    removed: true,
+                })
+            }
+        }
+    }
+
+    /// Gets (`remove` false) or removes (`remove` true) `agent`'s git
+    /// worktree for `channel`'s project (STRM-692): the agent choosing
+    /// to work in its own isolated checkout instead of the shared main
+    /// checkout. Created once from the main checkout's HEAD on branch
+    /// `chaos/<handle>-<channel>` under
+    /// `.chaos/worktrees/<handle>-<channel>`; later calls return the
+    /// same worktree. Removal refuses while dirty (ignored files only
+    /// with `force`) and keeps the branch either way. A live session's
+    /// cwd does not move — the caller works in the returned path —
+    /// but the choice is recorded and snapshotted onto claims (see
+    /// [`Engine::claim`]).
+    ///
+    /// Synchronous composition of plan/git/apply for callers already
+    /// inside the actor (the MCP handler); the host's async paths run
+    /// the git step outside the actor via the same plan/apply split.
+    pub fn worktree(
+        &mut self,
+        now: Millis,
+        agent: MemberId,
+        channel: ChannelId,
+        remove: bool,
+        force: bool,
+    ) -> Result<WorktreeOutcome, PostError> {
+        match self.worktree_plan(agent, channel, remove, force)? {
+            WorktreePlanOutcome::Done(outcome) => Ok(outcome),
+            WorktreePlanOutcome::Planned(plan) => {
+                let created = plan.run_git().map_err(PostError::Worktree)?;
+                self.worktree_apply(now, agent, channel, &plan, created)
+            }
+        }
     }
 
     fn push_claim_event(

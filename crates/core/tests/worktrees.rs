@@ -85,17 +85,21 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
         .unwrap();
 
     // First get creates the worktree; the second reuses it.
-    let expected_path = root.join(".chaos").join("worktrees").join("bot");
-    let created = core.worktree(bot.id, main, false).await.unwrap();
+    let expected_path = root
+        .join(".chaos")
+        .join("worktrees")
+        .join(format!("bot-{}", main.0));
+    let expected_branch = format!("chaos/bot-{}", main.0);
+    let created = core.worktree(bot.id, main, false, false).await.unwrap();
     assert!(created.created);
     assert!(!created.removed);
     assert_eq!(
         created.path.as_deref(),
         Some(expected_path.to_str().unwrap())
     );
-    assert_eq!(created.branch.as_deref(), Some("chaos/bot"));
+    assert_eq!(created.branch.as_deref(), Some(expected_branch.as_str()));
     assert!(expected_path.join("README.md").exists());
-    let reused = core.worktree(bot.id, main, false).await.unwrap();
+    let reused = core.worktree(bot.id, main, false, false).await.unwrap();
     assert!(!reused.created);
     assert_eq!(reused.path, created.path);
 
@@ -109,14 +113,14 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
     assert_eq!(via_tool["created"], json!(false));
     assert_eq!(
         via_tool["worktree"],
-        json!({"path": expected_path.to_str().unwrap(), "branch": "chaos/bot"})
+        json!({"path": expected_path.to_str().unwrap(), "branch": expected_branch})
     );
     let ctx = core.tool(scope, "chat_context", json!({})).await.unwrap();
     assert_eq!(
         ctx["worktree"]["path"],
         json!(expected_path.to_str().unwrap())
     );
-    assert_eq!(ctx["worktree"]["branch"], json!("chaos/bot"));
+    assert_eq!(ctx["worktree"]["branch"], json!(expected_branch));
 
     // A claim placed now snapshots where the work happens (STRM-692),
     // and the message view shows it.
@@ -147,7 +151,7 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
     // Dirty removal is refused and keeps everything; clean removal
     // deletes the directory but keeps the branch and the open claim.
     std::fs::write(expected_path.join("scratch.txt"), "mine\n").unwrap();
-    let err = core.worktree(bot.id, main, true).await.unwrap_err();
+    let err = core.worktree(bot.id, main, true, false).await.unwrap_err();
     assert!(
         matches!(err, PostError::Worktree(_)),
         "dirty removal should be a worktree error, got {err:?}"
@@ -156,15 +160,15 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
     assert!(expected_path.exists());
     std::fs::remove_file(expected_path.join("scratch.txt")).unwrap();
 
-    let removed = core.worktree(bot.id, main, true).await.unwrap();
+    let removed = core.worktree(bot.id, main, true, false).await.unwrap();
     assert!(removed.removed);
     assert!(!expected_path.exists());
     assert_eq!(core.open_claims(main).await.unwrap().len(), 1);
 
     // Getting it again recreates on the kept branch.
-    let recreated = core.worktree(bot.id, main, false).await.unwrap();
+    let recreated = core.worktree(bot.id, main, false, false).await.unwrap();
     assert!(recreated.created);
-    assert_eq!(recreated.branch.as_deref(), Some("chaos/bot"));
+    assert_eq!(recreated.branch.as_deref(), Some(expected_branch.as_str()));
 
     core.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
@@ -177,6 +181,10 @@ async fn worktree_without_a_project_folder_is_an_error() {
     // machine), so there is nowhere to put a worktree.
     let mut h = Harness::new().await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;
-    let err = h.core.worktree(bot.id, h.main, false).await.unwrap_err();
+    let err = h
+        .core
+        .worktree(bot.id, h.main, false, false)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("no folder"), "error was: {err}");
 }
