@@ -2276,6 +2276,32 @@ impl Store {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         obligation_state(self.project_agents(&project)?, id)
     }
+    /// The outcome of the agent's most recent direct-ping obligation in
+    /// `channel` (by trigger message), if any. STRM-766: this is the
+    /// persisted record the read-no-reply presence derives from, so the
+    /// note survives a restart instead of living only in engine memory.
+    pub fn latest_obligation_state(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<Option<ObligationState>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        latest_obligation_state(self.project_agents(&project)?, agent, channel)
+    }
+    /// Agents whose reply obligation on `message` resolved as ignored:
+    /// they were pinged, read it, and chose not to reply (STRM-766).
+    pub fn read_no_reply_by(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<Vec<MemberId>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        read_no_reply_by(self.project_agents(&project)?, channel, message)
+    }
     pub fn open_obligations(&self, batch: BatchId) -> Result<Vec<TriggerId>> {
         let project = self
             .project_for_batch(batch)
@@ -5113,6 +5139,40 @@ pub fn obligation_state(c: &Connection, id: TriggerId) -> Result<Option<Obligati
     )
     .optional()
     .map(|o| o.map(|s| ObligationState::parse(&s)))
+}
+
+/// The state of the agent's newest obligation in the channel, by trigger
+/// message. Message ids are allocated in posting order within a project,
+/// so the maximum is the most recent direct ping.
+pub fn latest_obligation_state(
+    c: &Connection,
+    agent: MemberId,
+    channel: ChannelId,
+) -> Result<Option<ObligationState>> {
+    c.query_row(
+        "SELECT state FROM obligations WHERE agent_id = ?1 AND channel_id = ?2
+         ORDER BY message_id DESC LIMIT 1",
+        params![agent.0, channel.0],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map(|o| o.map(|s| ObligationState::parse(&s)))
+}
+
+/// Agents who read the ping on `message` and chose not to reply: their
+/// obligation on it resolved `ignored`.
+pub fn read_no_reply_by(
+    c: &Connection,
+    channel: ChannelId,
+    message: MessageId,
+) -> Result<Vec<MemberId>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT agent_id FROM obligations
+         WHERE channel_id = ?1 AND message_id = ?2 AND state = 'ignored'
+         ORDER BY agent_id",
+    )?;
+    stmt.query_map(params![channel.0, message.0], |r| Ok(MemberId(r.get(0)?)))?
+        .collect()
 }
 
 /// Open obligations of a batch, oldest trigger first.

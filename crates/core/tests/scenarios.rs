@@ -3,7 +3,7 @@
 
 mod common;
 
-use chaos_core::{engine::CoreEvent, types::*};
+use chaos_core::{engine::CoreEvent, mcp::Scope, types::*};
 use common::*;
 use serde_json::json;
 
@@ -292,6 +292,27 @@ async fn final_text_stays_private_when_the_obligation_is_unanswered() {
     assert!(agent_messages(&h.history().await, mute.id).is_empty());
     let st = h.core.status(mute.id, h.main).await.unwrap();
     assert_eq!(st.presence.as_deref(), Some("read, chose not to reply"));
+    // The ping itself names who read it and chose not to reply (STRM-766).
+    let scope = Scope {
+        agent: mute.id,
+        channel: h.main,
+        epoch: 0,
+    };
+    let read = h
+        .core
+        .tool(scope, "chat_read", json!({"around": ping4.id.0}))
+        .await
+        .unwrap();
+    let view = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == ping4.id.0)
+        .expect("the ping is in the read view");
+    assert_eq!(
+        view["read_no_reply_by"],
+        json!([{"handle": "mute", "name": "mute"}])
+    );
     h.advance(10 * 60 * 1000).await;
     assert_eq!(
         h.prompts("mute").len(),
@@ -954,4 +975,86 @@ async fn idle_session_closes_and_its_token_is_revoked() {
         h.core.status(bot.id, h.main).await.unwrap().glow,
         Glow::Sleeping
     );
+}
+
+/// STRM-766: the "read, chose not to reply" presence is derived from the
+/// persisted `ignored` obligation, so it survives a core restart instead
+/// of living only in the engine's in-memory note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_no_reply_presence_survives_a_restart() {
+    use chaos_core::{
+        acp::{AcpAdapter, FnTransport},
+        fake::{self, FakeAgent},
+        host::{AgentSpec, Core, HostConfig, ManualClock},
+        lifecycle::LifecycleState,
+    };
+    use std::sync::Arc;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("cc-strm766-restart-{nanos}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = || HostConfig {
+        db: Some(dir.clone()),
+        ..HostConfig::default()
+    };
+
+    let fresh = FakeAgent::new(script(json!({"turns": []})));
+    let spec = || {
+        let f = fresh.clone();
+        AgentSpec {
+            handle: "bot".into(),
+            name: "Bot".into(),
+            adapter: Arc::new(AcpAdapter::new(Arc::new(FnTransport(
+                "fake:bot".into(),
+                move || fake::in_process(f.clone()),
+            )))),
+            cwd: Some(std::env::temp_dir()),
+            ping_answers: None,
+        }
+    };
+
+    let (core, _events) = Core::start(config(), ManualClock::new(T0)).await.unwrap();
+    let main = main_channel(&core).await.id;
+    let hx = core.human("hx", "Hx", main).await.unwrap();
+    let bot = core.add_agent(spec(), main).await.unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    core.post(hx.id, main, "@bot are you there?", None)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let st = core.status(bot.id, main).await.unwrap();
+        if st.presence.as_deref() == Some("read, chose not to reply") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bot never settled as read-no-reply"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    core.shutdown().await;
+
+    let (restarted, _events) = Core::start(config(), ManualClock::new(T0 + 1))
+        .await
+        .unwrap();
+    let main = main_channel(&restarted).await.id;
+    let members = restarted.members(main).await.unwrap();
+    let bot = members
+        .into_iter()
+        .find(|m| m.handle.as_ref() == "bot")
+        .expect("bot survived restart");
+    let st = restarted.status(bot.id, main).await.unwrap();
+    assert_eq!(
+        st.presence.as_deref(),
+        Some("read, chose not to reply"),
+        "presence derives from the persisted ignored obligation"
+    );
+    restarted.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

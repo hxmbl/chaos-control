@@ -567,7 +567,19 @@ impl Engine {
                 }
             ))))
         } else {
-            note.or_else(|| rt.status.clone())
+            note.or_else(|| rt.status.clone()).or_else(|| {
+                // STRM-766: the in-memory note is lost on restart, but the
+                // obligation record is not. While the agent's latest
+                // direct-ping outcome is still `ignored`, show the same
+                // note again; a later answered ping replaces it, exactly
+                // as the in-memory lifecycle does.
+                match self.store.latest_obligation_state(agent, channel) {
+                    Ok(Some(ObligationState::Ignored)) => {
+                        Some(Arc::from("read, chose not to reply"))
+                    }
+                    _ => None,
+                }
+            })
         };
         AgentStatus {
             agent,

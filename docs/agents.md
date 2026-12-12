@@ -259,7 +259,11 @@ legitimate answers and none is ever retried.
 - **Ignored:** the turn completed without a `chat_send`/stance answer and
   without a reaction that settles the obligation (an answering emoji settles
   it when added; 👀 settles it at turn end). The agent read the ping and let
-  it go; presence says "read it and let it go". Never retried.
+  it go; presence says "read, chose not to reply" (STRM-766). That note is
+  derived from the persisted obligation record while it is still the
+  agent's latest direct-ping outcome, so it survives a restart; the ping's
+  message view carries `read_no_reply_by` naming who read and passed.
+  Never retried.
 - **Unmet:** the turn did not complete (cancelled, a protocol refusal, or a
   failure) while the obligation was still open. A non-completed turn end
   leaves the note "turn ended without a reply"; delivery failures show
@@ -563,6 +567,9 @@ Presence is one line for the Agent Status tooltip. A red agent's reason wins;
 otherwise a busy agent shows `chat_status`, then `working: <activity>`, then
 the last runtime note, then `working`; an idle agent shows the last runtime
 note, then `chat_status`; a backing-off agent shows `retrying delivery (...)`.
+With no in-memory note, an idle agent whose latest direct-ping obligation
+resolved `ignored` still shows "read, chose not to reply" (STRM-766) — the
+one presence note rebuilt from the store rather than engine memory.
 Never part of the chat log.
 
 ## Running it
