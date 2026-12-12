@@ -261,3 +261,59 @@ async fn refusing_a_claimed_message_frees_the_claim() {
     assert!(claimed.changed);
     assert_eq!(h.obligation(bot.id, note.id).await, None);
 }
+
+/// A deduped replay of the same refusal (same client_request_id) must
+/// not free a claim taken after the original refusal (CodeRabbit on
+/// PR #161): the replay retries the release only for the episode that
+/// predates the refusal message itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayed_refusal_does_not_free_a_newer_claim() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: replay check").await;
+    h.quiesce().await;
+    let refuse = |id: MessageId| json!({"message_id": id.0, "reason": "not mine", "client_request_id": "r1"});
+
+    h.core.claim(bot.id, task.id, true).await.unwrap();
+    h.advance(10).await;
+    let first = h
+        .core
+        .tool(
+            Scope {
+                agent: bot.id,
+                channel: h.main,
+                epoch: 0,
+            },
+            "chat_refuse",
+            refuse(task.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["deduped"], json!(false));
+    assert!(
+        h.core.open_claims(h.main).await.unwrap().is_empty(),
+        "the refusal freed the claim"
+    );
+
+    // Reclaim after the refusal, then replay the identical refusal.
+    h.advance(10).await;
+    let reclaimed = h.core.claim(bot.id, task.id, true).await.unwrap();
+    assert!(reclaimed.changed);
+    let replay = h
+        .core
+        .tool(
+            Scope {
+                agent: bot.id,
+                channel: h.main,
+                epoch: 0,
+            },
+            "chat_refuse",
+            refuse(task.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["deduped"], json!(true));
+    let open = h.core.open_claims(h.main).await.unwrap();
+    assert_eq!(open.len(), 1, "replay must not free the newer claim");
+    assert_eq!(open[0].agent, bot.id);
+}
