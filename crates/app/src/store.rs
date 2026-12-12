@@ -1252,6 +1252,18 @@ impl ChatStore {
         })
     }
 
+    /// Presence note for `agent` in `channel`, scoped to that channel so a
+    /// note from another chat is not shown out of context.
+    pub fn agent_presence(&self, channel: Id, agent: Id) -> Option<Arc<str>> {
+        let attached = self.core.as_ref()?;
+        let member = ct::MemberId(i64::from(agent.0.checked_sub(CORE_AGENT_BASE)?));
+        let cc = core_channel(channel)?;
+        attached
+            .agent_statuses
+            .get(&(member, cc))
+            .and_then(|s| s.presence.clone())
+    }
+
     /// Runs a lifecycle control from the Agent Status surface and reports the
     /// runtime's honest outcome as a local note in the channel where it was
     /// asked. No note claims a guaranteed stop, rollback, or context compliance.

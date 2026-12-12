@@ -331,6 +331,7 @@ impl Render for RightSidebar {
             .iter()
             .map(|a| {
                 let seen = self.store.read(cx).agent_seen(channel, a.id);
+                let presence = self.store.read(cx).agent_presence(channel, a.id);
                 let mut label = a.status_line();
                 let nicks = self.store.read(cx).agent_nicknames(a.id);
                 if !nicks.is_empty() {
@@ -353,6 +354,7 @@ impl Render for RightSidebar {
                     label,
                     a.removable,
                     seen,
+                    presence,
                 )
             })
             .collect();
@@ -786,9 +788,13 @@ impl Render for RightSidebar {
                             .max_h(px(MENTION_ROW * 6.))
                             .overflow_y_scroll()
                             .children(agents.into_iter().map(
-                                |(id, name, brand, state, label, removable, seen)| {
+                                |(id, name, brand, state, label, removable, seen, presence)| {
                                     let hovered = self.hovered_agent == Some(id);
                                     let dot = t.agent_state(state);
+                                    let presence = presence
+                                        .as_deref()
+                                        .filter(|p| !p.is_empty())
+                                        .map(|p| p.to_owned());
                                     pill(("agent", id.0 as usize), cx)
                                         .h(size::ROW)
                                         .gap(space::X2)
@@ -807,9 +813,30 @@ impl Render for RightSidebar {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .ellipsis()
-                                                .type_style(text::SMALL)
-                                                .child(truncated(SharedString::from(name.clone()))),
+                                                .flex()
+                                                .items_center()
+                                                .gap(space::X1)
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .ellipsis()
+                                                        .type_style(text::SMALL)
+                                                        .child(truncated(SharedString::from(
+                                                            name.to_string(),
+                                                        ))),
+                                                )
+                                                .when_some(presence, |row, p| {
+                                                    row.child(
+                                                        div()
+                                                            .max_w(px(128.))
+                                                            .ellipsis()
+                                                            .type_style(text::SMALL)
+                                                            .text_color(t.ink_soft)
+                                                            .child(truncated(SharedString::from(
+                                                                format!("· {p}"),
+                                                            ))),
+                                                    )
+                                                }),
                                         )
                                         // Seen everything in the open
                                         // channel: a quiet check. Behind: how
