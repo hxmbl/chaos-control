@@ -121,9 +121,22 @@ impl PolicyState {
     }
 
     /// A human addressed `agent` in `channel`: forget its ping-pong history.
-    pub fn human_addressed(&mut self, channel: ChannelId, agent: MemberId) {
-        self.pairs
-            .retain(|(c, a, b), _| !(*c == channel && (*a == agent || *b == agent)));
+    /// Lifts every ping-pong pause involving `agent` in `channel`. Returns
+    /// the members of the lifted pairs (both sides), without duplicates.
+    pub fn human_addressed(&mut self, channel: ChannelId, agent: MemberId) -> Vec<MemberId> {
+        let mut lifted = Vec::new();
+        self.pairs.retain(|(c, a, b), _| {
+            let hit = *c == channel && (*a == agent || *b == agent);
+            if hit {
+                for m in [*a, *b] {
+                    if !lifted.contains(&m) {
+                        lifted.push(m);
+                    }
+                }
+            }
+            !hit
+        });
+        lifted
     }
 
     /// Takes one `chat_send` token, or says how long until one is free.
