@@ -1001,7 +1001,11 @@ async fn read_no_reply_presence_survives_a_restart() {
         ..HostConfig::default()
     };
 
-    let fresh = FakeAgent::new(script(json!({"turns": []})));
+    // Turn 1 ignores the ping; turn 2 (after the restart) sleeps, so
+    // the busy presence composition can be observed mid-turn.
+    let fresh = FakeAgent::new(script(
+        json!({"turns": [{"steps": []}, {"steps": [{"sleep_ms": 3000}]}]}),
+    ));
     let spec = || {
         let f = fresh.clone();
         AgentSpec {
@@ -1046,15 +1050,44 @@ async fn read_no_reply_presence_survives_a_restart() {
     let main = main_channel(&restarted).await.id;
     let members = restarted.members(main).await.unwrap();
     let bot = members
-        .into_iter()
+        .iter()
         .find(|m| m.handle.as_ref() == "bot")
+        .cloned()
         .expect("bot survived restart");
+    let hx = members
+        .into_iter()
+        .find(|m| m.handle.as_ref() == "hx")
+        .expect("hx survived restart");
     let st = restarted.status(bot.id, main).await.unwrap();
     assert_eq!(
         st.presence.as_deref(),
         Some("read, chose not to reply"),
         "presence derives from the persisted ignored obligation"
     );
+
+    // During a later broadcast turn (which creates no new obligation),
+    // the busy presence composes the persisted note instead of a bare
+    // "working" — the CodeRabbit abc336c8 finding on PR #160.
+    restarted
+        .post(hx.id, main, "anyone around?", None)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let st = restarted.status(bot.id, main).await.unwrap();
+        if st
+            .presence
+            .as_deref()
+            .is_some_and(|p| p.starts_with("working") && p.contains("read, chose not to reply"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "persisted note never composed into the busy presence"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     restarted.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
