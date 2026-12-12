@@ -107,6 +107,12 @@ pub struct PinnedMessageRow {
 /// How many recent blocked approvals the sidebar keeps.
 const MAX_APPROVAL_NOTICES: usize = 8;
 
+/// A failed pin payload fetch retries this many times before giving up until
+/// the next pin change (STRM-840).
+const MAX_PIN_PAYLOAD_RETRIES: u8 = 3;
+/// Delay between pin payload fetch retries.
+const PIN_PAYLOAD_RETRY_DELAY: Duration = Duration::from_secs(2);
+
 /// A pending permission request as the right sidebar shows it: what was asked
 /// for, which agent asked, and what it affects (project/channel). The full
 /// choices stay in the pane; this row exists so a request is hard to miss.
@@ -323,6 +329,16 @@ struct Attached {
     /// and replayed after the snapshot so a stale await cannot erase them.
     pin_snapshot_inflight: bool,
     buffered_pin_changes: Vec<(ct::MessageId, bool)>,
+    /// Bounded retry budget for a failed pin payload fetch; a fresh pin or
+    /// snapshot resets it.
+    pin_payload_retries: u8,
+    /// Messages a live reaction event touched: newer than any reactions
+    /// snapshot in flight, so a read must not replace their live state.
+    reactions_live: HashSet<ct::MessageId>,
+    /// The newest seq applied to the log from core. Read receipts ack through
+    /// this, not through rows inserted for navigation (a pinned-message
+    /// jump), which may never have been shown as channel history.
+    max_applied_seq: Option<ct::Seq>,
     /// Latest per-agent status by core channel, for authoritative working state.
     agent_statuses: HashMap<(ct::MemberId, ct::ChannelId), chaos_core::engine::AgentStatus>,
     /// An unanswered project-identity question (see `project::decide`).
@@ -1580,10 +1596,22 @@ impl ChatStore {
     ) -> Option<usize> {
         let core_id = core_message_id(message_id)?;
         let attached = self.core.as_ref().filter(|a| a.channel == channel)?;
+        // A project switch folds the new project's history first: inserting
+        // a row now would race the fold and land out of sequence order. The
+        // strip returns with the new project's pin snapshot.
+        if attached.held_live.is_some() {
+            return None;
+        }
         if let Some(&row) = attached.seen.get(&core_id) {
             return Some(row);
         }
-        let msg = attached.pin_cache.get(&core_id)?.clone();
+        // A cached payload belongs to the channel it was pinned in; never
+        // insert another channel's message (or its seq) into this log.
+        let msg = attached
+            .pin_cache
+            .get(&core_id)
+            .filter(|m| Some(m.channel) == attached.link.main())?
+            .clone();
         let insert_at = attached
             .by_seq
             .iter()
@@ -1731,10 +1759,13 @@ impl ChatStore {
         let Some(attached) = &self.core else {
             return;
         };
-        if attached.channel != self.selected || attached.by_seq.is_empty() {
+        if attached.channel != self.selected {
             return;
         }
-        let through = attached.by_seq.keys().next_back().copied();
+        // Ack only what was applied to the log from core: a row inserted for
+        // a pinned-message jump is navigation, not shown history, and its
+        // seq must not cover messages the view has not applied.
+        let through = attached.max_applied_seq;
         let core = attached.link.core.clone();
         let (Some(human), Some(main)) = (attached.link.human, attached.link.main()) else {
             return;
@@ -1749,6 +1780,31 @@ impl ChatStore {
             }
         })
         .detach();
+    }
+
+    /// Switches to `channel` and reveals `message`, resolving its row now:
+    /// a pin insertion shifts rows, so an index captured when a search ran
+    /// can point at a different message by the time the hit is confirmed.
+    /// Falls back to the captured index (clamped) when the message is gone.
+    pub fn reveal_message(
+        &mut self,
+        channel: Id,
+        message: Id,
+        fallback: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self
+            .logs
+            .get(&channel)
+            .and_then(|log| (0..log.len()).find(|&i| log.get(i).is_some_and(|m| m.id == message)));
+        let index = index.unwrap_or_else(|| {
+            let last = self
+                .logs
+                .get(&channel)
+                .map_or(0, |l| l.len().saturating_sub(1));
+            fallback.min(last)
+        });
+        self.reveal(channel, index, cx);
     }
 
     /// Switches to `channel` and asks its view to scroll to the message at
@@ -2172,6 +2228,9 @@ impl ChatStore {
             pin_cache: HashMap::new(),
             pin_snapshot_inflight: false,
             buffered_pin_changes: Vec::new(),
+            pin_payload_retries: 0,
+            reactions_live: HashSet::new(),
+            max_applied_seq: None,
             agent_statuses: HashMap::new(),
             confirm,
             pending_approvals: Vec::new(),
@@ -3697,6 +3756,16 @@ impl ChatStore {
         attached.receipts.clear();
         attached.names.clear();
         attached.reactions.clear();
+        // The old project's pins mean nothing in this one: a cached payload
+        // carries its old channel's seq, which must never enter this
+        // project's log or receipt index.
+        attached.pins.clear();
+        attached.pin_cache.clear();
+        attached.buffered_pin_changes.clear();
+        attached.pin_snapshot_inflight = false;
+        attached.pin_payload_retries = 0;
+        attached.reactions_live.clear();
+        attached.max_applied_seq = None;
         attached.agent_statuses.clear();
         attached.confirm = None;
         attached.ping_answers = None;
@@ -3909,6 +3978,9 @@ impl ChatStore {
                     .collect();
                 seen.insert(m.id, ix);
                 by_seq.insert(m.seq, ix);
+                if let Some(a) = self.core.as_mut() {
+                    a.max_applied_seq = Some(a.max_applied_seq.map_or(m.seq, |s| s.max(m.seq)));
+                }
                 // Captured before the log takes ownership; a ping in this
                 // channel pulses this row (STRM-818).
                 let message_id = message.id;
@@ -4028,6 +4100,11 @@ impl ChatStore {
                 if channel != main {
                     return;
                 }
+                // A live change is newer than any reactions snapshot in
+                // flight; load_reactions keeps it over the read.
+                if let Some(a) = self.core.as_mut() {
+                    a.reactions_live.insert(message);
+                }
                 let row = seen.get(&message).copied();
                 let list = reactions.entry(message).or_default();
                 let at = list
@@ -4069,6 +4146,10 @@ impl ChatStore {
                 if pinned {
                     if !pins.contains(&message) {
                         pins.insert(0, message);
+                    }
+                    // A fresh pin gets its own payload-fetch budget.
+                    if let Some(a) = self.core.as_mut() {
+                        a.pin_payload_retries = 0;
                     }
                 } else {
                     pins.retain(|m| *m != message);
@@ -4121,7 +4202,9 @@ impl ChatStore {
     }
 
     /// Reactions loaded with history (oldest first, real timestamps). Replaces
-    /// what was known for those messages.
+    /// what was known for those messages, except where a live reaction event
+    /// landed since: that state is newer than this read, and the read must
+    /// not restore a reaction it removed or drop one it added.
     fn load_reactions(&mut self, reactions: Vec<ct::Reaction>, cx: &mut Context<Self>) {
         let Some(attached) = &mut self.core else {
             return;
@@ -4134,6 +4217,9 @@ impl ChatStore {
             }
         }
         for (message, list) in fresh {
+            if attached.reactions_live.contains(&message) {
+                continue;
+            }
             if let Some(&row) = attached.seen.get(&message) {
                 rows.push(row);
             }
@@ -4185,33 +4271,33 @@ impl ChatStore {
             }
         }
 
-        // The snapshot already reflects any buffered change core applied
-        // before the read, so only each message's last buffered state changes
-        // the list: the snapshot keeps its order for the pins it lists, and
-        // pins the buffer introduces land at the head in event order, as live
-        // pins do. (Core's pin events carry no ordering token, so a pin the
-        // snapshot already lists keeps the snapshot's position even if the
-        // buffer re-pinned it.)
-        let mut net: Vec<(ct::MessageId, bool)> = Vec::new();
+        // The snapshot is the ordering boundary: start from it, then apply
+        // each message's last buffered change in event order, exactly as the
+        // live events would have. An unpin drops its message; a pin after an
+        // unpin in the buffer (a re-pin) moves it to the head, as the live
+        // sequence did. A pin the snapshot already lists, with no buffered
+        // unpin, keeps the snapshot's position: core's pin events carry no
+        // ordering token, so the snapshot's position is the live one.
+        let mut net: Vec<(ct::MessageId, bool, bool)> = Vec::new();
         for (message, pinned) in buffered {
-            if let Some(entry) = net.iter_mut().find(|(id, _)| *id == message) {
+            if let Some(entry) = net.iter_mut().find(|(id, ..)| *id == message) {
                 entry.1 = pinned;
+                entry.2 |= !pinned;
             } else {
-                net.push((message, pinned));
+                net.push((message, pinned, !pinned));
             }
         }
-        let mut next: Vec<ct::MessageId> = pins
-            .iter()
-            .copied()
-            .filter(|id| {
-                net.iter()
-                    .find(|(m, _)| m == id)
-                    .is_none_or(|(_, pinned)| *pinned)
-            })
-            .collect();
-        for (message, pinned) in &net {
-            if *pinned && !pins.contains(message) {
-                next.insert(0, *message);
+        let mut next: Vec<ct::MessageId> = pins;
+        for (message, pinned, unpinned) in net {
+            if pinned {
+                if unpinned {
+                    next.retain(|m| *m != message);
+                    next.insert(0, message);
+                } else if !next.contains(&message) {
+                    next.insert(0, message);
+                }
+            } else {
+                next.retain(|m| *m != message);
             }
         }
         attached.pins = next;
@@ -4270,8 +4356,28 @@ impl ChatStore {
         let core = attached.link.core.clone();
         cx.spawn(async move |this, cx| {
             let Ok(messages) = core.messages(main, missing).await else {
+                // A transient failure leaves the strip without previews:
+                // retry with a bounded policy while the pins remain, so
+                // repeating the same Pin request is not the only recovery.
+                let _ = this.update(cx, |store, cx| {
+                    let Some(attached) = store.core.as_mut() else {
+                        return;
+                    };
+                    if attached.generation != generation || attached.link.main() != Some(main) {
+                        return;
+                    }
+                    store.schedule_pin_payload_retry(cx);
+                });
                 return;
             };
+            // Stored reactions for the same messages, so a pin outside the
+            // history window shows its chips when it is jumped to. Live
+            // reaction events keep winning over this read (load_reactions).
+            let ids: Vec<ct::MessageId> = messages.iter().map(|m| m.id).collect();
+            let reactions = core
+                .reactions_for_messages(main, ids)
+                .await
+                .unwrap_or_default();
             this.update(cx, |store, cx| {
                 let Some(attached) = store.core.as_mut() else {
                     return;
@@ -4287,14 +4393,38 @@ impl ChatStore {
                     }
                 }
                 if changed {
+                    attached.pin_payload_retries = 0;
                     cx.emit(StoreEvent::Pins {
                         channel: attached.channel,
                         rows: Vec::new(),
                     });
                     cx.notify();
                 }
+                store.load_reactions(reactions, cx);
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Retries a failed pin payload fetch after a short delay, up to
+    /// [`MAX_PIN_PAYLOAD_RETRIES`] times. The fetch itself re-checks that the
+    /// pins are still attached and still missing; a fresh pin or snapshot
+    /// resets the budget.
+    fn schedule_pin_payload_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_mut() else {
+            return;
+        };
+        if attached.pin_payload_retries >= MAX_PIN_PAYLOAD_RETRIES {
+            return;
+        }
+        attached.pin_payload_retries += 1;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(PIN_PAYLOAD_RETRY_DELAY)
+                .await;
+            this.update(cx, |store, cx| store.fetch_missing_pin_payloads(cx))
+                .ok();
         })
         .detach();
     }
@@ -6195,6 +6325,9 @@ mod apply_core_event_tests {
             pin_cache: HashMap::new(),
             pin_snapshot_inflight: false,
             buffered_pin_changes: Vec::new(),
+            pin_payload_retries: 0,
+            reactions_live: HashSet::new(),
+            max_applied_seq: None,
             agent_statuses: HashMap::new(),
             confirm: None,
             pending_approvals: Vec::new(),

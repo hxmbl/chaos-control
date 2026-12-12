@@ -289,7 +289,12 @@ impl Search {
         };
         self.store.update(cx, |store, cx| match hit {
             SearchHit::Channel { channel } => store.select(channel, cx),
-            SearchHit::Message { channel, index, .. } => store.reveal(channel, index, cx),
+            SearchHit::Message {
+                channel,
+                index,
+                message,
+                ..
+            } => store.reveal_message(channel, message, index, cx),
         });
         self.close(cx);
         cx.emit(SearchEvent::Jumped);

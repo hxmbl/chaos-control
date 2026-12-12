@@ -15,7 +15,8 @@ use std::{
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Corner, ElementId, Entity, FocusHandle,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point,
-    SharedString, Subscription, WeakEntity, Window, anchored, deferred, div, list, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window, anchored, deferred, div, list,
+    prelude::*, px,
 };
 use model::{Author, Id, Message, PaneContent, ReplyRef, pane};
 use ui::{
@@ -122,6 +123,8 @@ pub struct Conversation {
     quote_focus: HashMap<Id, (FocusHandle, Subscription)>,
     /// Focus handles for pinned-strip entries, so Tab focus can reach them.
     pin_focus: HashMap<Id, FocusHandle>,
+    /// The pinned strip's scroll position; focused entries scroll into view.
+    pin_scroll: ScrollHandle,
     this: WeakEntity<Self>,
     _store_events: Subscription,
 }
@@ -150,6 +153,7 @@ impl Conversation {
                 // rows.
                 this.quote_focus.clear();
                 this.pin_focus.clear();
+                this.pin_scroll = ScrollHandle::new();
                 cx.notify();
             }
             StoreEvent::Reveal { channel, index } if *channel == this.channel => {
@@ -222,6 +226,7 @@ impl Conversation {
             menu_focus: cx.focus_handle(),
             quote_focus: HashMap::new(),
             pin_focus: HashMap::new(),
+            pin_scroll: ScrollHandle::new(),
             this: cx.entity().downgrade(),
             _store_events: subscription,
         }
@@ -1197,7 +1202,11 @@ impl Conversation {
             .into_any_element()
     }
 
-    fn render_pinned_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_pinned_strip(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let t = *cx.theme();
         let channel = self.channel;
         let pinned = self.store.read(cx).pinned_messages(channel);
@@ -1223,11 +1232,19 @@ impl Conversation {
 
         let this = cx.entity().downgrade();
         let hover = t.hover;
+        let pin_scroll = self.pin_scroll.clone();
+        let window = &*window;
         let items = pinned
             .into_iter()
             .zip(handles)
             .enumerate()
             .map(move |(i, (pin, handle))| {
+                // A tab stop the keyboard lands on can sit outside the
+                // strip's viewport: reveal it, leaving the scroll position
+                // alone when the entry is already visible.
+                if handle.is_focused(window) {
+                    pin_scroll.scroll_to_item(i + 1);
+                }
                 let this = this.clone();
                 let this_key = this.clone();
                 let message_id = pin.message_id;
@@ -1275,6 +1292,7 @@ impl Conversation {
         Some(
             div()
                 .id("pinned-strip")
+                .track_scroll(&self.pin_scroll)
                 .flex_none()
                 .max_h(px(180.))
                 .overflow_y_scroll()
@@ -1299,8 +1317,8 @@ impl Conversation {
         )
     }
 
-    fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let pinned_strip = self.render_pinned_strip(cx);
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let pinned_strip = self.render_pinned_strip(window, cx);
         let t = *cx.theme();
         let store = self.store.read(cx);
         let channel = store.selected_channel();
@@ -1486,7 +1504,7 @@ impl Render for Conversation {
         let store = self.store.read(cx);
         let channel = store.selected_channel();
         let header = header(channel, &store.workspace().project, &t);
-        let body = self.render_body(cx);
+        let body = self.render_body(window, cx);
         let menu = self.render_menu(cx);
         div().size_full().flex().flex_col().child(header).child(
             div()

@@ -1998,8 +1998,9 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
-    /// Reactions on specific messages of `channel`, oldest first (for pinned
-    /// messages that fall outside the recent history window).
+    /// Reactions on specific messages of `channel`, oldest first across all
+    /// requested messages (for pinned messages that fall outside the recent
+    /// history window).
     pub async fn reactions_for_messages(
         &self,
         channel: ChannelId,
@@ -2010,6 +2011,17 @@ impl Core {
             for id in message_ids {
                 out.extend(e.store().reactions_for_message(channel, id)?);
             }
+            // Each message's own list is oldest first; the caller reads one
+            // combined oldest-first sequence, with a deterministic tie-break
+            // for reactions sharing a timestamp.
+            out.sort_by(|a, b| {
+                (a.created_at, a.message, a.member, &a.emoji).cmp(&(
+                    b.created_at,
+                    b.message,
+                    b.member,
+                    &b.emoji,
+                ))
+            });
             Ok(out)
         })
         .await?
