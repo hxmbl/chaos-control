@@ -293,8 +293,10 @@ struct Rt {
     /// `note` so it never masks an error note, and shown alongside the red,
     /// retry and working states. Cleared on dispatch.
     suppressed: Option<Arc<str>>,
-    /// `suppressed` is a ping-pong pause, which a human mention lifts.
-    suppressed_ping_pong: bool,
+    /// The other agent in the ping-pong pair that produced `suppressed`, when
+    /// the suppression is a ping-pong pause. A human mention lifts only the
+    /// explanation whose source pair was lifted.
+    suppressed_ping_pong_peer: Option<MemberId>,
     /// Chat notice posted for the current failure episode, so an identical
     /// failure does not spam the room. Cleared when a turn completes.
     notified_failure: Option<Arc<str>>,
@@ -575,26 +577,34 @@ impl Engine {
         agent: MemberId,
         channel: ChannelId,
         why: String,
-        ping_pong: bool,
+        ping_pong_peer: Option<MemberId>,
     ) {
         let rt = self.rt.entry((agent, channel)).or_default();
         rt.suppressed = Some(Arc::from(why));
-        rt.suppressed_ping_pong = ping_pong;
+        rt.suppressed_ping_pong_peer = ping_pong_peer;
         self.publish_status(agent, channel);
     }
 
-    /// A human mention lifted the ping-pong pause of these agents: drop a
-    /// pause explanation that is no longer true.
+    /// A human mention lifted ping-pong pauses involving these agents: drop a
+    /// pause explanation only when its source pair was lifted.
     fn clear_ping_pong_notes(&mut self, channel: ChannelId, agents: Vec<MemberId>) {
-        for agent in agents {
-            let Some(rt) = self.rt.get_mut(&(agent, channel)) else {
+        for agent in &agents {
+            let peer = self
+                .rt
+                .get(&(*agent, channel))
+                .and_then(|rt| rt.suppressed_ping_pong_peer);
+            let Some(peer) = peer else {
                 continue;
             };
-            if rt.suppressed_ping_pong {
-                rt.suppressed = None;
-                rt.suppressed_ping_pong = false;
-                self.publish_status(agent, channel);
+            if !agents.contains(&peer) {
+                continue;
             }
+            let Some(rt) = self.rt.get_mut(&(*agent, channel)) else {
+                continue;
+            };
+            rt.suppressed = None;
+            rt.suppressed_ping_pong_peer = None;
+            self.publish_status(*agent, channel);
         }
     }
 
@@ -1039,7 +1049,7 @@ impl Engine {
                             "@{} pinged, but no additional wake was created because this message already triggered one",
                             author.handle
                         ),
-                        false,
+                        None,
                     );
                 }
                 log_event(
@@ -1066,7 +1076,7 @@ impl Engine {
                             "@{} mentioned it, but the agent hop limit was reached; a human message resets it",
                             author.handle
                         ),
-                        false,
+                        None,
                     );
                     log_event(
                         LogLevel::Debug,
@@ -1092,7 +1102,7 @@ impl Engine {
                                 "@{} hit the ping-pong limit; a human mention lifts it",
                                 author.handle
                             ),
-                            true,
+                            Some(author.id),
                         );
                         log_event(
                             LogLevel::Debug,
@@ -1113,7 +1123,7 @@ impl Engine {
                                 "@{} hit the ping-pong limit; a human mention lifts it",
                                 author.handle
                             ),
-                            true,
+                            Some(author.id),
                         );
                         log_event(
                             LogLevel::Debug,
@@ -1187,7 +1197,7 @@ impl Engine {
                             "@{} pinged, but no additional wake was created because this message already triggered one",
                             author.handle
                         ),
-                        false,
+                        None,
                     );
                 }
                 log_event(
@@ -1809,7 +1819,7 @@ impl Engine {
         if has_direct {
             rt.note = None;
             rt.suppressed = None;
-            rt.suppressed_ping_pong = false;
+            rt.suppressed_ping_pong_peer = None;
         }
         rt.idle_since = None;
         rt.turn_started = Some(now);

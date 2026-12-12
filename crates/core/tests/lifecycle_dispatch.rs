@@ -555,3 +555,98 @@ fn human_mention_clears_partner_ping_pong_note() {
         "stale pause note: {now:?}"
     );
 }
+
+/// A human mention lifts only the paused pair it addresses: an explanation
+/// sourced from another still-paused pair stays on the target.
+#[test]
+fn human_mention_only_clears_lifted_pair_explanation() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+    s.ensure_project(&p, "Test", None, 0).unwrap();
+    let ch = s.ensure_channel(&p, "main", 0).unwrap();
+    let hx = s.ensure_member(MemberKind::Human, "hx", "Hx").unwrap();
+    let a = s.ensure_member(MemberKind::Agent, "a", "A").unwrap();
+    let b = s.ensure_member(MemberKind::Agent, "b", "B").unwrap();
+    let c = s.ensure_member(MemberKind::Agent, "c", "C").unwrap();
+    for m in [&hx, &a, &b, &c] {
+        s.join_project(&p, m.id, 0).unwrap();
+        s.join(ch.id, m, 20, 0).unwrap();
+    }
+    for m in [&a, &b, &c] {
+        s.set_agent_lifecycle(m.id, LifecycleState::Active, false)
+            .unwrap();
+    }
+    let mut e = Engine::new(
+        s,
+        Policy {
+            max_alternations: 1,
+            ..Policy::default()
+        },
+        0,
+    )
+    .unwrap();
+
+    // Get all three turns in flight.
+    e.post(1, ping(hx.id, ch.id, "@a @b @c start")).unwrap();
+    assert!(e.store().in_flight_batch(a.id, ch.id).unwrap().is_some());
+    assert!(e.store().in_flight_batch(b.id, ch.id).unwrap().is_some());
+    assert!(e.store().in_flight_batch(c.id, ch.id).unwrap().is_some());
+
+    // A<->B and C<->B alternate until each pair pauses; turns stay in flight.
+    e.post(2, ping(a.id, ch.id, "@b hi")).unwrap();
+    e.post(3, ping(b.id, ch.id, "@a hi")).unwrap();
+    e.post(4, ping(c.id, ch.id, "@b hi")).unwrap();
+    e.post(5, ping(b.id, ch.id, "@c hi")).unwrap();
+    e.post(6, ping(c.id, ch.id, "@b again")).unwrap();
+
+    let b_paused = e.status(b.id, ch.id).presence.expect("B paused");
+    assert!(b_paused.contains("ping-pong limit"), "{b_paused}");
+    assert!(
+        b_paused.contains("@c hit"),
+        "latest explanation is for B-C: {b_paused}"
+    );
+    let c_paused = e.status(c.id, ch.id).presence.expect("C paused");
+    assert!(c_paused.contains("@b hit"), "C paused by B-C: {c_paused}");
+    let _ = e.take_effects();
+
+    // A human mentions A: lifts A-B only. B-C stays paused and B keeps its
+    // B-C explanation.
+    e.post(7, ping(hx.id, ch.id, "@a carry on")).unwrap();
+
+    let a_presence = e.status(a.id, ch.id).presence;
+    assert!(
+        !a_presence
+            .as_deref()
+            .unwrap_or("")
+            .contains("ping-pong limit"),
+        "A-B lifted for A: {a_presence:?}"
+    );
+    let b_presence = e
+        .status(b.id, ch.id)
+        .presence
+        .expect("B still paused by B-C");
+    assert!(b_presence.contains("ping-pong limit"), "{b_presence}");
+    assert!(
+        b_presence.contains("@c hit"),
+        "B keeps B-C explanation: {b_presence}"
+    );
+    let c_presence = e.status(c.id, ch.id).presence.expect("C still paused");
+    assert!(
+        c_presence.contains("ping-pong limit"),
+        "B-C still paused for C: {c_presence}"
+    );
+
+    // Lifting the pair that owns B's explanation clears it.
+    let _ = e.take_effects();
+    e.post(8, ping(hx.id, ch.id, "@c carry on")).unwrap();
+    let b_after = e.status(b.id, ch.id).presence;
+    assert!(
+        !b_after.as_deref().unwrap_or("").contains("ping-pong limit"),
+        "B-C lifted clears B explanation: {b_after:?}"
+    );
+    let c_after = e.status(c.id, ch.id).presence;
+    assert!(
+        !c_after.as_deref().unwrap_or("").contains("ping-pong limit"),
+        "B-C lifted clears C explanation: {c_after:?}"
+    );
+}
