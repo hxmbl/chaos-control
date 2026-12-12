@@ -21,6 +21,7 @@ use chaos_core::{
     types as ct,
 };
 use gpui::{Context, EventEmitter, Task};
+use model::pane::{REPLY_QUOTE_CHARS, quote_line};
 use model::{
     Agent, AgentState, ApprovalChoice, ApprovalQuestion, Author, ChannelLog, CorpusChannel, Id,
     Message, PaneActionKind, PaneContent, ProjectEntry, ProjectQuestion, ProjectQuestionKind,
@@ -96,8 +97,21 @@ impl ApprovalNotice {
     }
 }
 
+/// A pinned message shown in the conversation strip.
+#[derive(Clone, Debug)]
+pub struct PinnedMessageRow {
+    pub message_id: Id,
+    pub preview: Arc<str>,
+}
+
 /// How many recent blocked approvals the sidebar keeps.
 const MAX_APPROVAL_NOTICES: usize = 8;
+
+/// A failed pin payload fetch retries this many times before giving up until
+/// the next pin change (STRM-840).
+const MAX_PIN_PAYLOAD_RETRIES: u8 = 3;
+/// Delay between pin payload fetch retries.
+const PIN_PAYLOAD_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// A pending permission request as the right sidebar shows it: what was asked
 /// for, which agent asked, and what it affects (project/channel). The full
@@ -183,6 +197,8 @@ pub enum StoreEvent {
         channel: Id,
         range: std::ops::Range<usize>,
     },
+    /// A message was inserted into a channel's log at `index`.
+    Inserted { channel: Id, index: usize },
     /// Scroll to and highlight a message (from search). Follows `Selected` when
     /// the message is in another channel.
     Reveal { channel: Id, index: usize },
@@ -192,6 +208,11 @@ pub enum StoreEvent {
     /// Reactions changed on these rows of `channel` (a chip row may appear,
     /// change or go, so their heights may change).
     Reactions { channel: Id, rows: Vec<usize> },
+    /// Message pins changed on these rows of `channel` (a pinned row may gain
+    /// or lose its header/marker, so its height may change). `rows` is empty
+    /// when only the pinned strip changed (every affected pin sits outside
+    /// the loaded window).
+    Pins { channel: Id, rows: Vec<usize> },
     /// Sending a human message failed; the composer keeps its draft.
     SendFailed {
         channel: Id,
@@ -298,6 +319,27 @@ struct Attached {
     names: HashMap<ct::MemberId, Arc<str>>,
     /// Reactions per core message in #main, in the order they were added.
     reactions: HashMap<ct::MessageId, Vec<ct::Reaction>>,
+    /// Pinned core messages in #main, newest pin first (STRM-840).
+    pins: Vec<ct::MessageId>,
+    /// Cached core messages for pinned ids that fall outside the loaded
+    /// history window, so the strip can preview them and a jump can place
+    /// them in sequence order without replaying them as live messages.
+    pin_cache: HashMap<ct::MessageId, ct::Message>,
+    /// While a pin snapshot is being fetched, live pin changes are buffered
+    /// and replayed after the snapshot so a stale await cannot erase them.
+    pin_snapshot_inflight: bool,
+    buffered_pin_changes: Vec<(ct::MessageId, bool)>,
+    /// Bounded retry budget for a failed pin payload fetch; a fresh pin or
+    /// snapshot resets it.
+    pin_payload_retries: u8,
+    /// Reaction identities touched by live events: newer than any reactions
+    /// snapshot in flight, so hydration must not overwrite that live state.
+    /// Keyed by (message, member, emoji).
+    reactions_live: HashSet<(ct::MessageId, ct::MemberId, Arc<str>)>,
+    /// The newest seq applied to the log from core. Read receipts ack through
+    /// this, not through rows inserted for navigation (a pinned-message
+    /// jump), which may never have been shown as channel history.
+    max_applied_seq: Option<ct::Seq>,
     /// Latest per-agent status by core channel, for authoritative working state.
     agent_statuses: HashMap<(ct::MemberId, ct::ChannelId), chaos_core::engine::AgentStatus>,
     /// An unanswered project-identity question (see `project::decide`).
@@ -1512,6 +1554,197 @@ impl ChatStore {
         .detach();
     }
 
+    /// Whether the message at `index` in `channel` is pinned (STRM-840).
+    pub fn is_pinned(&self, channel: Id, index: usize) -> bool {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return false;
+        };
+        let Some(id) = self
+            .logs
+            .get(&channel)
+            .and_then(|l| l.get(index))
+            .and_then(|m| core_message_id(m.id))
+        else {
+            return false;
+        };
+        attached.pins.contains(&id)
+    }
+
+    /// Pinned messages for `channel`, newest pin first. Includes pins whose
+    /// target message falls outside the loaded history window.
+    pub fn pinned_messages(&self, channel: Id) -> Vec<PinnedMessageRow> {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return Vec::new();
+        };
+        attached
+            .pins
+            .iter()
+            .filter_map(|id| {
+                if let Some(row) = attached.seen.get(id).copied() {
+                    let message = self.logs.get(&channel).and_then(|l| l.get(row))?;
+                    let preview: Arc<str> = message.body.replace(['\n', '\r'], " ").into();
+                    return Some(PinnedMessageRow {
+                        message_id: message.id,
+                        preview,
+                    });
+                }
+                let message = attached.pin_cache.get(id)?;
+                let preview: Arc<str> = message.body.replace(['\n', '\r'], " ").into();
+                Some(PinnedMessageRow {
+                    message_id: Id(CORE_MESSAGE_BASE.saturating_add(message.id.0 as u32)),
+                    preview,
+                })
+            })
+            .collect()
+    }
+
+    /// Ensures a pinned message is present in the loaded log so it can be
+    /// jumped to. Off-window pins are inserted in sequence order without
+    /// replaying live mention effects.
+    pub fn ensure_pinned_message_loaded(
+        &mut self,
+        channel: Id,
+        message_id: Id,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let core_id = core_message_id(message_id)?;
+        let attached = self.core.as_ref().filter(|a| a.channel == channel)?;
+        // A project switch folds the new project's history first: inserting
+        // a row now would race the fold and land out of sequence order. The
+        // strip returns with the new project's pin snapshot.
+        if attached.held_live.is_some() {
+            return None;
+        }
+        if let Some(&row) = attached.seen.get(&core_id) {
+            return Some(row);
+        }
+        // A cached payload belongs to the channel it was pinned in; never
+        // insert another channel's message (or its seq) into this log.
+        let msg = attached
+            .pin_cache
+            .get(&core_id)
+            .filter(|m| Some(m.channel) == attached.link.main())?
+            .clone();
+        let insert_at = attached
+            .by_seq
+            .iter()
+            .find(|(seq, _)| **seq > msg.seq)
+            .map(|(_, row)| *row)
+            .unwrap_or_else(|| self.logs.get(&channel).map_or(0, |l| l.len()));
+        let is_linked_agent = msg
+            .author
+            .is_some_and(|id| attached.link.agents.iter().any(|a| a.member == id));
+        let known_agent = msg
+            .author
+            .is_some_and(|id| attached.agent_ids.contains(&id));
+        let author = match msg.author {
+            _ if msg.origin == ct::Origin::System => Author::System,
+            None => Author::System,
+            Some(id) if is_linked_agent || known_agent => Author::Agent(agent_id(id)),
+            Some(_) => Author::Human,
+        };
+        let reply_to_core = msg.reply_to;
+
+        let attached = self.core.as_mut().filter(|a| a.channel == channel)?;
+        for row in attached.seen.values_mut() {
+            if *row >= insert_at {
+                *row += 1;
+            }
+        }
+        let mut shifted = BTreeMap::new();
+        for (seq, row) in std::mem::take(&mut attached.by_seq) {
+            shifted.insert(seq, if row >= insert_at { row + 1 } else { row });
+        }
+        shifted.insert(msg.seq, insert_at);
+        attached.by_seq = shifted;
+        attached.seen.insert(core_id, insert_at);
+        let reply_row = reply_to_core.and_then(|r| attached.seen.get(&r).copied());
+
+        let reply_to = reply_row
+            .and_then(|ix| self.logs.get(&channel)?.get(ix).map(ReplyRef::to))
+            .or_else(|| {
+                // The parent can be pinned off-window itself: quote it from
+                // the pin cache so the link works whichever pin is jumped to
+                // first.
+                let parent = attached.pin_cache.get(&reply_to_core?)?;
+                let is_linked_agent = parent
+                    .author
+                    .is_some_and(|id| attached.link.agents.iter().any(|a| a.member == id));
+                let known_agent = parent
+                    .author
+                    .is_some_and(|id| attached.agent_ids.contains(&id));
+                let author = match parent.author {
+                    _ if parent.origin == ct::Origin::System => Author::System,
+                    None => Author::System,
+                    Some(id) if is_linked_agent || known_agent => Author::Agent(agent_id(id)),
+                    Some(_) => Author::Human,
+                };
+                Some(ReplyRef {
+                    message: Id(CORE_MESSAGE_BASE.saturating_add(parent.id.0 as u32)),
+                    author,
+                    quote: quote_line(&parent.body, REPLY_QUOTE_CHARS),
+                })
+            });
+        let message = Message {
+            id: Id(CORE_MESSAGE_BASE.saturating_add(msg.id.0 as u32)),
+            author,
+            sent_at: msg.sent_at / 1000,
+            body: msg.body.clone(),
+            reply_to,
+            stance: match msg.origin {
+                ct::Origin::Refusal => Some(Stance::Refusal),
+                ct::Origin::Dissent => Some(Stance::Dissent),
+                _ => None,
+            },
+        };
+
+        let log = self.logs.get_mut(&channel)?;
+        log.insert(insert_at, message);
+        cx.emit(StoreEvent::Inserted {
+            channel,
+            index: insert_at,
+        });
+        cx.notify();
+        Some(insert_at)
+    }
+
+    /// Sets the requested pin state for `message_id` in `channel`, resolved by
+    /// stable identity rather than a captured list index. The requested state
+    /// is explicit so a delayed request cannot invert a newer live change.
+    pub fn set_pin_for_message(
+        &mut self,
+        channel: Id,
+        message_id: Id,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return;
+        };
+        let Some(id) = self.logs.get(&channel).and_then(|log| {
+            (0..log.len()).find_map(|i| {
+                log.get(i)
+                    .filter(|m| m.id == message_id)
+                    .and_then(|m| core_message_id(m.id))
+            })
+        }) else {
+            return;
+        };
+        let Some(human) = attached.link.human else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = core.pin(human, id, pinned).await {
+                this.update(cx, |store, cx| {
+                    store.system_note(&format!("Couldn't pin: {e}"), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// A member's display name: "You" for the local human, a linked agent's
     /// name, else what core calls them.
     fn reactor_name(&self, member: ct::MemberId) -> Arc<str> {
@@ -1539,16 +1772,17 @@ impl ChatStore {
         let Some(attached) = &self.core else {
             return;
         };
-        if attached.channel != self.selected || attached.by_seq.is_empty() {
+        let Some(through) =
+            Self::read_ack_watermark(attached.max_applied_seq, attached.channel, self.selected)
+        else {
             return;
-        }
-        let through = attached.by_seq.keys().next_back().copied();
+        };
         let core = attached.link.core.clone();
         let (Some(human), Some(main)) = (attached.link.human, attached.link.main()) else {
             return;
         };
         cx.spawn(async move |_, _| {
-            if let Err(e) = core.mark_read(human, main, through).await {
+            if let Err(e) = core.mark_read(human, main, Some(through)).await {
                 crate::debug::log(
                     crate::debug::Level::Error,
                     "store",
@@ -1557,6 +1791,46 @@ impl ChatStore {
             }
         })
         .detach();
+    }
+
+    /// The seq a read receipt may advance to: only a message actually applied
+    /// to the log. `None` means nothing has been applied (e.g. switched away
+    /// and back before history loaded), so no ack should be sent - acking with
+    /// an absent watermark would be interpreted as the channel head.
+    fn read_ack_watermark(
+        max_applied_seq: Option<ct::Seq>,
+        attached_channel: Id,
+        selected: Id,
+    ) -> Option<ct::Seq> {
+        if attached_channel != selected {
+            return None;
+        }
+        max_applied_seq
+    }
+
+    /// Switches to `channel` and reveals `message`, resolving its row now:
+    /// a pin insertion shifts rows, so an index captured when a search ran
+    /// can point at a different message by the time the hit is confirmed.
+    /// Falls back to the captured index (clamped) when the message is gone.
+    pub fn reveal_message(
+        &mut self,
+        channel: Id,
+        message: Id,
+        fallback: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self
+            .logs
+            .get(&channel)
+            .and_then(|log| (0..log.len()).find(|&i| log.get(i).is_some_and(|m| m.id == message)));
+        let index = index.unwrap_or_else(|| {
+            let last = self
+                .logs
+                .get(&channel)
+                .map_or(0, |l| l.len().saturating_sub(1));
+            fallback.min(last)
+        });
+        self.reveal(channel, index, cx);
     }
 
     /// Switches to `channel` and asks its view to scroll to the message at
@@ -1767,7 +2041,7 @@ impl ChatStore {
             }
             match core.history(main, 200).await {
                 Ok(history) => {
-                    let after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
+                    let window_after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
                     let ok = this.update(cx, |store, cx| {
                         if !store.is_current_generation(generation) {
                             return;
@@ -1786,7 +2060,35 @@ impl ChatStore {
                     if ok.is_err() {
                         return;
                     }
-                    if let Ok(reactions) = core.reactions(main, after).await {
+
+                    let _ = this.update(cx, |store, _| {
+                        if !store.is_current_generation(generation) {
+                            return;
+                        }
+                        if let Some(a) = &mut store.core
+                            && a.generation == generation
+                        {
+                            a.pin_snapshot_inflight = true;
+                            a.buffered_pin_changes.clear();
+                        }
+                    });
+
+                    let pins = core.pins(main).await.ok();
+                    let pinned_messages = if let Some(ref pins) = pins {
+                        core.messages(main, pins.clone()).await.ok()
+                    } else {
+                        None
+                    };
+                    let outside_pinned: Vec<ct::MessageId> = match &pinned_messages {
+                        Some(msgs) => msgs
+                            .iter()
+                            .filter(|m| m.seq <= window_after)
+                            .map(|m| m.id)
+                            .collect(),
+                        None => pins.clone().unwrap_or_default(),
+                    };
+
+                    if let Ok(reactions) = core.reactions(main, window_after).await {
                         let ok = this.update(cx, |store, cx| {
                             if !store.is_current_generation(generation) {
                                 return;
@@ -1803,6 +2105,52 @@ impl ChatStore {
                         if ok.is_err() {
                             return;
                         }
+                    }
+                    if !outside_pinned.is_empty()
+                        && let Ok(reactions) =
+                            core.reactions_for_messages(main, outside_pinned).await
+                    {
+                        let ok = this.update(cx, |store, cx| {
+                            if !store.is_current_generation(generation) {
+                                return;
+                            }
+                            if store
+                                .core
+                                .as_ref()
+                                .is_none_or(|a| a.generation != generation)
+                            {
+                                return;
+                            }
+                            store.load_reactions(reactions, cx)
+                        });
+                        if ok.is_err() {
+                            return;
+                        }
+                    }
+
+                    let ok = this.update(cx, |store, cx| {
+                        if !store.is_current_generation(generation)
+                            || store
+                                .core
+                                .as_ref()
+                                .is_none_or(|a| a.generation != generation)
+                        {
+                            // A newer attachment owns the pin snapshot state
+                            // now; its buffer and in-flight flag are not this
+                            // load's to clear.
+                            return;
+                        }
+                        if let Some(ref msgs) = pinned_messages {
+                            store.cache_pinned_messages(main, msgs.clone());
+                        }
+                        if let Some(pins) = pins {
+                            store.finish_pin_snapshot(pins, cx);
+                        } else {
+                            store.finish_pin_snapshot_failed(cx);
+                        }
+                    });
+                    if ok.is_err() {
+                        return;
                     }
                 }
                 Err(e) => crate::debug::log(
@@ -1874,7 +2222,14 @@ impl ChatStore {
                         // Only a message in the open #main is read here.
                         let main_message = matches!(&event, CoreEvent::Message(m)
                             if store.core.as_ref().and_then(|a| a.link.main()) == Some(m.channel));
+                        // A live pin can name a message outside the loaded
+                        // window; fetch its payload for the strip once the pin
+                        // is applied.
+                        let live_pin = matches!(&event, CoreEvent::Pin { pinned: true, .. });
                         store.apply_core_event(event, cx);
+                        if live_pin {
+                            store.fetch_missing_pin_payloads(cx);
+                        }
                         if main_message {
                             store.mark_main_read(cx);
                         }
@@ -1895,6 +2250,13 @@ impl ChatStore {
             receipts: HashMap::new(),
             names: HashMap::new(),
             reactions: HashMap::new(),
+            pins: Vec::new(),
+            pin_cache: HashMap::new(),
+            pin_snapshot_inflight: false,
+            buffered_pin_changes: Vec::new(),
+            pin_payload_retries: 0,
+            reactions_live: HashSet::new(),
+            max_applied_seq: None,
             agent_statuses: HashMap::new(),
             confirm,
             pending_approvals: Vec::new(),
@@ -3225,8 +3587,12 @@ impl ChatStore {
                 })
                 .ok();
             }
+            let window_after = history
+                .as_ref()
+                .ok()
+                .map(|h| h.first().map_or(0, |m| m.seq.saturating_sub(1)));
             if let Ok(history) = history {
-                let after = history.first().map_or(0, |m| m.seq.saturating_sub(1));
+                let after = window_after.unwrap_or(0);
                 this.update(cx, |store, cx| {
                     if !store.is_current_generation(generation) {
                         return;
@@ -3286,6 +3652,80 @@ impl ChatStore {
                 })
                 .ok();
             }
+            let _ = this.update(cx, |store, _| {
+                if !store.is_current_generation(generation) {
+                    return;
+                }
+                if let Some(a) = &mut store.core
+                    && a.generation == generation
+                    && a.link
+                        .open
+                        .as_ref()
+                        .is_some_and(|o| o.project.id.to_string() == project_id)
+                {
+                    a.pin_snapshot_inflight = true;
+                    a.buffered_pin_changes.clear();
+                }
+            });
+
+            let pins = core.pins(main).await.ok();
+            let pinned_messages = if let Some(ref pins) = pins {
+                core.messages(main, pins.clone()).await.ok()
+            } else {
+                None
+            };
+            let outside_pinned: Vec<ct::MessageId> = match (&pinned_messages, window_after) {
+                (Some(msgs), Some(after)) => msgs
+                    .iter()
+                    .filter(|m| m.seq <= after)
+                    .map(|m| m.id)
+                    .collect(),
+                _ => pins.clone().unwrap_or_default(),
+            };
+            if !outside_pinned.is_empty()
+                && let Ok(reactions) = core.reactions_for_messages(main, outside_pinned).await
+            {
+                let _ = this.update(cx, |store, cx| {
+                    if !store.is_current_generation(generation) {
+                        return;
+                    }
+                    if store.core.as_ref().is_none_or(|a| {
+                        a.generation != generation
+                            || a.link
+                                .open
+                                .as_ref()
+                                .is_none_or(|o| o.project.id.to_string() != project_id)
+                    }) {
+                        return;
+                    }
+                    store.load_reactions(reactions, cx)
+                });
+            }
+
+            this.update(cx, |store, cx| {
+                if !store.is_current_generation(generation)
+                    || store.core.as_ref().is_none_or(|a| {
+                        a.generation != generation
+                            || a.link
+                                .open
+                                .as_ref()
+                                .is_none_or(|o| o.project.id.to_string() != project_id)
+                    })
+                {
+                    // A newer attachment owns the pin snapshot state now; its
+                    // buffer and in-flight flag are not this load's to clear.
+                    return;
+                }
+                if let Some(ref msgs) = pinned_messages {
+                    store.cache_pinned_messages(main, msgs.clone());
+                }
+                if let Some(pins) = pins {
+                    store.finish_pin_snapshot(pins, cx);
+                } else {
+                    store.finish_pin_snapshot_failed(cx);
+                }
+            })
+            .ok();
             if let Ok(members) = core.members(main).await {
                 this.update(cx, |store, _| {
                     if !store.is_current_generation(generation) {
@@ -3342,6 +3782,16 @@ impl ChatStore {
         attached.receipts.clear();
         attached.names.clear();
         attached.reactions.clear();
+        // The old project's pins mean nothing in this one: a cached payload
+        // carries its old channel's seq, which must never enter this
+        // project's log or receipt index.
+        attached.pins.clear();
+        attached.pin_cache.clear();
+        attached.buffered_pin_changes.clear();
+        attached.pin_snapshot_inflight = false;
+        attached.pin_payload_retries = 0;
+        attached.reactions_live.clear();
+        attached.max_applied_seq = None;
         attached.agent_statuses.clear();
         attached.confirm = None;
         attached.ping_answers = None;
@@ -3455,11 +3905,25 @@ impl ChatStore {
         let app_channel = attached_ref.channel;
         let agents: Vec<ct::MemberId> = attached_ref.link.agents.iter().map(|a| a.member).collect();
         let agent_ids_snapshot = attached_ref.agent_ids.clone();
-        let (mut seen, mut by_seq, mut receipts, mut reactions) = (
+        if let Some(attached) = &mut self.core
+            && attached.pin_snapshot_inflight
+            && let CoreEvent::Pin {
+                channel,
+                message,
+                pinned,
+                ..
+            } = &event
+            && *channel == main
+        {
+            attached.buffered_pin_changes.push((*message, *pinned));
+            return;
+        }
+        let (mut seen, mut by_seq, mut receipts, mut reactions, mut pins) = (
             std::mem::take(&mut self.core.as_mut().unwrap().seen),
             std::mem::take(&mut self.core.as_mut().unwrap().by_seq),
             std::mem::take(&mut self.core.as_mut().unwrap().receipts),
             std::mem::take(&mut self.core.as_mut().unwrap().reactions),
+            std::mem::take(&mut self.core.as_mut().unwrap().pins),
         );
         self.apply_core_event_state(
             event,
@@ -3472,6 +3936,7 @@ impl ChatStore {
             &mut by_seq,
             &mut receipts,
             &mut reactions,
+            &mut pins,
             cx,
         );
         if let Some(attached) = &mut self.core {
@@ -3479,6 +3944,7 @@ impl ChatStore {
             attached.by_seq = by_seq;
             attached.receipts = receipts;
             attached.reactions = reactions;
+            attached.pins = pins;
         }
     }
 
@@ -3498,10 +3964,18 @@ impl ChatStore {
         by_seq: &mut BTreeMap<ct::Seq, usize>,
         receipts: &mut HashMap<ct::MemberId, ct::Receipt>,
         reactions: &mut HashMap<ct::MessageId, Vec<ct::Reaction>>,
+        pins: &mut Vec<ct::MessageId>,
         cx: &mut impl EventSink,
     ) {
         match event {
             CoreEvent::Message(m) => {
+                // Advance the watermark before the seen check so that
+                // messages already in `seen` still advance the applied seq.
+                if m.channel == main
+                    && let Some(a) = self.core.as_mut()
+                {
+                    a.max_applied_seq = Some(a.max_applied_seq.map_or(m.seq, |s| s.max(m.seq)));
+                }
                 if m.channel != main || seen.contains_key(&m.id) {
                     return;
                 }
@@ -3537,6 +4011,9 @@ impl ChatStore {
                     .collect();
                 seen.insert(m.id, ix);
                 by_seq.insert(m.seq, ix);
+                if let Some(a) = self.core.as_mut() {
+                    a.max_applied_seq = Some(a.max_applied_seq.map_or(m.seq, |s| s.max(m.seq)));
+                }
                 // Captured before the log takes ownership; a ping in this
                 // channel pulses this row (STRM-818).
                 let message_id = message.id;
@@ -3656,6 +4133,11 @@ impl ChatStore {
                 if channel != main {
                     return;
                 }
+                // A live change is newer than any reactions snapshot in
+                // flight; load_reactions keeps it over the read.
+                if let Some(a) = self.core.as_mut() {
+                    a.reactions_live.insert((message, member, emoji.clone()));
+                }
                 let row = seen.get(&message).copied();
                 let list = reactions.entry(message).or_default();
                 let at = list
@@ -3682,6 +4164,35 @@ impl ChatStore {
                         rows: vec![row],
                     });
                 }
+                cx.notify();
+            }
+            CoreEvent::Pin {
+                channel,
+                message,
+                pinned,
+                ..
+            } => {
+                if channel != main {
+                    return;
+                }
+                let row = seen.get(&message).copied();
+                if pinned {
+                    if !pins.contains(&message) {
+                        pins.insert(0, message);
+                    }
+                    // A fresh pin gets its own payload-fetch budget.
+                    if let Some(a) = self.core.as_mut() {
+                        a.pin_payload_retries = 0;
+                    }
+                } else {
+                    pins.retain(|m| *m != message);
+                }
+                // The strip can change without any loaded row changing (an
+                // off-window pin), so emit even when no row needs re-measuring.
+                cx.emit(StoreEvent::Pins {
+                    channel: app_channel,
+                    rows: row.into_iter().collect(),
+                });
                 cx.notify();
             }
             CoreEvent::Models { .. } => {}
@@ -3724,24 +4235,14 @@ impl ChatStore {
     }
 
     /// Reactions loaded with history (oldest first, real timestamps). Replaces
-    /// what was known for those messages.
+    /// what was known for those messages, except where a live reaction event
+    /// landed since: that state is newer than this read, and the read must
+    /// not restore a reaction it removed or drop one it added.
     fn load_reactions(&mut self, reactions: Vec<ct::Reaction>, cx: &mut Context<Self>) {
         let Some(attached) = &mut self.core else {
             return;
         };
-        let mut rows = Vec::new();
-        let mut fresh: HashMap<ct::MessageId, Vec<ct::Reaction>> = HashMap::new();
-        for r in reactions {
-            if attached.link.main() == Some(r.channel) {
-                fresh.entry(r.message).or_default().push(r);
-            }
-        }
-        for (message, list) in fresh {
-            if let Some(&row) = attached.seen.get(&message) {
-                rows.push(row);
-            }
-            attached.reactions.insert(message, list);
-        }
+        let mut rows = Self::reconcile_loaded_reactions(attached, reactions);
         if !rows.is_empty() {
             rows.sort_unstable();
             cx.emit(StoreEvent::Reactions {
@@ -3750,6 +4251,276 @@ impl ChatStore {
             });
         }
         cx.notify();
+    }
+
+    /// Merges a persisted reactions snapshot into live state. Reactions whose
+    /// (message, member, emoji) identity was touched by a live event keep the
+    /// live state (so live adds/removals win). Untouched identities come from
+    /// the persisted snapshot. Returns rows that changed.
+    fn reconcile_loaded_reactions(
+        attached: &mut Attached,
+        reactions: Vec<ct::Reaction>,
+    ) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut fresh: HashMap<ct::MessageId, Vec<ct::Reaction>> = HashMap::new();
+        for r in reactions {
+            if attached.link.main() == Some(r.channel) {
+                fresh.entry(r.message).or_default().push(r);
+            }
+        }
+        for (message, persisted) in fresh {
+            let merged = Self::merge_reactions_for_message(
+                attached.reactions.get(&message),
+                persisted,
+                &attached.reactions_live,
+                message,
+            );
+            if let Some(&row) = attached.seen.get(&message) {
+                rows.push(row);
+            }
+            attached.reactions.insert(message, merged);
+        }
+        rows
+    }
+
+    /// Identity-level reaction merge for one message.
+    ///
+    /// - Identities touched by live events keep the current live state
+    ///   (preserving live additions and live removals).
+    /// - Identities not touched by live events come from the persisted
+    ///   snapshot.
+    ///
+    /// This makes hydration order-independent: the same final state results
+    /// whether live events arrived before or after the snapshot was loaded.
+    fn merge_reactions_for_message(
+        live: Option<&Vec<ct::Reaction>>,
+        persisted: Vec<ct::Reaction>,
+        reactions_live: &HashSet<(ct::MessageId, ct::MemberId, Arc<str>)>,
+        message: ct::MessageId,
+    ) -> Vec<ct::Reaction> {
+        let live_touched = |member: ct::MemberId, emoji: &Arc<str>| {
+            reactions_live.contains(&(message, member, emoji.clone()))
+        };
+
+        let any_live_touched = live
+            .is_some_and(|l| l.iter().any(|r| live_touched(r.member, &r.emoji)))
+            || persisted.iter().any(|r| live_touched(r.member, &r.emoji));
+        if !any_live_touched {
+            return persisted;
+        }
+
+        let mut merged: Vec<ct::Reaction> = Vec::new();
+        let mut seen: HashSet<(ct::MemberId, Arc<str>)> = HashSet::new();
+
+        for r in persisted {
+            if live_touched(r.member, &r.emoji) {
+                continue;
+            }
+            let key = (r.member, r.emoji.clone());
+            if seen.insert(key) {
+                merged.push(r);
+            }
+        }
+
+        if let Some(live) = live {
+            for r in live {
+                if !live_touched(r.member, &r.emoji) {
+                    continue;
+                }
+                let key = (r.member, r.emoji.clone());
+                if seen.insert(key) {
+                    merged.push(r.clone());
+                }
+            }
+        }
+
+        merged
+    }
+
+    /// Caches pinned message payloads so the strip can preview and jump to pins
+    /// that are outside the loaded history window.
+    fn cache_pinned_messages(&mut self, channel: ct::ChannelId, messages: Vec<ct::Message>) {
+        let Some(attached) = &mut self.core else {
+            return;
+        };
+        if attached.link.main() != Some(channel) {
+            return;
+        }
+        for message in messages {
+            attached.pin_cache.insert(message.id, message);
+        }
+    }
+
+    /// Installs a pin snapshot and replays the pin changes that arrived
+    /// while it was being fetched, so a stale await cannot erase a live
+    /// unpin/pin.
+    fn replay_buffered_pin_events(
+        snapshot: Vec<ct::MessageId>,
+        buffered: Vec<(ct::MessageId, bool)>,
+    ) -> Vec<ct::MessageId> {
+        let mut next = snapshot;
+        for (message, pinned) in buffered {
+            if pinned {
+                if !next.contains(&message) {
+                    next.insert(0, message);
+                }
+            } else {
+                next.retain(|m| *m != message);
+            }
+        }
+        next
+    }
+
+    fn finish_pin_snapshot(&mut self, pins: Vec<ct::MessageId>, cx: &mut Context<Self>) {
+        let Some(attached) = &mut self.core else {
+            return;
+        };
+        let buffered = std::mem::take(&mut attached.buffered_pin_changes);
+        attached.pin_snapshot_inflight = false;
+
+        let mut affected: Vec<usize> = attached
+            .pins
+            .iter()
+            .chain(pins.iter())
+            .filter_map(|id| attached.seen.get(id).copied())
+            .collect();
+        for (message, _) in &buffered {
+            if let Some(row) = attached.seen.get(message).copied() {
+                affected.push(row);
+            }
+        }
+
+        // The snapshot is the ordering boundary: start from it, then replay
+        // buffered pin/unpin events in arrival order, matching the live
+        // handler. Prepend only absent pins, remove on unpin, and leave
+        // existing snapshot pins in place unless unpinned.
+        attached.pins = Self::replay_buffered_pin_events(pins, buffered);
+
+        for id in &attached.pins {
+            if let Some(row) = attached.seen.get(id).copied() {
+                affected.push(row);
+            }
+        }
+        affected.sort_unstable();
+        affected.dedup();
+        // The strip can change without any loaded row changing (every
+        // restored pin off-window), so emit even when no row needs
+        // re-measuring.
+        let app_channel = attached.channel;
+        cx.emit(StoreEvent::Pins {
+            channel: app_channel,
+            rows: affected,
+        });
+        cx.notify();
+        self.fetch_missing_pin_payloads(cx);
+    }
+
+    /// The pin snapshot read failed: stop buffering and apply the changes
+    /// buffered during the await to the pins already held, so a live pin or
+    /// unpin is not lost. Retrying the failed snapshot is a separate concern.
+    fn finish_pin_snapshot_failed(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.core.as_ref().map(|a| a.pins.clone()) else {
+            return;
+        };
+        self.finish_pin_snapshot(current, cx);
+    }
+
+    /// Fetches payloads for pinned messages that are neither in the loaded
+    /// log nor the pin cache, so the strip can show a pin that arrived live
+    /// (or was replayed) after the snapshot's payload request was made. A
+    /// result is published only while it still belongs to the active project
+    /// and the message is still pinned.
+    fn fetch_missing_pin_payloads(&mut self, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref() else {
+            return;
+        };
+        let missing: Vec<ct::MessageId> = attached
+            .pins
+            .iter()
+            .copied()
+            .filter(|id| !attached.seen.contains_key(id) && !attached.pin_cache.contains_key(id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let Some(main) = attached.link.main() else {
+            return;
+        };
+        let generation = attached.generation;
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(messages) = core.messages(main, missing).await else {
+                // A transient failure leaves the strip without previews:
+                // retry with a bounded policy while the pins remain, so
+                // repeating the same Pin request is not the only recovery.
+                let _ = this.update(cx, |store, cx| {
+                    let Some(attached) = store.core.as_mut() else {
+                        return;
+                    };
+                    if attached.generation != generation || attached.link.main() != Some(main) {
+                        return;
+                    }
+                    store.schedule_pin_payload_retry(cx);
+                });
+                return;
+            };
+            // Stored reactions for the same messages, so a pin outside the
+            // history window shows its chips when it is jumped to. Live
+            // reaction events keep winning over this read (load_reactions).
+            let ids: Vec<ct::MessageId> = messages.iter().map(|m| m.id).collect();
+            let reactions = core
+                .reactions_for_messages(main, ids)
+                .await
+                .unwrap_or_default();
+            this.update(cx, |store, cx| {
+                let Some(attached) = store.core.as_mut() else {
+                    return;
+                };
+                if attached.generation != generation || attached.link.main() != Some(main) {
+                    return;
+                }
+                let mut changed = false;
+                for message in messages {
+                    if attached.pins.contains(&message.id) {
+                        attached.pin_cache.insert(message.id, message);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    attached.pin_payload_retries = 0;
+                    cx.emit(StoreEvent::Pins {
+                        channel: attached.channel,
+                        rows: Vec::new(),
+                    });
+                    cx.notify();
+                }
+                store.load_reactions(reactions, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Retries a failed pin payload fetch after a short delay, up to
+    /// [`MAX_PIN_PAYLOAD_RETRIES`] times. The fetch itself re-checks that the
+    /// pins are still attached and still missing; a fresh pin or snapshot
+    /// resets the budget.
+    fn schedule_pin_payload_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_mut() else {
+            return;
+        };
+        if attached.pin_payload_retries >= MAX_PIN_PAYLOAD_RETRIES {
+            return;
+        }
+        attached.pin_payload_retries += 1;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(PIN_PAYLOAD_RETRY_DELAY)
+                .await;
+            this.update(cx, |store, cx| store.fetch_missing_pin_payloads(cx))
+                .ok();
+        })
+        .detach();
     }
 
     /// A local notice in the selected channel (e.g. a post core refused).
@@ -4501,6 +5272,7 @@ mod apply_core_event_tests {
         by_seq: BTreeMap<ct::Seq, usize>,
         receipts: HashMap<ct::MemberId, ct::Receipt>,
         reactions: HashMap<ct::MessageId, Vec<ct::Reaction>>,
+        pins: Vec<ct::MessageId>,
     }
 
     fn apply(
@@ -4521,6 +5293,7 @@ mod apply_core_event_tests {
             &mut state.by_seq,
             &mut state.receipts,
             &mut state.reactions,
+            &mut state.pins,
             sink,
         );
     }
@@ -5642,6 +6415,13 @@ mod apply_core_event_tests {
             receipts: HashMap::new(),
             names: HashMap::new(),
             reactions: HashMap::new(),
+            pins: Vec::new(),
+            pin_cache: HashMap::new(),
+            pin_snapshot_inflight: false,
+            buffered_pin_changes: Vec::new(),
+            pin_payload_retries: 0,
+            reactions_live: HashSet::new(),
+            max_applied_seq: None,
             agent_statuses: HashMap::new(),
             confirm: None,
             pending_approvals: Vec::new(),
@@ -5718,6 +6498,309 @@ mod apply_core_event_tests {
         assert_eq!(
             store.core.as_ref().unwrap().ping_answers,
             Some(vec!["👍".to_string()])
+        );
+    }
+
+    #[test]
+    fn read_ack_watermark_requires_applied_history() {
+        let channel = Id(10);
+        // No applied history: switching away/back before history loads must not ack.
+        assert_eq!(ChatStore::read_ack_watermark(None, channel, channel), None);
+        // Applied history: ack through the applied seq only.
+        assert_eq!(
+            ChatStore::read_ack_watermark(Some(42), channel, channel),
+            Some(42)
+        );
+        // Different selected channel: never ack.
+        assert_eq!(
+            ChatStore::read_ack_watermark(Some(42), channel, Id(99)),
+            None
+        );
+    }
+
+    #[test]
+    fn buffered_pin_replay_uses_arrival_order() {
+        let a = ct::MessageId(1);
+        let b = ct::MessageId(2);
+        // Pin A, Pin B, Unpin A, Pin A from an empty snapshot => [A, B].
+        let out = ChatStore::replay_buffered_pin_events(
+            Vec::new(),
+            vec![(a, true), (b, true), (a, false), (a, true)],
+        );
+        assert_eq!(out, vec![a, b]);
+    }
+
+    #[test]
+    fn opening_pinned_message_does_not_advance_watermark_but_late_message_does() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let human = ct::MemberId(1);
+        let agent_ids: HashSet<_> = HashSet::new();
+        let ctx = ApplyCtx {
+            main,
+            human,
+            app_channel,
+            agents: &[],
+            agent_ids: &agent_ids,
+        };
+        let mut store = store_with_main(app_channel);
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+        let generation = store.bump_project_generation();
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        attach_core_for_project(&mut store, generation, app_channel, project);
+
+        // Watermark at 300.
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(core_msg(
+                300,
+                300,
+                MsgSpec {
+                    channel: main,
+                    author: Some(ct::MemberId(2)),
+                    body: "m300",
+                    origin: ct::Origin::ChatTool,
+                    reply_to: None,
+                    sent_at: 1,
+                },
+            )),
+            &ctx,
+            &mut state,
+        );
+        assert_eq!(store.core.as_ref().unwrap().max_applied_seq, Some(300));
+        let len_before = store.logs.get(&app_channel).unwrap().len();
+
+        // Simulate opening pinned message 301 (off-window): inserted into the
+        // log/seen/by_seq like ensure_pinned_message_loaded does, without
+        // advancing the watermark.
+        let pinned = core_msg(
+            301,
+            301,
+            MsgSpec {
+                channel: main,
+                author: Some(ct::MemberId(2)),
+                body: "pinned-301",
+                origin: ct::Origin::ChatTool,
+                reply_to: None,
+                sent_at: 2,
+            },
+        );
+        let insert_at = len_before;
+        store.logs.get_mut(&app_channel).unwrap().insert(
+            insert_at,
+            Message {
+                id: Id(CORE_MESSAGE_BASE.saturating_add(pinned.id.0 as u32)),
+                author: Author::Human,
+                sent_at: 2,
+                body: pinned.body.clone(),
+                reply_to: None,
+                stance: None,
+            },
+        );
+        state.seen.insert(pinned.id, insert_at);
+        state.by_seq.insert(pinned.seq, insert_at);
+        assert_eq!(
+            store.core.as_ref().unwrap().max_applied_seq,
+            Some(300),
+            "opening a pin must not advance the watermark on its own"
+        );
+
+        // Receiving Message(301) later advances watermark but does not
+        // duplicate the row already inserted by the pin open.
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(pinned),
+            &ctx,
+            &mut state,
+        );
+        assert_eq!(store.core.as_ref().unwrap().max_applied_seq, Some(301));
+        assert_eq!(
+            store.logs.get(&app_channel).unwrap().len(),
+            len_before + 1,
+            "message must not be duplicated"
+        );
+    }
+
+    #[test]
+    fn load_reactions_merges_persisted_and_live_by_identity() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let mut store = store_with_main(app_channel);
+        let generation = store.bump_project_generation();
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        attach_core_for_project(&mut store, generation, app_channel, project);
+
+        let human = ct::MemberId(1);
+        let other = ct::MemberId(2);
+        let msg = ct::MessageId(7);
+
+        let attached = store.core.as_mut().unwrap();
+        attached.seen.insert(msg, 0);
+        // Live event added B before hydration; A existed only in persisted snapshot.
+        attached.reactions.insert(
+            msg,
+            vec![ct::Reaction {
+                message: msg,
+                channel: main,
+                member: other,
+                emoji: Arc::from("🔥"),
+                created_at: 200,
+            }],
+        );
+        attached
+            .reactions_live
+            .insert((msg, other, Arc::from("🔥")));
+
+        let persisted = vec![
+            ct::Reaction {
+                message: msg,
+                channel: main,
+                member: human,
+                emoji: Arc::from("👍"),
+                created_at: 100,
+            },
+            ct::Reaction {
+                message: msg,
+                channel: main,
+                member: other,
+                emoji: Arc::from("🔥"),
+                created_at: 100,
+            },
+        ];
+
+        let rows = ChatStore::reconcile_loaded_reactions(attached, persisted);
+        assert_eq!(rows, vec![0]);
+
+        let list = attached.reactions.get(&msg).unwrap();
+        assert!(
+            list.iter()
+                .any(|r| r.member == human && r.emoji.as_ref() == "👍"),
+            "persisted untouched reaction A must survive hydration"
+        );
+        assert!(
+            list.iter()
+                .any(|r| r.member == other && r.emoji.as_ref() == "🔥"),
+            "live-added reaction B must survive hydration"
+        );
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn load_reactions_preserves_live_removal_and_is_order_independent() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let human = ct::MemberId(1);
+        let other = ct::MemberId(2);
+        let msg = ct::MessageId(7);
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        let persisted = vec![ct::Reaction {
+            message: msg,
+            channel: main,
+            member: human,
+            emoji: Arc::from("👍"),
+            created_at: 100,
+        }];
+
+        // Case 1: live removal/addition happened before hydration.
+        let mut store = store_with_main(app_channel);
+        let generation = store.bump_project_generation();
+        attach_core_for_project(&mut store, generation, app_channel, project.clone());
+        {
+            let attached = store.core.as_mut().unwrap();
+            attached.seen.insert(msg, 0);
+            // A was removed live (identity touched, not present in live state).
+            attached.reactions.insert(msg, vec![]);
+            attached
+                .reactions_live
+                .insert((msg, human, Arc::from("👍")));
+            // B was added live.
+            attached
+                .reactions
+                .get_mut(&msg)
+                .unwrap()
+                .push(ct::Reaction {
+                    message: msg,
+                    channel: main,
+                    member: other,
+                    emoji: Arc::from("🔥"),
+                    created_at: 200,
+                });
+            attached
+                .reactions_live
+                .insert((msg, other, Arc::from("🔥")));
+            let rows = ChatStore::reconcile_loaded_reactions(attached, persisted.clone());
+            assert_eq!(rows, vec![0]);
+        }
+        let list = store.core.as_ref().unwrap().reactions.get(&msg).unwrap();
+        assert!(
+            !list
+                .iter()
+                .any(|r| r.member == human && r.emoji.as_ref() == "👍"),
+            "live removal must not be restored by hydration"
+        );
+        assert!(
+            list.iter()
+                .any(|r| r.member == other && r.emoji.as_ref() == "🔥"),
+            "live addition must be preserved"
+        );
+        assert_eq!(list.len(), 1);
+        let final_state = list.clone();
+
+        // Case 2: hydration first, then live events, then late hydration.
+        let mut store2 = store_with_main(app_channel);
+        let generation2 = store2.bump_project_generation();
+        attach_core_for_project(&mut store2, generation2, app_channel, project);
+        {
+            let attached = store2.core.as_mut().unwrap();
+            attached.seen.insert(msg, 0);
+            // Hydration first.
+            let rows = ChatStore::reconcile_loaded_reactions(attached, persisted.clone());
+            assert_eq!(rows, vec![0]);
+            // Live removal of A.
+            if let Some(list) = attached.reactions.get_mut(&msg) {
+                list.retain(|r| !(r.member == human && r.emoji.as_ref() == "👍"));
+            }
+            attached
+                .reactions_live
+                .insert((msg, human, Arc::from("👍")));
+            // Live addition of B.
+            attached
+                .reactions
+                .entry(msg)
+                .or_default()
+                .push(ct::Reaction {
+                    message: msg,
+                    channel: main,
+                    member: other,
+                    emoji: Arc::from("🔥"),
+                    created_at: 200,
+                });
+            attached
+                .reactions_live
+                .insert((msg, other, Arc::from("🔥")));
+            // Late hydration arrives after live events.
+            let rows = ChatStore::reconcile_loaded_reactions(attached, persisted);
+            assert_eq!(rows, vec![0]);
+        }
+        let list2 = store2.core.as_ref().unwrap().reactions.get(&msg).unwrap();
+        assert!(
+            !list2
+                .iter()
+                .any(|r| r.member == human && r.emoji.as_ref() == "👍"),
+            "live removal must remain after late hydration"
+        );
+        assert!(
+            list2
+                .iter()
+                .any(|r| r.member == other && r.emoji.as_ref() == "🔥"),
+            "live addition must remain after late hydration"
+        );
+        assert_eq!(
+            list2, &final_state,
+            "final reaction state must be order-independent"
         );
     }
 

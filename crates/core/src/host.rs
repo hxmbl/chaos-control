@@ -1746,6 +1746,26 @@ impl Core {
             .map_err(PostError::Store)?
     }
 
+    /// Pins (`pinned`) or unpins a message for everyone in its channel.
+    /// Idempotent, and never a wake (see [`Engine::pin`]).
+    pub async fn pin(
+        &self,
+        member: MemberId,
+        message: MessageId,
+        pinned: bool,
+    ) -> Result<bool, PostError> {
+        self.with_engine(move |e, now| e.pin(now, member, message, pinned))
+            .await
+            .map_err(PostError::Store)?
+    }
+
+    /// The channel's pinned messages, newest pin first.
+    pub async fn pins(&self, channel: ChannelId) -> Result<Vec<MessageId>, String> {
+        self.with_engine(move |e, _| e.store().pins(channel))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
     /// or emoji), or `None` when it uses the default (✅, 👍).
     pub async fn ping_answer_reactions(
@@ -1978,6 +1998,36 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Reactions on specific messages of `channel`, oldest first across all
+    /// requested messages (for pinned messages that fall outside the recent
+    /// history window).
+    pub async fn reactions_for_messages(
+        &self,
+        channel: ChannelId,
+        message_ids: Vec<MessageId>,
+    ) -> Result<Vec<Reaction>, String> {
+        self.with_engine(move |e, _| -> crate::store::Result<Vec<Reaction>> {
+            let mut out = Vec::new();
+            for id in message_ids {
+                out.extend(e.store().reactions_for_message(channel, id)?);
+            }
+            // Each message's own list is oldest first; the caller reads one
+            // combined oldest-first sequence, with a deterministic tie-break
+            // for reactions sharing a timestamp.
+            out.sort_by(|a, b| {
+                (a.created_at, a.message, a.member, &a.emoji).cmp(&(
+                    b.created_at,
+                    b.message,
+                    b.member,
+                    &b.emoji,
+                ))
+            });
+            Ok(out)
+        })
+        .await?
+        .map_err(|e| e.to_string())
+    }
+
     /// A human refuses or dissents from `target` (agents use the chat tools).
     /// Posted as a reply carrying `reason`, recorded as a [`Stance`].
     pub async fn stance(
@@ -2018,6 +2068,27 @@ impl Core {
         self.with_engine(move |e, _| e.history(channel, limit))
             .await?
             .map_err(|e| e.to_string())
+    }
+
+    /// Loads specific messages, including messages older than the history page.
+    pub async fn messages(
+        &self,
+        channel: ChannelId,
+        ids: Vec<MessageId>,
+    ) -> Result<Vec<Message>, String> {
+        self.with_engine(move |e, _| {
+            ids.into_iter()
+                .map(|id| e.store().message(id).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|messages| {
+                    messages
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| m.channel == channel)
+                        .collect()
+                })
+        })
+        .await?
     }
 
     /// Records that a human was shown `channel` through `through` (None: the

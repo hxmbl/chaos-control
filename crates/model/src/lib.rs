@@ -257,13 +257,15 @@ impl Workspace {
     }
 }
 
-/// Append-only message log for one channel.
+/// Message log for one channel.
 ///
-/// Messages arrive whole and are only ever appended, so the UI can splice the new
-/// rows onto the end of its virtualized list instead of re-measuring history.
+/// Messages usually arrive whole and are appended, so the UI can splice new rows
+/// onto the end of its virtualized list instead of re-measuring history. A
+/// pinned message that falls outside the loaded window may be inserted back into
+/// sequence order when the user jumps to it.
 ///
 /// The messages sit behind an `Arc` so search can take a snapshot without
-/// copying; appending while a snapshot is alive copies once (copy-on-write).
+/// copying; mutating while a snapshot is alive copies once (copy-on-write).
 #[derive(Debug, Default)]
 pub struct ChannelLog {
     messages: Arc<Vec<Message>>,
@@ -288,6 +290,12 @@ impl ChannelLog {
         let start = messages.len();
         messages.extend(batch);
         start..messages.len()
+    }
+
+    /// Inserts `message` at `ix`, shifting later messages up.
+    pub fn insert(&mut self, ix: usize, message: Message) {
+        let messages = Arc::make_mut(&mut self.messages);
+        messages.insert(ix, message);
     }
 
     /// The whole history as it is now, for reading off the UI thread.
