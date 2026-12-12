@@ -277,9 +277,13 @@ fn scope_project(engine: &Engine, scope: Scope) -> Result<ProjectId, ToolError> 
 }
 
 fn channel_arg(engine: &Engine, scope: Scope, args: &Value) -> Result<ChannelId, ToolError> {
-    match args.get("channel").and_then(Value::as_str) {
+    // A present but incorrectly typed channel is not_found, never the
+    // session channel unchecked: callers such as chat_search branch on
+    // the key's presence, and the fallback would skip the membership
+    // check below (STRM-766 review).
+    match args.get("channel") {
         None => Ok(scope.channel),
-        Some(name) => {
+        Some(Value::String(name)) => {
             let project = scope_project(engine, scope)?;
             let ch = engine
                 .store()
@@ -291,6 +295,7 @@ fn channel_arg(engine: &Engine, scope: Scope, args: &Value) -> Result<ChannelId,
                 Err(ToolError("not_found: no such channel".into()))
             }
         }
+        Some(_) => Err(ToolError("not_found: no such channel".into())),
     }
 }
 
