@@ -1824,7 +1824,36 @@ impl Core {
         message: MessageId,
         claim: bool,
     ) -> Result<crate::engine::ClaimOutcome, PostError> {
-        self.with_engine(move |e, now| e.claim(now, member, message, claim))
+        self.with_engine(move |e, now| e.claim(now, member, message, claim, false))
+            .await
+            .map_err(PostError::Store)?
+    }
+
+    /// Completes (`member`'s or, for a human, anyone's) claim on
+    /// `message` through the cross-model review gate (STRM-342).
+    /// Blocked completions change nothing and report the gate in the
+    /// outcome; a human completing past the gate records an override.
+    pub async fn complete_claim(
+        &self,
+        member: MemberId,
+        message: MessageId,
+    ) -> Result<crate::engine::ClaimOutcome, PostError> {
+        self.with_engine(move |e, now| e.claim(now, member, message, false, true))
+            .await
+            .map_err(PostError::Store)?
+    }
+
+    /// Records `reviewer`'s review of the claimed work in `message`
+    /// (STRM-342). Never a wake (see [`Engine::review`]).
+    pub async fn review(
+        &self,
+        reviewer: MemberId,
+        message: MessageId,
+        outcome: ReviewOutcome,
+        note: Option<&str>,
+    ) -> Result<crate::engine::Reviewed, PostError> {
+        let note = note.map(str::to_string);
+        self.with_engine(move |e, now| e.review(now, reviewer, message, outcome, note.as_deref()))
             .await
             .map_err(PostError::Store)?
     }

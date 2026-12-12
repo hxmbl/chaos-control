@@ -106,7 +106,7 @@ loading), `editing.rs` (grapheme/word navigation), `glass.rs`, `pill.rs`,
 - End-to-end core scenarios: `crates/core/tests/*.rs` — `scenarios.rs`,
   `replay.rs`, `invariants.rs`, `v2.rs`, `opencode_v2_approval.rs`,
   `opencode_v2_mcp_live.rs`, `mcp.rs`, `mentions.rs`, `reactions.rs`,
-  `nicknames.rs`, `stances.rs`, `claims.rs`, `worktrees.rs`, `cancel.rs`, `models.rs`,
+  `nicknames.rs`, `stances.rs`, `claims.rs`, `worktrees.rs`, `reviews.rs`, `cancel.rs`, `models.rs`,
   `approval_real_orchestrator.rs`.
 - Recorded harness transcripts: `crates/core/tests/fixtures/*.ndjson`;
   shared test setup: `crates/core/tests/common/mod.rs`.
