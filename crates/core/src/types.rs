@@ -398,6 +398,23 @@ pub struct Claim {
     pub message: MessageId,
     pub agent: MemberId,
     pub claimed_at: Millis,
+    /// The claimant's chosen worktree when the claim was placed
+    /// (STRM-692), if they had one: where the work is happening, kept
+    /// on the claim so context and recovery can find it even after the
+    /// worktree choice later changes.
+    pub worktree_path: Option<Arc<str>>,
+}
+
+/// An agent's chosen git worktree for a channel (STRM-692): their own
+/// isolated checkout of the project, created by `chat_worktree` so
+/// parallel agents never touch each other's files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentWorktree {
+    pub agent: MemberId,
+    pub channel: ChannelId,
+    pub path: Arc<str>,
+    pub branch: Arc<str>,
+    pub created_at: Millis,
 }
 
 /// A peer's position on a message: no, or disagreement. Humans and agents

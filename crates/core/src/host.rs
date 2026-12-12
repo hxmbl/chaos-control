@@ -1787,6 +1787,20 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Gets (`remove` false) or removes (`remove` true) `member`'s git
+    /// worktree for `channel`'s project (STRM-692). Removal refuses
+    /// while the worktree is dirty; the branch is always kept.
+    pub async fn worktree(
+        &self,
+        member: MemberId,
+        channel: ChannelId,
+        remove: bool,
+    ) -> Result<crate::engine::WorktreeOutcome, PostError> {
+        self.with_engine(move |e, now| e.worktree(now, member, channel, remove))
+            .await
+            .map_err(PostError::Store)?
+    }
+
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
     /// or emoji), or `None` when it uses the default (✅, 👍).
     pub async fn ping_answer_reactions(
