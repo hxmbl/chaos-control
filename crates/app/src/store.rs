@@ -4072,6 +4072,17 @@ impl ChatStore {
                 cx.notify();
             }
             CoreEvent::Agent(status) => {
+                // The previous record for THIS (agent, channel), before
+                // insertion: the log decision compares per-channel
+                // records (STRM-797 review) — the aggregate below is
+                // for the roster, and comparing aggregates would
+                // suppress or mislabel one channel's lines by another's.
+                let prev_rec = self.core.as_ref().and_then(|attached| {
+                    attached
+                        .agent_statuses
+                        .get(&(status.agent, status.channel))
+                        .cloned()
+                });
                 if let Some(attached) = self.core.as_mut() {
                     attached
                         .agent_statuses
@@ -4097,8 +4108,20 @@ impl ChatStore {
                 let id = agent_id(status.agent);
                 let (_, channel_name) = self.approval_source(status.channel);
                 if let Some(agent) = self.workspace.agents.iter_mut().find(|a| a.id == id) {
-                    let prev_state = format!("{:?}", agent.state).to_lowercase();
-                    let prev_presence = agent.presence.clone();
+                    // Log decision compares this channel's previous
+                    // record with the incoming status; the roster
+                    // keeps the aggregate computed above.
+                    let to_state = |glow: ct::Glow| match glow {
+                        ct::Glow::Active => AgentState::Active,
+                        ct::Glow::Sleeping => AgentState::Sleeping,
+                        ct::Glow::Unresponsive => AgentState::Unresponsive,
+                    };
+                    let channel_state = to_state(status.glow);
+                    let prev_state = prev_rec
+                        .as_ref()
+                        .map(|s| format!("{:?}", to_state(s.glow)).to_lowercase())
+                        .unwrap_or_else(|| format!("{:?}", channel_state).to_lowercase());
+                    let prev_presence = prev_rec.as_ref().and_then(|s| s.presence.as_ref());
                     agent.state = state;
                     // STRM-797: log real state changes (with channel)
                     // and meaningful activity changes only; bare
@@ -4108,9 +4131,9 @@ impl ChatStore {
                         &agent.name,
                         channel_name.as_ref(),
                         &prev_state,
-                        state,
-                        prev_presence.as_ref(),
-                        presence.as_ref(),
+                        channel_state,
+                        prev_presence,
+                        status.presence.as_ref(),
                     ) {
                         crate::debug::log(crate::debug::Level::Info, "agent", line);
                     }
@@ -4581,7 +4604,12 @@ fn core_channel(channel: Id) -> Option<ct::ChannelId> {
 /// activity form `working: <label>`, or the no-activity form `working
 /// (no activity reported)`, STRM-797), as opposed to idle, retrying or red.
 fn is_working_presence(presence: &str) -> bool {
-    presence.starts_with("working")
+    // Only the recognized forms count: an agent-set status that merely
+    // starts with the word (e.g. "working directory ready" while idle)
+    // is not a turn in flight (STRM-797 review).
+    presence == "working"
+        || presence == "working (no activity reported)"
+        || presence.starts_with("working:")
 }
 
 /// True when a presence carries no information beyond "a turn is
@@ -6385,6 +6413,7 @@ mod apply_core_event_tests {
         assert!(is_working_presence("working (no activity reported)"));
         assert!(is_working_presence("working: running tests"));
         assert!(!is_working_presence("retrying delivery (1 failed 1m ago)"));
+        assert!(!is_working_presence("working directory ready"));
     }
 
     #[test]
