@@ -110,6 +110,14 @@ pub enum CoreEvent {
         member: MemberId,
         claimed: bool,
     },
+    /// Claimed work was reviewed (STRM-342). Like a claim it never
+    /// wakes or notifies anyone.
+    Review {
+        channel: ChannelId,
+        message: MessageId,
+        member: MemberId,
+        outcome: ReviewOutcome,
+    },
     Agent(AgentStatus),
     /// A member's read receipt moved forward.
     Read(Receipt),
@@ -152,6 +160,10 @@ pub enum PostError {
     /// A git worktree the agent chose could not be created or removed
     /// (STRM-692); the message says why, in git's or the check's words.
     Worktree(String),
+    /// The message has no open claim to review (STRM-342).
+    NotClaimed,
+    /// Reviewers don't review their own claim (STRM-342).
+    OwnClaim,
 }
 
 impl std::fmt::Display for PostError {
@@ -170,6 +182,10 @@ impl std::fmt::Display for PostError {
             PostError::Store(e) => write!(f, "store error: {e}"),
             PostError::SessionClosed => f.write_str("session closed"),
             PostError::Worktree(e) => write!(f, "worktree error: {e}"),
+            PostError::NotClaimed => {
+                f.write_str("not_claimed: that message has no open claim to review")
+            }
+            PostError::OwnClaim => f.write_str("own_claim: you cannot review your own claim"),
         }
     }
 }
@@ -374,6 +390,46 @@ pub struct ClaimOutcome {
     /// The previous holder's claim had passed [`CLAIM_TTL_MS`] and was
     /// released as timed out to make room for this one.
     pub timed_out_previous: bool,
+    /// Completion (STRM-342): the claim was released as done (the gate
+    /// passed) or as an override (a human completed it past the gate).
+    /// Plain releases are not completions.
+    pub completed: bool,
+    /// The cross-model review gate state for a completion attempt;
+    /// `None` for plain claim/release calls.
+    pub gate: Option<GateSummary>,
+}
+
+/// Where the cross-model review gate stands for one claim episode
+/// (STRM-342): each reviewer's latest word since the claim was placed
+/// (reviews of a previous holder's episode don't carry over).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GateSummary {
+    /// Latest-word approvals that count toward the gate: from a
+    /// reviewer on a known different model than the claimant.
+    pub approvals: usize,
+    /// Reviewers whose latest word is an objection.
+    pub objected: Vec<MemberId>,
+    /// Reviewers whose latest word is request-changes.
+    pub changes_requested: Vec<MemberId>,
+}
+
+impl GateSummary {
+    /// Completion needs at least one counting approval and no
+    /// outstanding objection or change request.
+    pub fn passes(&self) -> bool {
+        self.approvals >= 1 && self.objected.is_empty() && self.changes_requested.is_empty()
+    }
+}
+
+/// What [`Engine::review`] recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewed {
+    pub review: Review,
+    /// Whether this review counts toward the gate. Only an approve
+    /// from a reviewer on a known different model than the claimant
+    /// counts; every review is recorded either way — the record is
+    /// the audit trail, the count is the gate.
+    pub counts_toward_gate: bool,
 }
 
 /// Whether a [`WorktreePlan`] creates, verifies or removes the checkout.
@@ -1499,12 +1555,21 @@ impl Engine {
     /// expiry). Releasing is the holder's own act, or a human's
     /// force-release. Never wakes or notifies anyone, and never answers
     /// a reply obligation: the claimant still owes the report back.
+    ///
+    /// With `done` (a release completing the work, STRM-342) the
+    /// cross-model review gate applies: the claim completes only with
+    /// a counting approval and no outstanding objection/request-changes
+    /// (see [`GateSummary::passes`]); a blocked completion changes
+    /// nothing and reports the gate. A human may complete past the
+    /// gate — recorded as an `override` release. Plain releases
+    /// (handing the claim back) are not gated.
     pub fn claim(
         &mut self,
         now: Millis,
         member: MemberId,
         message: MessageId,
         claim: bool,
+        done: bool,
     ) -> Result<ClaimOutcome, PostError> {
         self.claim_episode(now, member, message, claim, None)
     }
@@ -1535,6 +1600,8 @@ impl Engine {
                         changed: false,
                         claim: Some(open.clone()),
                         timed_out_previous: false,
+                        completed: false,
+                        gate: None,
                     });
                 }
                 Some(open) if now.saturating_sub(open.claimed_at) <= CLAIM_TTL_MS => {
@@ -1542,6 +1609,8 @@ impl Engine {
                         changed: false,
                         claim: Some(open.clone()),
                         timed_out_previous: false,
+                        completed: false,
+                        gate: None,
                     });
                 }
                 _ => {}
@@ -1600,15 +1669,74 @@ impl Engine {
                     changed: true,
                     claim: Some(mine),
                     timed_out_previous,
+                    completed: false,
+                    gate: None,
                 })
             } else {
                 // An open claim appeared between the read and the insert;
                 // report whoever holds it now.
+                // (fallthrough to the shared outcome below)
                 Ok(ClaimOutcome {
                     changed: false,
                     claim: self.store.open_claim(m.channel, message)?,
                     timed_out_previous,
+                    completed: false,
+                    gate: None,
                 })
+            }
+        } else if done {
+            // Completion (STRM-342): gate on cross-model reviews of
+            // this claim episode. The claimant completes when the gate
+            // passes; a human may complete past it (logged override);
+            // anyone else just gets the gate state back, unchanged.
+            match &open {
+                None => Ok(ClaimOutcome {
+                    changed: false,
+                    claim: None,
+                    timed_out_previous: false,
+                    completed: false,
+                    gate: None,
+                }),
+                Some(open) => {
+                    let gate = self.review_gate(m.channel, message, open)?;
+                    let is_human = self
+                        .store
+                        .member(member)?
+                        .is_some_and(|mm| mm.kind == MemberKind::Human);
+                    let mine = open.agent == member;
+                    if !gate.passes() && mine {
+                        return Ok(ClaimOutcome {
+                            changed: false,
+                            claim: Some(open.clone()),
+                            timed_out_previous: false,
+                            completed: false,
+                            gate: Some(gate),
+                        });
+                    }
+                    if !mine && !is_human {
+                        return Ok(ClaimOutcome {
+                            changed: false,
+                            claim: Some(open.clone()),
+                            timed_out_previous: false,
+                            completed: false,
+                            gate: Some(gate),
+                        });
+                    }
+                    let reason = if gate.passes() { "done" } else { "override" };
+                    let changed = self
+                        .store
+                        .close_open_claim(m.channel, message, now, reason)?;
+                    if changed {
+                        self.push_claim_event(m.channel, message, member, false);
+                    }
+                    Ok(ClaimOutcome {
+                        changed,
+                        claim: None,
+                        timed_out_previous: false,
+                        completed: changed,
+                        gate: Some(gate),
+                    })
+                }
             }
         } else {
             match &open {
@@ -1616,6 +1744,8 @@ impl Engine {
                     changed: false,
                     claim: None,
                     timed_out_previous: false,
+                    completed: false,
+                    gate: None,
                 }),
                 Some(open) if expected_claim.is_some_and(|cid| open.id != cid) => {
                     Ok(ClaimOutcome {
@@ -1635,6 +1765,8 @@ impl Engine {
                         changed,
                         claim: None,
                         timed_out_previous: false,
+                        completed: false,
+                        gate: None,
                     })
                 }
                 Some(open) => {
@@ -1649,6 +1781,8 @@ impl Engine {
                             changed: false,
                             claim: Some(open.clone()),
                             timed_out_previous: false,
+                            completed: false,
+                            gate: None,
                         });
                     }
                     let changed = self.store.close_open_claim_by_id(
@@ -1664,6 +1798,8 @@ impl Engine {
                         changed,
                         claim: None,
                         timed_out_previous: false,
+                        completed: false,
+                        gate: None,
                     })
                 }
             }
@@ -1926,6 +2062,125 @@ impl Engine {
             member,
             claimed,
         })));
+    }
+
+    /// The member's model key (`model_members` model id, else its model
+    /// name), lowercased for comparison; `None` when the member has no
+    /// model row (humans, legacy harness agents).
+    fn model_key(&self, member: MemberId) -> Result<Option<Arc<str>>, PostError> {
+        let mm = crate::roster::model_member(self.conn(), member)
+            .map_err(|e| PostError::Store(e.to_string()))?;
+        Ok(mm.map(|mm| {
+            Arc::from(
+                mm.model
+                    .as_deref()
+                    .unwrap_or(mm.model_name.as_ref())
+                    .trim()
+                    .to_ascii_lowercase(),
+            )
+        }))
+    }
+
+    /// Whether a recorded approval counts toward the gate (STRM-342):
+    /// the reviewer is on a known model different from the claimant's
+    /// (recorded at review time). An approve with no reviewer model
+    /// never counts; with no author model it counts — there is no
+    /// known model for it to match.
+    fn counts_toward_gate(
+        reviewer_model: &Option<Arc<str>>,
+        author_model: &Option<Arc<str>>,
+    ) -> bool {
+        reviewer_model.is_some() && reviewer_model != author_model
+    }
+
+    /// Records `reviewer`'s review of the claimed work in `message`
+    /// (STRM-342). The reviewer must be a channel member who is not
+    /// the claimant, and the message must currently be claimed.
+    /// Same-model reviews are recorded (the audit trail) but don't
+    /// count toward the gate. Never wakes anyone.
+    pub fn review(
+        &mut self,
+        now: Millis,
+        reviewer: MemberId,
+        message: MessageId,
+        outcome: ReviewOutcome,
+        note: Option<&str>,
+    ) -> Result<Reviewed, PostError> {
+        let m = self
+            .store
+            .message(message)?
+            .ok_or(PostError::UnknownMessage)?;
+        if !self.store.is_member(m.channel, reviewer)? {
+            return Err(PostError::UnknownMessage);
+        }
+        let open = self
+            .store
+            .open_claim(m.channel, message)?
+            .ok_or(PostError::NotClaimed)?;
+        if open.agent == reviewer {
+            return Err(PostError::OwnClaim);
+        }
+        let reviewer_model = self.model_key(reviewer)?;
+        let author_model = self.model_key(open.agent)?;
+        let review = Review {
+            channel: m.channel,
+            target: message,
+            author: open.agent,
+            reviewer,
+            reviewer_model,
+            author_model,
+            outcome,
+            note: note
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| Arc::from(n.chars().take(500).collect::<String>())),
+            created_at: now,
+        };
+        self.store.insert_review(&review)?;
+        self.effects.push(Effect::Event(Box::new(CoreEvent::Review {
+            channel: m.channel,
+            message,
+            member: reviewer,
+            outcome,
+        })));
+        let counts_toward_gate =
+            Self::counts_toward_gate(&review.reviewer_model, &review.author_model);
+        Ok(Reviewed {
+            review,
+            counts_toward_gate,
+        })
+    }
+
+    /// The gate state for one claim episode (STRM-342): each
+    /// reviewer's latest word among reviews of this claimant's work
+    /// recorded since the claim was placed.
+    fn review_gate(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+        open: &Claim,
+    ) -> Result<GateSummary, PostError> {
+        let mut latest: HashMap<MemberId, Review> = HashMap::new();
+        for r in self.store.reviews_for_message(channel, message)? {
+            if r.author == open.agent && r.created_at >= open.claimed_at {
+                latest.insert(r.reviewer, r);
+            }
+        }
+        let mut gate = GateSummary::default();
+        for (reviewer, r) in latest {
+            match r.outcome {
+                ReviewOutcome::Approve => {
+                    if Self::counts_toward_gate(&r.reviewer_model, &r.author_model) {
+                        gate.approvals += 1;
+                    }
+                }
+                ReviewOutcome::Object => gate.objected.push(reviewer),
+                ReviewOutcome::RequestChanges => gate.changes_requested.push(reviewer),
+            }
+        }
+        gate.objected.sort();
+        gate.changes_requested.sort();
+        Ok(gate)
     }
 
     /// Which reactions answer a ping for `agent` in `channel`: the agent's own

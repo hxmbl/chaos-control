@@ -1,0 +1,314 @@
+//! Cross-model review gate (STRM-342): claimed work completes only
+//! after a reviewer on a different model approves it, with no
+//! outstanding objection or change request. Same-model reviews are
+//! recorded but don't count; a human may complete past the gate
+//! (logged override).
+
+mod common;
+
+use std::sync::Arc;
+
+use chaos_core::{
+    acp::{AcpAdapter, FnTransport},
+    engine::PostError,
+    fake::{self, FakeAgent},
+    host::MemberSpec,
+    mcp::Scope,
+    roster::ModelMember,
+    types::*,
+};
+use common::*;
+use serde_json::json;
+
+async fn add_model(h: &Harness, harness: &str, model: &str, name: &str) -> ModelMember {
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let f = fake.clone();
+    let added = h
+        .core
+        .add_model_member(
+            MemberSpec {
+                harness: harness.into(),
+                model: Some(model.into()),
+                model_name: name.into(),
+                adapter: Arc::new(AcpAdapter::new(Arc::new(FnTransport(
+                    "fake".into(),
+                    move || fake::in_process(f.clone()),
+                )))),
+                cwd: Some(std::env::temp_dir()),
+            },
+            h.main,
+        )
+        .await
+        .unwrap();
+    activate_agent(&h.core, added.member.id).await;
+    added
+}
+
+fn scope(h: &Harness, agent: MemberId) -> Scope {
+    Scope {
+        agent,
+        channel: h.main,
+        epoch: 0,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_counts_only_different_model_approvals() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    // Same model through a different harness: a different member, but
+    // the same model — its approval must not count (STRM-342: not just
+    // a different persona on the same model).
+    let same = add_model(&h, "codex", "model-a", "Alpha Two").await;
+    let diff = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: ship it").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    let same_review = h
+        .core
+        .review(same.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(
+        !same_review.counts_toward_gate,
+        "same-model approval is recorded but does not count"
+    );
+    assert_eq!(
+        same_review.review.reviewer_model.as_deref(),
+        Some("model-a")
+    );
+
+    // Blocked: nothing changed, the claim is still open, gate says why.
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    assert!(!blocked.changed);
+    let gate = blocked.gate.as_ref().unwrap();
+    assert_eq!(gate.approvals, 0);
+    assert!(gate.objected.is_empty());
+    assert_eq!(h.core.open_claims(h.main).await.unwrap().len(), 1);
+
+    // A different model's approval counts, and completion goes through.
+    let diff_review = h
+        .core
+        .review(diff.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(diff_review.counts_toward_gate);
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
+    assert!(done.changed);
+    assert!(done.claim.is_none());
+    assert_eq!(done.gate.as_ref().unwrap().approvals, 1);
+    assert!(h.core.open_claims(h.main).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn objections_and_change_requests_block_until_superseded() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+
+    // An objection blocks; the same reviewer's later approve (their
+    // latest word) unblocks.
+    let task = h.say("task: first").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+    h.core
+        .review(
+            reviewer.member.id,
+            task.id,
+            ReviewOutcome::Object,
+            Some("nope"),
+        )
+        .await
+        .unwrap();
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    assert_eq!(
+        blocked.gate.as_ref().unwrap().objected,
+        vec![reviewer.member.id]
+    );
+
+    h.core
+        .review(reviewer.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed, "superseding approve unblocks completion");
+
+    // Request-changes blocks the same way.
+    let task2 = h.say("task: second").await;
+    h.quiesce().await;
+    h.core
+        .claim(author.member.id, task2.id, true)
+        .await
+        .unwrap();
+    h.core
+        .review(
+            reviewer.member.id,
+            task2.id,
+            ReviewOutcome::RequestChanges,
+            None,
+        )
+        .await
+        .unwrap();
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task2.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    assert_eq!(
+        blocked.gate.as_ref().unwrap().changes_requested,
+        vec![reviewer.member.id]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_refusals_and_views() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: reviewed work").await;
+    let other_msg = h.say("just a note").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    // You cannot review your own claim, and unclaimed messages have
+    // nothing to review.
+    let own = h
+        .core
+        .review(author.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(own, PostError::OwnClaim), "got {own:?}");
+    let unclaimed = h
+        .core
+        .review(
+            reviewer.member.id,
+            other_msg.id,
+            ReviewOutcome::Approve,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(unclaimed, PostError::NotClaimed),
+        "got {unclaimed:?}"
+    );
+
+    // The MCP tool records with models and note, and reports counting.
+    let reviewed = h
+        .core
+        .tool(
+            scope(&h, reviewer.member.id),
+            "chat_review",
+            json!({"message_id": task.id.0, "outcome": "approve", "note": "lgtm"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reviewed["counts_toward_gate"], json!(true));
+    assert_eq!(reviewed["review"]["outcome"], json!("approve"));
+    assert_eq!(reviewed["review"]["reviewer_model"], json!("model-b"));
+    assert_eq!(reviewed["review"]["author_model"], json!("model-a"));
+    assert_eq!(reviewed["review"]["note"], json!("lgtm"));
+    assert_eq!(reviewed["review"]["target_seq"], json!(task.seq));
+    assert!(
+        reviewed["review"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("approved"),
+        "summary was: {}",
+        reviewed["review"]["summary"]
+    );
+
+    // Message view carries the review; context lists recent reviews.
+    let read = h
+        .core
+        .tool(
+            scope(&h, author.member.id),
+            "chat_read",
+            json!({"around": task.id.0}),
+        )
+        .await
+        .unwrap();
+    let view = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == task.id.0)
+        .unwrap();
+    assert_eq!(view["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(view["reviews"][0]["handle"], json!("beta-model"));
+    assert_eq!(view["reviews"][0]["note"], json!("lgtm"));
+
+    let ctx = h
+        .core
+        .tool(scope(&h, author.member.id), "chat_context", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ctx["reviews"].as_array().unwrap().len(), 1);
+    assert!(
+        ctx["reviews"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("approved")
+    );
+
+    // An invalid outcome is rejected whole.
+    let bad = h
+        .core
+        .tool(
+            scope(&h, reviewer.member.id),
+            "chat_review",
+            json!({"message_id": task.id.0, "outcome": "shrug"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(bad.contains("outcome is required"), "error was: {bad}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_override_completes_past_the_gate_others_cannot() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let bystander = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: override me").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    // Another agent cannot complete someone else's claim, gate or not.
+    let refused = h
+        .core
+        .complete_claim(bystander.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!refused.completed);
+    assert!(!refused.changed);
+    assert_eq!(refused.claim.as_ref().unwrap().agent, author.member.id);
+
+    // The human can: completion is recorded as completed with the
+    // (failing) gate state attached for the audit trail.
+    let overridden = h.core.complete_claim(h.hx.id, task.id).await.unwrap();
+    assert!(overridden.completed);
+    assert!(overridden.changed);
+    assert_eq!(overridden.gate.as_ref().unwrap().approvals, 0);
+    assert!(h.core.open_claims(h.main).await.unwrap().is_empty());
+}
