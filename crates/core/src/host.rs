@@ -1137,6 +1137,49 @@ mod approval_tests {
     }
 }
 
+/// Runs a `chat_worktree` tool call (STRM-692) around the actor: plan
+/// inside it, git on a blocking task outside it, apply inside it — so
+/// a slow git subprocess never stalls the sole core actor. Used by
+/// the HTTP MCP caller, which only holds the command channel.
+async fn run_worktree_tool(
+    tx: &tokio::sync::mpsc::UnboundedSender<Cmd>,
+    scope: Scope,
+    args: &Value,
+) -> Result<Value, String> {
+    use crate::engine::WorktreePlanOutcome;
+    let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let (reply, wait) = oneshot::channel();
+    let f: EngineFn = Box::new(move |e, _now| {
+        let r = e
+            .worktree_plan(scope.agent, scope.channel, remove, force)
+            .map_err(|pe| pe.to_string());
+        let _ = reply.send(r);
+    });
+    tx.send(Cmd::Engine(f)).map_err(|_| GONE.to_string())?;
+    let plan = wait.await.map_err(|_| GONE.to_string())??;
+    match plan {
+        WorktreePlanOutcome::Done(outcome) => Ok(mcp::worktree_tool_json(&outcome)),
+        WorktreePlanOutcome::Planned(plan) => {
+            let git_plan = plan.clone();
+            let created = tokio::task::spawn_blocking(move || git_plan.run_git())
+                .await
+                .map_err(|e| format!("git task failed: {e}"))?
+                .map_err(|e| format!("worktree error: {e}"))?;
+            let (reply, wait) = oneshot::channel();
+            let f: EngineFn = Box::new(move |e, now| {
+                let r = e
+                    .worktree_apply(now, scope.agent, scope.channel, &plan, created)
+                    .map_err(|pe| pe.to_string());
+                let _ = reply.send(r);
+            });
+            tx.send(Cmd::Engine(f)).map_err(|_| GONE.to_string())?;
+            let outcome = wait.await.map_err(|_| GONE.to_string())??;
+            Ok(mcp::worktree_tool_json(&outcome))
+        }
+    }
+}
+
 impl Core {
     /// Starts the runtime on the current tokio runtime. Returns the handle and
     /// the stream of UI events.
@@ -1171,6 +1214,12 @@ impl Core {
         let caller: mcp::ToolCaller = Arc::new(move |scope: Scope, name: String, args: Value| {
             let tx = caller_tx.clone();
             Box::pin(async move {
+                // chat_worktree runs its git step off the actor
+                // (STRM-692 review): plan/apply round-trips bookend a
+                // blocking git task instead of one actor call.
+                if name == "chat_worktree" {
+                    return run_worktree_tool(&tx, scope, &args).await;
+                }
                 let (reply, wait) = oneshot::channel();
                 let f: EngineFn = Box::new(move |engine, now| {
                     let r = mcp::call_tool(engine, now, scope, &name, &args).map_err(|e| e.0);
@@ -1789,16 +1838,37 @@ impl Core {
 
     /// Gets (`remove` false) or removes (`remove` true) `member`'s git
     /// worktree for `channel`'s project (STRM-692). Removal refuses
-    /// while the worktree is dirty; the branch is always kept.
+    /// while the worktree is dirty (ignored files only with `force`);
+    /// the branch is always kept. The git subprocess runs on a
+    /// blocking task outside the core actor (plan/apply round-trips
+    /// bookend it), so a slow hook cannot stall the room.
     pub async fn worktree(
         &self,
         member: MemberId,
         channel: ChannelId,
         remove: bool,
+        force: bool,
     ) -> Result<crate::engine::WorktreeOutcome, PostError> {
-        self.with_engine(move |e, now| e.worktree(now, member, channel, remove))
+        use crate::engine::WorktreePlanOutcome;
+        let plan = self
+            .with_engine(move |e, _| e.worktree_plan(member, channel, remove, force))
             .await
-            .map_err(PostError::Store)?
+            .map_err(PostError::Store)??;
+        match plan {
+            WorktreePlanOutcome::Done(outcome) => Ok(outcome),
+            WorktreePlanOutcome::Planned(plan) => {
+                let git_plan = plan.clone();
+                let created = tokio::task::spawn_blocking(move || git_plan.run_git())
+                    .await
+                    .map_err(|e| PostError::Worktree(format!("git task failed: {e}")))?
+                    .map_err(PostError::Worktree)?;
+                self.with_engine(move |e, now| {
+                    e.worktree_apply(now, member, channel, &plan, created)
+                })
+                .await
+                .map_err(PostError::Store)?
+            }
+        }
     }
 
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
@@ -2166,6 +2236,18 @@ impl Core {
 
     /// Calls a chat tool as the session `scope` would (tests, debugging).
     pub async fn tool(&self, scope: Scope, name: &str, args: Value) -> Result<Value, String> {
+        // chat_worktree takes the off-actor git path, like the HTTP
+        // caller (STRM-692 review); the in-actor handler remains for
+        // direct call_tool callers.
+        if name == "chat_worktree" {
+            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = self
+                .worktree(scope.agent, scope.channel, remove, force)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(mcp::worktree_tool_json(&outcome));
+        }
         let name = name.to_string();
         self.with_engine(move |e, now| mcp::call_tool(e, now, scope, &name, &args).map_err(|e| e.0))
             .await?
