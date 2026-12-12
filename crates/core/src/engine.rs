@@ -1911,18 +1911,45 @@ impl Engine {
         self.store
             .insert_stance(&stance)
             .map_err(|e| PostError::Store(e.to_string()))?;
-        if req.kind == StanceKind::Refusal && !posted.deduped {
+        if req.kind == StanceKind::Refusal {
             // Declining work you claimed frees the claim (STRM-340): the
             // refusal is the logged decline, and the message is up for
-            // anyone else. Only the refuser's own claim is freed.
-            if self.store.close_open_claim_by(
-                req.channel,
-                req.target,
-                req.author,
-                now,
-                "refused",
-            )? {
+            // anyone else. Only the refuser's own claim is freed. The
+            // stance is inserted above, the release here: if that write
+            // fails or the process stops between them, a retry of the
+            // same chat_refuse dedupes (`posted.deduped`) and must still
+            // free the claim — but only the episode that predates the
+            // original refusal message, never a claim taken after it.
+            let freed = if !posted.deduped {
+                self.store.close_open_claim_by(
+                    req.channel,
+                    req.target,
+                    req.author,
+                    now,
+                    "refused",
+                )?
+            } else {
+                match self.store.open_claim(req.channel, req.target)? {
+                    Some(open)
+                        if open.agent == req.author
+                            && open.claimed_at <= posted.message.sent_at =>
+                    {
+                        self.store.close_open_claim_by(
+                            req.channel,
+                            req.target,
+                            req.author,
+                            now,
+                            "refused",
+                        )?
+                    }
+                    _ => false,
+                }
+            };
+            if freed {
                 self.push_claim_event(req.channel, req.target, req.author, false);
+            }
+            if posted.deduped {
+                return Ok(posted);
             }
             let target_seq = self.store.message(req.target)?.map(|m| m.seq);
             // Agents only (humans have no runtime state or presence).
