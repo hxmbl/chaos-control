@@ -1766,6 +1766,27 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Claims (`claim` true) or releases a message's claim for `member`
+    /// (STRM-340). Idempotent against the current holder, and never a
+    /// wake (see [`Engine::claim`]). A human member force-releases.
+    pub async fn claim(
+        &self,
+        member: MemberId,
+        message: MessageId,
+        claim: bool,
+    ) -> Result<crate::engine::ClaimOutcome, PostError> {
+        self.with_engine(move |e, now| e.claim(now, member, message, claim))
+            .await
+            .map_err(PostError::Store)?
+    }
+
+    /// The channel's open claims, oldest first (STRM-340).
+    pub async fn open_claims(&self, channel: ChannelId) -> Result<Vec<Claim>, String> {
+        self.with_engine(move |e, _| e.store().open_claims(channel))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
     /// or emoji), or `None` when it uses the default (✅, 👍).
     pub async fn ping_answer_reactions(

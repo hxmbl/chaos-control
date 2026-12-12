@@ -1,12 +1,14 @@
 //! The chat MCP server agents use to take part in the room, plus the stdio
 //! bridge for agents that drop HTTP MCP servers.
 //!
-//! Ten tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
-//! `chat_react`, `chat_pin`, `chat_emoji_search`, `chat_status`, and the peer
-//! actions `chat_refuse` and `chat_dissent` (STRM-343). They just run: there
-//! is no approval gate. `chat_react` adds or removes a reaction and never
-//! wakes anyone (STRM-467); `chat_pin` pins or unpins a message for the
-//! channel, also without waking anyone (STRM-840). Every call is scoped by a bearer token minted for one
+//! Eleven tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
+//! `chat_react`, `chat_pin`, `chat_claim`, `chat_emoji_search`, `chat_status`,
+//! and the peer actions `chat_refuse` and `chat_dissent` (STRM-343). They just
+//! run: there is no approval gate. `chat_react` adds or removes a reaction and
+//! never wakes anyone (STRM-467); `chat_pin` pins or unpins a message for the
+//! channel, also without waking anyone (STRM-840); `chat_claim` claims or
+//! releases a message as your task, likewise without waking anyone
+//! (STRM-340). Every call is scoped by a bearer token minted for one
 //! session (agent x channel) and revoked when that session closes. The author
 //! of a post is taken from the token, never from the arguments. Channel
 //! names and message ids resolve only inside the session channel's project:
@@ -108,13 +110,14 @@ fn random_token() -> String {
 
 // ---------- tools ----------
 
-pub const TOOL_NAMES: [&str; 11] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "chat_context",
     "chat_read",
     "chat_search",
     "chat_send",
     "chat_react",
     "chat_pin",
+    "chat_claim",
     "chat_emoji_search",
     "chat_refuse",
     "chat_dissent",
@@ -187,6 +190,16 @@ pub fn tools() -> Vec<Tool> {
                 json!({"type": "object", "required": ["message_id"], "properties": {
                     "message_id": {"type": "integer", "description": "The message to pin or unpin (in this project)."},
                     "remove": {"type": "boolean", "description": "Unpin it instead of pinning it."}
+                }}),
+            ),
+        ),
+        Tool::new(
+            "chat_claim",
+            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Safe to repeat; releasing another agent's claim is refused (a human can force-release).",
+            schema(
+                json!({"type": "object", "required": ["message_id"], "properties": {
+                    "message_id": {"type": "integer", "description": "The message to claim or release (in this project)."},
+                    "remove": {"type": "boolean", "description": "Release your claim instead of claiming."}
                 }}),
             ),
         ),
@@ -370,10 +383,34 @@ fn message_view(engine: &Engine, m: &Message) -> Value {
             v["read_no_reply_by"] = json!(read_no_reply_by);
         }
     }
+    // STRM-340: who currently owns this message as a task, if anyone.
+    if let Ok(Some(open)) = engine.store().open_claim(m.channel, m.id) {
+        v["claimed_by"] = claim_view(engine, &open);
+    }
     if truncated {
         v["truncated"] = json!(true);
     }
     v
+}
+
+/// An open claim as JSON (STRM-340): the message, who holds it, and since
+/// when — enough for a caller told `already_claimed` to coordinate without
+/// another read. A holder who has since left the project reads as
+/// "previous-agent", like their messages do in the app.
+fn claim_view(engine: &Engine, claim: &Claim) -> Value {
+    let (handle, name) = engine
+        .store()
+        .member(claim.agent)
+        .ok()
+        .flatten()
+        .map(|m| (m.handle, m.name))
+        .unwrap_or_else(|| (Arc::from("previous-agent"), Arc::from("Previous agent")));
+    json!({
+        "message_id": claim.message,
+        "handle": handle,
+        "name": name,
+        "claimed_at": claim.claimed_at,
+    })
 }
 
 fn reaction_views(engine: &Engine, message: MessageId) -> Vec<Value> {
@@ -506,12 +543,14 @@ pub fn call_tool(
                 "cursor": {"delivered_through": cursor.delivered_through, "read_through": cursor.read_through},
                 "read_receipts": receipt_views(engine, scope.channel, scope.agent, false)?,
                 "pins": engine.store().pins(scope.channel)?,
+                "claims": engine.store().open_claims(scope.channel)?
+                    .iter().map(|c| claim_view(engine, c)).collect::<Vec<_>>(),
                 "stances": engine.store().recent_stances(scope.channel, 10)?
                     .iter().map(|st| stance_view(engine, st)).collect::<Vec<_>>(),
                 "ping_answer_reactions": engine.ping_answers(scope.agent, scope.channel).to_list(),
                 "recent_reactions": engine.store().recent_reactions(scope.channel, 10)?
                     .iter().map(|r| recent_reaction_view(engine, r)).collect::<Vec<_>>(),
-                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
+                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; release it when done) — a claim does not answer a ping, so still report back. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
             }))
         }
         "chat_read" => {
@@ -688,6 +727,39 @@ pub fn call_tool(
                     .map_err(|e| ToolError(e.to_string()))
             });
             pin_committed_response(message, !remove, changed, pins_read)
+        }
+        "chat_claim" => {
+            let id = arg_u64(args, "message_id")
+                .ok_or_else(|| ToolError("message_id is required".into()))?;
+            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let project = scope_project(engine, scope)?;
+            let in_scope = engine
+                .store()
+                .message(MessageId(id as i64))?
+                .and_then(|m| engine.store().channel(m.channel).ok().flatten())
+                .is_some_and(|ch| ch.project == project);
+            if !in_scope {
+                return Err(PostError::UnknownMessage.into());
+            }
+            let message = MessageId(id as i64);
+            let outcome = engine.claim(now, scope.agent, message, !remove)?;
+            let mine = outcome
+                .claim
+                .as_ref()
+                .is_some_and(|c| c.agent == scope.agent);
+            let already_claimed = outcome
+                .claim
+                .as_ref()
+                .is_some_and(|c| c.agent != scope.agent);
+            Ok(json!({
+                "ok": true,
+                "message_id": message.0,
+                "claimed": mine,
+                "changed": outcome.changed,
+                "already_claimed": already_claimed,
+                "claim": outcome.claim.as_ref().map(|c| claim_view(engine, c)),
+                "timed_out_previous": outcome.timed_out_previous,
+            }))
         }
         "chat_emoji_search" => {
             let query = args

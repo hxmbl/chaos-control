@@ -2095,6 +2095,73 @@ impl Store {
         };
         pins(self.project_workspace(&project)?, channel)
     }
+    /// The open claim on `message` in `channel`, if anyone holds it
+    /// (STRM-340).
+    pub fn open_claim(&self, channel: ChannelId, message: MessageId) -> Result<Option<Claim>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        open_claim(self.project_workspace(&project)?, channel, message)
+    }
+    /// Every open claim in `channel`, oldest first (STRM-340).
+    pub fn open_claims(&self, channel: ChannelId) -> Result<Vec<Claim>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(Vec::new());
+        };
+        open_claims(self.project_workspace(&project)?, channel)
+    }
+    /// Records `claim` as open, unless the message already has an open
+    /// claim or is not in `claim.channel`. Returns whether it was
+    /// inserted (STRM-340).
+    pub fn insert_claim(&self, claim: &Claim) -> Result<bool> {
+        let project = self
+            .project_for_channel(claim.channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        insert_claim(self.project_workspace(&project)?, claim)
+    }
+    /// Closes the open claim on `message` with `reason`, whoever holds
+    /// it. Returns whether a claim was open (STRM-340).
+    pub fn close_open_claim(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+        now: Millis,
+        reason: &str,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        close_open_claim(
+            self.project_workspace(&project)?,
+            channel,
+            message,
+            now,
+            reason,
+        )
+    }
+    /// Closes `agent`'s open claim on `message` with `reason`, leaving
+    /// anyone else's claim alone. Returns whether it was theirs and open
+    /// (STRM-340).
+    pub fn close_open_claim_by(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+        agent: MemberId,
+        now: Millis,
+        reason: &str,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        close_open_claim_by(
+            self.project_workspace(&project)?,
+            channel,
+            message,
+            agent,
+            now,
+            reason,
+        )
+    }
     pub fn advance_read(
         &self,
         agent: MemberId,
@@ -2671,6 +2738,26 @@ CREATE TABLE message_pins (
     pinned_at   INTEGER NOT NULL
 );
 CREATE INDEX message_pins_by_channel ON message_pins (channel_id, pinned_at);
+"#,
+    // Task claims (STRM-340). A claim records that an agent is taking the
+    // work in a message: one open claim per message (partial unique
+    // index), recording the channel so open claims list without a join,
+    // and who claimed it when. Closed episodes stay as history with why
+    // they closed (released, timed out, refused, force-released by a
+    // human). Like pins and stances, claiming never wakes anyone.
+    r#"
+CREATE TABLE claims (
+    id             INTEGER PRIMARY KEY,
+    channel_id     INTEGER NOT NULL REFERENCES channels(id),
+    message_id     INTEGER NOT NULL REFERENCES messages(id),
+    agent_id       INTEGER NOT NULL,
+    claimed_at     INTEGER NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN ('open', 'released')),
+    released_at    INTEGER,
+    release_reason TEXT
+);
+CREATE UNIQUE INDEX claims_one_open ON claims (message_id) WHERE state = 'open';
+CREATE INDEX claims_by_channel ON claims (channel_id, state);
 "#,
 ];
 
@@ -4852,6 +4939,91 @@ pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
     )?;
     stmt.query_map([channel.0], |r| r.get::<_, i64>(0).map(MessageId))?
         .collect()
+}
+
+// ---------- claims (STRM-340) ----------
+
+const CLAIM_COLS: &str = "channel_id, message_id, agent_id, claimed_at";
+
+fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
+    Ok(Claim {
+        channel: ChannelId(r.get(0)?),
+        message: MessageId(r.get(1)?),
+        agent: MemberId(r.get(2)?),
+        claimed_at: r.get::<_, i64>(3)? as Millis,
+    })
+}
+
+/// The open claim on a message, if anyone holds it.
+pub fn open_claim(c: &Connection, channel: ChannelId, message: MessageId) -> Result<Option<Claim>> {
+    c.query_row(
+        &format!(
+            "SELECT {CLAIM_COLS} FROM claims
+             WHERE channel_id = ?1 AND message_id = ?2 AND state = 'open'"
+        ),
+        params![channel.0, message.0],
+        claim_from_row,
+    )
+    .optional()
+}
+
+/// Every open claim in a channel, oldest first.
+pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {CLAIM_COLS} FROM claims
+         WHERE channel_id = ?1 AND state = 'open'
+         ORDER BY claimed_at, message_id"
+    ))?;
+    stmt.query_map([channel.0], claim_from_row)?.collect()
+}
+
+/// Records a claim as open. The insert selects through `messages` and
+/// WHERE NOT EXISTS an open claim, so a message from another channel,
+/// or one already claimed, inserts nothing.
+pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<bool> {
+    Ok(c.execute(
+        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state)
+         SELECT channel_id, id, ?3, ?4, 'open' FROM messages
+         WHERE id = ?1 AND channel_id = ?2
+           AND NOT EXISTS (SELECT 1 FROM claims WHERE message_id = ?1 AND state = 'open')",
+        params![
+            claim.message.0,
+            claim.channel.0,
+            claim.agent.0,
+            claim.claimed_at as i64
+        ],
+    )? == 1)
+}
+
+/// Closes whoever's open claim is on the message, recording why.
+pub fn close_open_claim(
+    c: &Connection,
+    channel: ChannelId,
+    message: MessageId,
+    now: Millis,
+    reason: &str,
+) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
+         WHERE channel_id = ?1 AND message_id = ?2 AND state = 'open'",
+        params![channel.0, message.0, now as i64, reason],
+    )? == 1)
+}
+
+/// Closes only `agent`'s open claim on the message, recording why.
+pub fn close_open_claim_by(
+    c: &Connection,
+    channel: ChannelId,
+    message: MessageId,
+    agent: MemberId,
+    now: Millis,
+    reason: &str,
+) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE claims SET state = 'released', released_at = ?4, release_reason = ?5
+         WHERE channel_id = ?1 AND message_id = ?2 AND agent_id = ?3 AND state = 'open'",
+        params![channel.0, message.0, agent.0, now as i64, reason],
+    )? == 1)
 }
 
 // ---------- cursors ----------
