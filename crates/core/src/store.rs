@@ -2674,7 +2674,8 @@ CREATE INDEX message_pins_by_channel ON message_pins (channel_id, pinned_at);
 "#,
 ];
 
-const AGENTS_MIGRATIONS: &[&str] = &[r#"
+const AGENTS_MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE batches (
     id           INTEGER PRIMARY KEY,
     agent_id     INTEGER NOT NULL,
@@ -2720,7 +2721,15 @@ CREATE TABLE sessions (
     opened_at   INTEGER NOT NULL,
     PRIMARY KEY (agent_id, channel_id)
 );
-"#];
+"#,
+    // STRM-766: read_no_reply_by looks up ignored obligations by
+    // (channel_id, message_id). The PK leads with agent_id, so without
+    // this index each lookup scanned the project's obligations table.
+    r#"
+CREATE INDEX IF NOT EXISTS obligations_ignored_by_message
+    ON obligations (channel_id, message_id) WHERE state = 'ignored';
+"#,
+];
 
 fn maybe_migrate_from_legacy(data_dir: &Path) -> std::result::Result<(), OpenError> {
     let legacy = data_dir.join("core.sqlite");

@@ -534,6 +534,10 @@ impl Engine {
             (Some(n), Some(s)) => Some(Arc::from(format!("{n} — {s}"))),
             (n, s) => n.clone().or_else(|| s.clone()),
         };
+        let ignored_note = || match self.store.latest_obligation_state(agent, channel) {
+            Ok(Some(ObligationState::Ignored)) => Some(Arc::from("read, chose not to reply")),
+            _ => None,
+        };
         let presence = if let Some(red) = &rt.red {
             Some(with_suppressed(red.clone()))
         } else if busy {
@@ -547,6 +551,10 @@ impl Engine {
                     .clone()
                     .map(|a| Arc::from(format!("working: {a}")))
             });
+            // STRM-766: after restart the in-memory note is gone, but the
+            // persisted ignored-obligation outcome is not. Keep showing it
+            // during a busy turn too (error/red precedence stays above).
+            let note = note.clone().or_else(ignored_note);
             Some(match (working, &note) {
                 // A bare "working" status takes the `working:` form, the one
                 // the app still reads as a turn in flight.
@@ -567,19 +575,10 @@ impl Engine {
                 }
             ))))
         } else {
-            note.or_else(|| rt.status.clone()).or_else(|| {
-                // STRM-766: the in-memory note is lost on restart, but the
-                // obligation record is not. While the agent's latest
-                // direct-ping outcome is still `ignored`, show the same
-                // note again; a later answered ping replaces it, exactly
-                // as the in-memory lifecycle does.
-                match self.store.latest_obligation_state(agent, channel) {
-                    Ok(Some(ObligationState::Ignored)) => {
-                        Some(Arc::from("read, chose not to reply"))
-                    }
-                    _ => None,
-                }
-            })
+            // STRM-766: persisted fallback when the in-memory note is lost
+            // on restart. A newer direct-ping obligation clears it because
+            // latest_obligation_state only returns Ignored for the latest.
+            note.or_else(|| rt.status.clone()).or_else(ignored_note)
         };
         AgentStatus {
             agent,
