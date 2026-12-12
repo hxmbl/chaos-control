@@ -1,8 +1,8 @@
 //! The chat MCP server agents use to take part in the room, plus the stdio
 //! bridge for agents that drop HTTP MCP servers.
 //!
-//! Eleven tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
-//! `chat_react`, `chat_pin`, `chat_claim`, `chat_emoji_search`, `chat_status`,
+//! Twelve tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
+//! `chat_react`, `chat_pin`, `chat_claim`, `chat_worktree`, `chat_emoji_search`, `chat_status`,
 //! and the peer actions `chat_refuse` and `chat_dissent` (STRM-343). They just
 //! run: there is no approval gate. `chat_react` adds or removes a reaction and
 //! never wakes anyone (STRM-467); `chat_pin` pins or unpins a message for the
@@ -110,7 +110,7 @@ fn random_token() -> String {
 
 // ---------- tools ----------
 
-pub const TOOL_NAMES: [&str; 12] = [
+pub const TOOL_NAMES: [&str; 13] = [
     "chat_context",
     "chat_read",
     "chat_search",
@@ -118,6 +118,7 @@ pub const TOOL_NAMES: [&str; 12] = [
     "chat_react",
     "chat_pin",
     "chat_claim",
+    "chat_worktree",
     "chat_emoji_search",
     "chat_refuse",
     "chat_dissent",
@@ -203,6 +204,13 @@ pub fn tools() -> Vec<Tool> {
                     "claim_id": {"type": "integer", "description": "Optional claim episode id to require when releasing."}
                 }}),
             ),
+        ),
+        Tool::new(
+            "chat_worktree",
+            "Get your own git worktree for this project (creating it if needed), or remove it with remove: true (STRM-692). Your worktree is a separate checkout on branch chaos/<you>, clean from HEAD, at the returned path: work there by that absolute path so parallel agents never touch each other's files. Getting it again returns the same worktree. Removing refuses while it has uncommitted changes; your branch is kept either way. Claims you place while you have a worktree record its path.",
+            schema(json!({"type": "object", "properties": {
+                "remove": {"type": "boolean", "description": "Remove your worktree (only when clean) instead of getting or creating it."}
+            }})),
         ),
         Tool::new(
             "chat_emoji_search",
@@ -407,13 +415,17 @@ fn claim_view(engine: &Engine, claim: &Claim) -> Value {
         .flatten()
         .map(|m| (m.handle, m.name))
         .unwrap_or_else(|| (Arc::from("previous-agent"), Arc::from("Previous agent")));
-    json!({
+    let mut view = json!({
         "claim_id": claim.id,
         "message_id": claim.message,
         "handle": handle,
         "name": name,
         "claimed_at": claim.claimed_at,
-    })
+    });
+    if let Some(path) = &claim.worktree_path {
+        view["worktree_path"] = json!(path);
+    }
+    view
 }
 
 fn reaction_views(engine: &Engine, message: MessageId) -> Vec<Value> {
@@ -551,12 +563,14 @@ pub fn call_tool(
                 "pins": engine.store().pins(scope.channel)?,
                 "claims": engine.store().open_claims(scope.channel)?
                     .iter().map(|c| claim_view(engine, c)).collect::<Vec<_>>(),
+                "worktree": engine.store().agent_worktree(scope.agent, scope.channel)?
+                    .map(|w| json!({"path": w.path, "branch": w.branch, "created_at": w.created_at})),
                 "stances": engine.store().recent_stances(scope.channel, 10)?
                     .iter().map(|st| stance_view(engine, st)).collect::<Vec<_>>(),
                 "ping_answer_reactions": engine.ping_answers(scope.agent, scope.channel).to_list(),
                 "recent_reactions": engine.store().recent_reactions(scope.channel, 10)?
                     .iter().map(|r| recent_reaction_view(engine, r)).collect::<Vec<_>>(),
-                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; release it when done) — a claim does not answer a ping, so still report back. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
+                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; release it when done) — a claim does not answer a ping, so still report back. If you want isolation, chat_worktree creates your own git worktree to work in by path. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
             }))
         }
         "chat_read" => {
@@ -779,6 +793,19 @@ pub fn call_tool(
                 "already_claimed": already_claimed,
                 "claim": outcome.claim.as_ref().map(|c| claim_view(engine, c)),
                 "timed_out_previous": outcome.timed_out_previous,
+            }))
+        }
+        "chat_worktree" => {
+            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = engine.worktree(now, scope.agent, scope.channel, remove)?;
+            Ok(json!({
+                "ok": true,
+                "worktree": outcome.path.as_ref().map(|p| json!({
+                    "path": p,
+                    "branch": outcome.branch.as_deref(),
+                })),
+                "created": outcome.created,
+                "removed": outcome.removed,
             }))
         }
         "chat_emoji_search" => {
