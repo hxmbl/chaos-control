@@ -663,13 +663,13 @@ pub fn call_tool(
             }
             let message = MessageId(id as i64);
             let changed = engine.pin(now, scope.agent, message, !remove)?;
-            Ok(json!({
-                "ok": true,
-                "message_id": message.0,
-                "pinned": !remove,
-                "changed": changed,
-                "pins": engine.store().pins(message_channel(engine, message)?)?,
-            }))
+            let pins_read = message_channel(engine, message).and_then(|ch| {
+                engine
+                    .store()
+                    .pins(ch)
+                    .map_err(|e| ToolError(e.to_string()))
+            });
+            pin_committed_response(message, !remove, changed, pins_read)
         }
         "chat_emoji_search" => {
             let query = args
@@ -752,6 +752,31 @@ fn message_channel(engine: &Engine, message: MessageId) -> Result<ChannelId, Too
         .message(message)?
         .ok_or(PostError::UnknownMessage)?
         .channel)
+}
+
+fn pin_committed_response(
+    message: MessageId,
+    pinned: bool,
+    changed: bool,
+    pins_read: Result<Vec<MessageId>, ToolError>,
+) -> Result<Value, ToolError> {
+    match pins_read {
+        Ok(pins) => Ok(json!({
+            "ok": true,
+            "message_id": message.0,
+            "pinned": pinned,
+            "changed": changed,
+            "pins": pins,
+        })),
+        Err(e) => Ok(json!({
+            "ok": true,
+            "message_id": message.0,
+            "pinned": pinned,
+            "changed": changed,
+            "pins": null,
+            "warning": format!("pin committed but could not read pins: {}", e.0),
+        })),
+    }
 }
 
 // ---------- HTTP server ----------
@@ -1106,4 +1131,34 @@ pub fn list_tools_http(url: &str, token: &str) -> Result<Vec<String>, String> {
                 .collect()
         })
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_committed_response_distinguishes_read_failure() {
+        let msg = MessageId(7);
+        let ok = pin_committed_response(msg, true, true, Ok(vec![msg])).unwrap();
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["pinned"], json!(true));
+        assert_eq!(ok["changed"], json!(true));
+        assert_eq!(ok["pins"], json!([7]));
+        assert!(ok.get("warning").is_none());
+
+        let err = pin_committed_response(msg, true, true, Err(ToolError("db read failed".into())))
+            .unwrap();
+        assert_eq!(err["ok"], json!(true), "mutation already committed");
+        assert_eq!(err["message_id"], json!(7));
+        assert_eq!(err["pinned"], json!(true));
+        assert_eq!(err["changed"], json!(true));
+        assert!(err["pins"].is_null());
+        assert!(
+            err["warning"]
+                .as_str()
+                .unwrap()
+                .contains("pin committed but could not read pins")
+        );
+    }
 }

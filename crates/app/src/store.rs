@@ -3957,6 +3957,13 @@ impl ChatStore {
     ) {
         match event {
             CoreEvent::Message(m) => {
+                // Advance the watermark before the seen check so that
+                // messages already in `seen` still advance the applied seq.
+                if m.channel == main
+                    && let Some(a) = self.core.as_mut()
+                {
+                    a.max_applied_seq = Some(a.max_applied_seq.map_or(m.seq, |s| s.max(m.seq)));
+                }
                 if m.channel != main || seen.contains_key(&m.id) {
                     return;
                 }
@@ -4335,6 +4342,23 @@ impl ChatStore {
     /// Installs a pin snapshot and replays the pin changes that arrived
     /// while it was being fetched, so a stale await cannot erase a live
     /// unpin/pin.
+    fn replay_buffered_pin_events(
+        snapshot: Vec<ct::MessageId>,
+        buffered: Vec<(ct::MessageId, bool)>,
+    ) -> Vec<ct::MessageId> {
+        let mut next = snapshot;
+        for (message, pinned) in buffered {
+            if pinned {
+                if !next.contains(&message) {
+                    next.insert(0, message);
+                }
+            } else {
+                next.retain(|m| *m != message);
+            }
+        }
+        next
+    }
+
     fn finish_pin_snapshot(&mut self, pins: Vec<ct::MessageId>, cx: &mut Context<Self>) {
         let Some(attached) = &mut self.core else {
             return;
@@ -4354,36 +4378,11 @@ impl ChatStore {
             }
         }
 
-        // The snapshot is the ordering boundary: start from it, then apply
-        // each message's last buffered change in event order, exactly as the
-        // live events would have. An unpin drops its message; a pin after an
-        // unpin in the buffer (a re-pin) moves it to the head, as the live
-        // sequence did. A pin the snapshot already lists, with no buffered
-        // unpin, keeps the snapshot's position: core's pin events carry no
-        // ordering token, so the snapshot's position is the live one.
-        let mut net: Vec<(ct::MessageId, bool, bool)> = Vec::new();
-        for (message, pinned) in buffered {
-            if let Some(entry) = net.iter_mut().find(|(id, ..)| *id == message) {
-                entry.1 = pinned;
-                entry.2 |= !pinned;
-            } else {
-                net.push((message, pinned, !pinned));
-            }
-        }
-        let mut next: Vec<ct::MessageId> = pins;
-        for (message, pinned, unpinned) in net {
-            if pinned {
-                if unpinned {
-                    next.retain(|m| *m != message);
-                    next.insert(0, message);
-                } else if !next.contains(&message) {
-                    next.insert(0, message);
-                }
-            } else {
-                next.retain(|m| *m != message);
-            }
-        }
-        attached.pins = next;
+        // The snapshot is the ordering boundary: start from it, then replay
+        // buffered pin/unpin events in arrival order, matching the live
+        // handler. Prepend only absent pins, remove on unpin, and leave
+        // existing snapshot pins in place unless unpinned.
+        attached.pins = Self::replay_buffered_pin_events(pins, buffered);
 
         for id in &attached.pins {
             if let Some(row) = attached.seen.get(id).copied() {
@@ -6504,6 +6503,112 @@ mod apply_core_event_tests {
         assert_eq!(
             ChatStore::read_ack_watermark(Some(42), channel, Id(99)),
             None
+        );
+    }
+
+    #[test]
+    fn buffered_pin_replay_uses_arrival_order() {
+        let a = ct::MessageId(1);
+        let b = ct::MessageId(2);
+        // Pin A, Pin B, Unpin A, Pin A from an empty snapshot => [A, B].
+        let out = ChatStore::replay_buffered_pin_events(
+            Vec::new(),
+            vec![(a, true), (b, true), (a, false), (a, true)],
+        );
+        assert_eq!(out, vec![a, b]);
+    }
+
+    #[test]
+    fn opening_pinned_message_does_not_advance_watermark_but_late_message_does() {
+        let app_channel = Id(10);
+        let main = ct::ChannelId(1);
+        let human = ct::MemberId(1);
+        let agent_ids: HashSet<_> = HashSet::new();
+        let ctx = ApplyCtx {
+            main,
+            human,
+            app_channel,
+            agents: &[],
+            agent_ids: &agent_ids,
+        };
+        let mut store = store_with_main(app_channel);
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+        let generation = store.bump_project_generation();
+        let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        attach_core_for_project(&mut store, generation, app_channel, project);
+
+        // Watermark at 300.
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(core_msg(
+                300,
+                300,
+                MsgSpec {
+                    channel: main,
+                    author: Some(ct::MemberId(2)),
+                    body: "m300",
+                    origin: ct::Origin::ChatTool,
+                    reply_to: None,
+                    sent_at: 1,
+                },
+            )),
+            &ctx,
+            &mut state,
+        );
+        assert_eq!(store.core.as_ref().unwrap().max_applied_seq, Some(300));
+        let len_before = store.logs.get(&app_channel).unwrap().len();
+
+        // Simulate opening pinned message 301 (off-window): inserted into the
+        // log/seen/by_seq like ensure_pinned_message_loaded does, without
+        // advancing the watermark.
+        let pinned = core_msg(
+            301,
+            301,
+            MsgSpec {
+                channel: main,
+                author: Some(ct::MemberId(2)),
+                body: "pinned-301",
+                origin: ct::Origin::ChatTool,
+                reply_to: None,
+                sent_at: 2,
+            },
+        );
+        let insert_at = len_before;
+        store.logs.get_mut(&app_channel).unwrap().insert(
+            insert_at,
+            Message {
+                id: Id(CORE_MESSAGE_BASE.saturating_add(pinned.id.0 as u32)),
+                author: Author::Human,
+                sent_at: 2,
+                body: pinned.body.clone(),
+                reply_to: None,
+                stance: None,
+            },
+        );
+        state.seen.insert(pinned.id, insert_at);
+        state.by_seq.insert(pinned.seq, insert_at);
+        assert_eq!(
+            store.core.as_ref().unwrap().max_applied_seq,
+            Some(300),
+            "opening a pin must not advance the watermark on its own"
+        );
+
+        // Receiving Message(301) later advances watermark but does not
+        // duplicate the row already inserted by the pin open.
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Message(pinned),
+            &ctx,
+            &mut state,
+        );
+        assert_eq!(store.core.as_ref().unwrap().max_applied_seq, Some(301));
+        assert_eq!(
+            store.logs.get(&app_channel).unwrap().len(),
+            len_before + 1,
+            "message must not be duplicated"
         );
     }
 
