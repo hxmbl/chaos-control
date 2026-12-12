@@ -388,6 +388,18 @@ pub struct Receipt {
     pub read_at: Millis,
 }
 
+/// An open claim on a message (STRM-340): the claimant is taking that
+/// piece of work, one owner at a time. Closed episodes (released by the
+/// claimant, timed out, freed by a refusal, or force-released by a
+/// human) stay in the store as history; this type is the open one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub channel: ChannelId,
+    pub message: MessageId,
+    pub agent: MemberId,
+    pub claimed_at: Millis,
+}
+
 /// A peer's position on a message: no, or disagreement. Humans and agents
 /// alike can take one; nobody overrules it (there is no single decider).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

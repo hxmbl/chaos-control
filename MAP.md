@@ -61,7 +61,7 @@ Core-side counterpart: [ARCHITECTURE.md#crates](ARCHITECTURE.md#crates),
 | --- | --- | --- |
 | Split store (`core.db` + per-project DBs) | `crates/core/src/store.rs` | `Store::open`, `open_in_memory`, `ProjectDbs` |
 | Schema and migrations | `crates/core/src/store.rs` | `CORE_MIGRATIONS`, `WORKSPACE_MIGRATIONS`, `AGENTS_MIGRATIONS`, `LEGACY_MIGRATIONS`, `run_migrations` |
-| Row helpers (messages, cursors, batches, triggers, reactions, stances) | `crates/core/src/store.rs` | `insert_message`, `advance_read`, `dispatch_batch`, `insert_trigger`, `add_reaction`, `insert_stance` |
+| Row helpers (messages, cursors, batches, triggers, reactions, stances, claims) | `crates/core/src/store.rs` | `insert_message`, `advance_read`, `dispatch_batch`, `insert_trigger`, `add_reaction`, `insert_stance`, `insert_claim` |
 | Roster, ping answers, cached models | `crates/core/src/roster.rs` | `ModelMember`, `roster`, `ensure_model_member`, `set_harness_models` |
 | Domain types | `crates/core/src/types.rs` | `Message`, `Channel`, `Member`, `Seq`, `BatchId` |
 | Data directory (app side) | `crates/app/src/agents.rs` | `data_dir` (`CHAOS_CONTROL_DATA`, then OS data dir) |
@@ -106,7 +106,7 @@ loading), `editing.rs` (grapheme/word navigation), `glass.rs`, `pill.rs`,
 - End-to-end core scenarios: `crates/core/tests/*.rs` — `scenarios.rs`,
   `replay.rs`, `invariants.rs`, `v2.rs`, `opencode_v2_approval.rs`,
   `opencode_v2_mcp_live.rs`, `mcp.rs`, `mentions.rs`, `reactions.rs`,
-  `nicknames.rs`, `stances.rs`, `cancel.rs`, `models.rs`,
+  `nicknames.rs`, `stances.rs`, `claims.rs`, `cancel.rs`, `models.rs`,
   `approval_real_orchestrator.rs`.
 - Recorded harness transcripts: `crates/core/tests/fixtures/*.ndjson`;
   shared test setup: `crates/core/tests/common/mod.rs`.

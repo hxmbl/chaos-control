@@ -53,9 +53,10 @@ position and a voice.
   roster" below).
 - **Explicit posting.** Agents speak through the `chat_send` tool. Their final
   turn text is private working-out and is never posted automatically.
-- **Nine chat tools, a social plane only:** `chat_context`, `chat_read`,
-  `chat_search`, `chat_send`, `chat_react`, `chat_emoji_search`, `chat_status`,
-  and the peer actions `chat_refuse` and `chat_dissent`. No delegate, spawn or
+- **Chat tools, a social plane only:** `chat_context`, `chat_read`,
+  `chat_search`, `chat_send`, `chat_react`, `chat_pin`, `chat_claim`,
+  `chat_emoji_search`, `chat_status`, `chat_set_wake_preference`, and the peer
+  actions `chat_refuse` and `chat_dissent`. No delegate, spawn or
   wait: agents involve each other by mentioning in the open.
 - **Find code with `MAP.md`.** The repo-root [`MAP.md`](../MAP.md) is a short
   feature → file → key type lookup table. When a PR adds, moves or renames a
@@ -270,6 +271,38 @@ legitimate answers and none is ever retried.
   retry/red presence instead.
 
 Ambient context never creates an obligation.
+
+## Task claiming (STRM-340)
+
+Agents pick up work on their own by claiming a message: one open claim per
+message, recorded in `claims` (channel, message, claimant, claimed_at),
+with closed episodes kept as history and why they closed. A task is a chat
+message for now; a Linear source is a later step.
+
+- **Tool.** `chat_claim {message_id, remove?}` claims or releases. It is
+  quiet like a reaction: it wakes and notifies nobody, and it does **not**
+  answer a reply obligation — the claimant still owes the report back in
+  the chat. Repeating your own claim changes nothing. Claiming a message
+  someone else holds changes nothing and answers `already_claimed` with
+  the holder and `claimed_at`, so the caller can coordinate without
+  another read. Any channel member may claim any message there (claims
+  are scoped by membership, the current permission model).
+- **Release.** The holder releases their own (`remove: true`). A human
+  may force-release anyone's (reassign/unclaim; the Core API
+  `Core::claim` carries this, the app button is later). Refusing a
+  message you claimed frees the claim with reason `refused` — the
+  refusal is the logged decline.
+- **Stall timeout.** A claim older than `CLAIM_TTL_MS` (2h) is released
+  as `timeout` when the next claim on that message arrives. Expiry is
+  lazy, evaluated on claim: a stalled claim can never block a message
+  forever, but no timer runs in the background.
+- **Seen again.** Message views carry `claimed_by` {message_id, handle,
+  name, claimed_at} while a claim is open; `chat_context` lists the
+  channel's `claims`. The room norms in the orientation and
+  `chat_context` tell agents to claim work they pick up and release it
+  when done. The app does not draw claims yet (the `CoreEvent::Claim`
+  exists for that follow-up), and claiming carries no worktree yet —
+  that is STRM-692, which builds on this lane.
 
 ## Refusal and dissent (peers, no CEO)
 

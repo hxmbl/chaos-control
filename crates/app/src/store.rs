@@ -4195,6 +4195,9 @@ impl ChatStore {
                 });
                 cx.notify();
             }
+            // Claims (STRM-340) are recorded and visible through the chat
+            // tools; the app does not draw them yet.
+            CoreEvent::Claim { .. } => {}
             CoreEvent::Models { .. } => {}
             CoreEvent::ApprovalRequested(_) => {}
             CoreEvent::ApprovalOutcome(outcome) => {
