@@ -372,10 +372,13 @@ pub struct ClaimOutcome {
     pub timed_out_previous: bool,
 }
 
-/// Whether a [`WorktreePlan`] creates or removes the checkout.
+/// Whether a [`WorktreePlan`] creates, verifies or removes the checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeAction {
     Create,
+    /// Prove a recorded checkout is still this agent x channel's worktree
+    /// of this repository on the expected branch before reusing it.
+    Verify,
     Remove,
 }
 
@@ -400,12 +403,16 @@ pub struct WorktreePlan {
 
 impl WorktreePlan {
     /// Runs the git side of the plan. Returns whether a create
-    /// actually created the directory (false for removals and reuse).
-    /// Bounded by the worktree module's subprocess timeout.
+    /// actually created the directory (false for verification and
+    /// removals). Bounded by the worktree module's subprocess timeout.
     pub fn run_git(&self) -> Result<bool, String> {
         match self.action {
             WorktreeAction::Create => {
                 crate::worktree::ensure(&self.root, &self.handle, self.channel).map(|e| e.created)
+            }
+            WorktreeAction::Verify => {
+                crate::worktree::verify(&self.root, &self.path, &self.branch)?;
+                Ok(false)
             }
             WorktreeAction::Remove => {
                 crate::worktree::remove(&self.root, &self.path, self.force)?;
@@ -416,8 +423,8 @@ impl WorktreePlan {
 }
 
 /// The outcome of planning a worktree request: either already settled
-/// (existing worktree reused, nothing to remove, stale row forgotten)
-/// or a [`WorktreePlan`] to execute.
+/// (nothing to remove, stale row forgotten) or a [`WorktreePlan`] to
+/// execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreePlanOutcome {
     Planned(WorktreePlan),
@@ -1740,12 +1747,21 @@ impl Engine {
         }
 
         if let Some(existing) = self.store.agent_worktree(agent, channel)? {
-            if crate::worktree::exists(std::path::Path::new(existing.path.as_ref())) {
-                return Ok(WorktreePlanOutcome::Done(WorktreeOutcome {
-                    path: Some(existing.path),
-                    branch: Some(existing.branch),
-                    created: false,
-                    removed: false,
+            let path = std::path::PathBuf::from(existing.path.as_ref());
+            if crate::worktree::exists(&path) {
+                // A `.git` entry only says the directory was a checkout:
+                // the agent may have switched it to another branch or
+                // replaced it with a worktree of another repository.
+                // Verify off-actor (like every other git step) before
+                // reporting success, and reuse it when it still matches.
+                return Ok(WorktreePlanOutcome::Planned(WorktreePlan {
+                    action: WorktreeAction::Verify,
+                    root,
+                    path,
+                    branch: existing.branch.to_string(),
+                    handle,
+                    channel,
+                    force,
                 }));
             }
             // Stale row: the directory is gone, so forget it and recreate.
@@ -1791,6 +1807,12 @@ impl Engine {
                     removed: false,
                 })
             }
+            WorktreeAction::Verify => Ok(WorktreeOutcome {
+                path: Some(path),
+                branch: Some(branch),
+                created: false,
+                removed: false,
+            }),
             WorktreeAction::Remove => {
                 self.store.delete_agent_worktree(agent, channel)?;
                 Ok(WorktreeOutcome {

@@ -270,6 +270,37 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reusing_a_recorded_worktree_verifies_its_branch() {
+    let (core, member, channel, root, data) = worktree_fixture("verify-reuse").await;
+    let wt = core.worktree(member, channel, false, false).await.unwrap();
+    let path = std::path::PathBuf::from(wt.path.as_deref().unwrap());
+    assert!(path.join("README.md").exists());
+
+    // Switching the checkout to another branch leaves `.git` in place;
+    // reuse must refuse instead of reporting the recorded branch.
+    git(&path, &["switch", "-c", "other-work"]);
+    let err = core
+        .worktree(member, channel, false, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PostError::Worktree(_)), "got {err:?}");
+    assert!(
+        err.to_string().contains("expected chaos/bot-"),
+        "error was: {err}"
+    );
+
+    // Back on the expected branch the same checkout is reusable as-is.
+    git(&path, &["switch", "-"]);
+    let reused = core.worktree(member, channel, false, false).await.unwrap();
+    assert!(!reused.created);
+    assert_eq!(reused.path.as_deref(), Some(path.to_str().unwrap()));
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_without_a_project_folder_is_an_error() {
     // The shared harness project has no root_path (no folder on this
     // machine), so there is nowhere to put a worktree.

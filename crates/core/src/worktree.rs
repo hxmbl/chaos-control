@@ -283,6 +283,18 @@ pub fn exists(path: &Path) -> bool {
     path.join(".git").exists()
 }
 
+/// Proves `path` is still `branch`'s checkout of `root`'s repository
+/// inside `root/.chaos/worktrees` (STRM-692 review). Reusing a recorded
+/// checkout goes through this instead of trusting an existing `.git`:
+/// an agent may have switched it to another branch, detached it, or
+/// swapped in a worktree of a different repository.
+pub fn verify(root: &Path, path: &Path, branch: &str) -> Result<(), String> {
+    if !exists(path) {
+        return Err(format!("{} is not a worktree", path.display()));
+    }
+    verify_worktree(root, path, Some(branch))
+}
+
 /// Creates `handle`'s worktree in `channel` at [`path_for`] on
 /// [`branch_for`] from the main checkout's HEAD, or returns the
 /// existing one after proving it is the expected checkout. A branch
@@ -292,7 +304,7 @@ pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, 
     let path = path_for(root, handle, channel)?;
     let branch = branch_for(handle, channel)?;
     if exists(&path) {
-        verify_worktree(root, &path, Some(&branch))?;
+        verify(root, &path, &branch)?;
         return Ok(Ensured {
             path,
             branch,
