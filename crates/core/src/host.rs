@@ -182,6 +182,15 @@ enum Cmd {
         args: Value,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Plans a `chat_worktree` call for a session scope. Carries the
+    /// epoch so a call admitted under a closed or replaced session is
+    /// rejected before any git runs (STRM-692 review).
+    WorktreePlan {
+        scope: Scope,
+        remove: bool,
+        force: bool,
+        reply: oneshot::Sender<Result<crate::engine::WorktreePlanOutcome, PostError>>,
+    },
     AddAgent {
         spec: AgentSpec,
         channel: ChannelId,
@@ -293,6 +302,7 @@ pub struct Core {
     /// executor, which is not a tokio runtime, and tokio I/O polled there
     /// panics ("there is no reactor running").
     rt: tokio::runtime::Handle,
+    worktree_operations: Arc<tokio::sync::Mutex<()>>,
 }
 
 const GONE: &str = "chaos-control core has stopped";
@@ -1145,6 +1155,78 @@ mod approval_tests {
     }
 }
 
+/// Runs a `chat_worktree` tool call (STRM-692) around the actor: plan
+/// inside it, git on a blocking task outside it, apply inside it — so
+/// a slow git subprocess never stalls the sole core actor. Used by
+/// the HTTP MCP caller, which only holds the command channel.
+async fn run_worktree_tool(
+    tx: &tokio::sync::mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    scope: Scope,
+    args: &Value,
+) -> Result<Value, String> {
+    let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let outcome = run_worktree_operation(tx, rt, operations, scope, remove, force)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(mcp::worktree_tool_json(&outcome))
+}
+
+/// Runs plan, Git, and apply as one owned operation. The coordinator lock is
+/// held until apply has updated the store, and the Core-runtime task continues
+/// if its original caller drops the future. Planning carries the caller's
+/// [`Scope`], so the actor rejects a closed or replaced session before Git
+/// starts; the git step itself runs off the actor.
+async fn run_worktree_operation(
+    tx: &tokio::sync::mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    scope: Scope,
+    remove: bool,
+    force: bool,
+) -> Result<crate::engine::WorktreeOutcome, PostError> {
+    let guard = operations.lock_owned().await;
+    let tx = tx.clone();
+    let rt = rt.clone();
+    let operation_runtime = rt.clone();
+    rt.spawn(async move {
+        let _guard = guard;
+        use crate::engine::WorktreePlanOutcome;
+        let (reply, wait) = oneshot::channel();
+        tx.send(Cmd::WorktreePlan {
+            scope,
+            remove,
+            force,
+            reply,
+        })
+        .map_err(|_| PostError::Store(GONE.into()))?;
+        let plan = wait.await.map_err(|_| PostError::Store(GONE.into()))??;
+        match plan {
+            WorktreePlanOutcome::Done(outcome) => Ok(outcome),
+            WorktreePlanOutcome::Planned(plan) => {
+                let git_plan = plan.clone();
+                let created = operation_runtime
+                    .spawn_blocking(move || git_plan.run_git())
+                    .await
+                    .map_err(|e| PostError::Worktree(format!("git task failed: {e}")))?
+                    .map_err(PostError::Worktree)?;
+                let (reply, wait) = oneshot::channel();
+                let f: EngineFn = Box::new(move |e, now| {
+                    let r = e.worktree_apply(now, scope.agent, scope.channel, &plan, created);
+                    let _ = reply.send(r);
+                });
+                tx.send(Cmd::Engine(f))
+                    .map_err(|_| PostError::Store(GONE.into()))?;
+                wait.await.map_err(|_| PostError::Store(GONE.into()))?
+            }
+        }
+    })
+    .await
+    .map_err(|e| PostError::Worktree(format!("worktree operation task failed: {e}")))?
+}
+
 impl Core {
     /// Starts the runtime on the current tokio runtime. Returns the handle and
     /// the stream of UI events.
@@ -1176,9 +1258,21 @@ impl Core {
         ));
         let tokens = Arc::new(Tokens::default());
         let caller_tx = tx.clone();
+        let worktree_operations = Arc::new(tokio::sync::Mutex::new(()));
+        let caller_worktree_operations = worktree_operations.clone();
+        let core_runtime = tokio::runtime::Handle::current();
+        let caller_runtime = core_runtime.clone();
         let caller: mcp::ToolCaller = Arc::new(move |scope: Scope, name: String, args: Value| {
             let tx = caller_tx.clone();
+            let operations = caller_worktree_operations.clone();
+            let rt = caller_runtime.clone();
             Box::pin(async move {
+                // chat_worktree runs its git step off the actor
+                // (STRM-692 review): plan/apply round-trips bookend a
+                // blocking git task instead of one actor call.
+                if name == "chat_worktree" {
+                    return run_worktree_tool(&tx, &rt, operations, scope, &args).await;
+                }
                 let (reply, wait) = oneshot::channel();
                 tx.send(Cmd::McpTool {
                     scope,
@@ -1222,7 +1316,8 @@ impl Core {
                 mcp_url: Arc::from(mcp_url),
                 tokens,
                 approvals,
-                rt: tokio::runtime::Handle::current(),
+                rt: core_runtime,
+                worktree_operations,
             },
             events_rx,
         ))
@@ -1797,6 +1892,34 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Gets (`remove` false) or removes (`remove` true) `member`'s git
+    /// worktree for `channel`'s project (STRM-692). Removal refuses
+    /// while the worktree is dirty (ignored files only with `force`);
+    /// the branch is always kept. The git subprocess runs on a
+    /// blocking task outside the core actor (plan/apply round-trips
+    /// bookend it), so a slow hook cannot stall the room.
+    pub async fn worktree(
+        &self,
+        member: MemberId,
+        channel: ChannelId,
+        remove: bool,
+        force: bool,
+    ) -> Result<crate::engine::WorktreeOutcome, PostError> {
+        run_worktree_operation(
+            &self.tx,
+            &self.rt,
+            self.worktree_operations.clone(),
+            Scope {
+                agent: member,
+                channel,
+                epoch: 0,
+            },
+            remove,
+            force,
+        )
+        .await
+    }
+
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
     /// or emoji), or `None` when it uses the default (✅, 👍).
     pub async fn ping_answer_reactions(
@@ -2162,6 +2285,24 @@ impl Core {
 
     /// Calls a chat tool as the session `scope` would (tests, debugging).
     pub async fn tool(&self, scope: Scope, name: &str, args: Value) -> Result<Value, String> {
+        // chat_worktree takes the off-actor git path, like the HTTP
+        // caller (STRM-692 review); the in-actor handler remains for
+        // direct call_tool callers.
+        if name == "chat_worktree" {
+            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = run_worktree_operation(
+                &self.tx,
+                &self.rt,
+                self.worktree_operations.clone(),
+                scope,
+                remove,
+                force,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            return Ok(mcp::worktree_tool_json(&outcome));
+        }
         let name = name.to_string();
         self.with_engine(move |e, now| mcp::call_tool(e, now, scope, &name, &args).map_err(|e| e.0))
             .await?
@@ -2670,6 +2811,18 @@ fn sync_human_nickname(
 }
 
 impl Actor {
+    /// Whether `scope` still names the live session for its agent and
+    /// channel. Epoch 0 is the in-process/UI path, which has no session
+    /// epoch to check.
+    fn session_open(&self, scope: Scope) -> bool {
+        scope.epoch == 0
+            || self
+                .slots
+                .get(&(scope.agent, scope.channel))
+                .map(|s| s.epoch)
+                == Some(scope.epoch)
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         // Recovery queued its dispatches in `Engine::new`. Apply them before
         // the first command, so they are held for the roster even when that
@@ -2709,19 +2862,27 @@ impl Actor {
                 args,
                 reply,
             } => {
-                let r = if scope.epoch != 0
-                    && self
-                        .slots
-                        .get(&(scope.agent, scope.channel))
-                        .map(|s| s.epoch)
-                        != Some(scope.epoch)
-                {
-                    Err("session closed".to_string())
-                } else {
+                let r = if self.session_open(scope) {
                     let out =
                         mcp::call_tool(&mut self.engine, now, scope, &name, &args).map_err(|e| e.0);
                     self.recheck_blocked_dispatches();
                     out
+                } else {
+                    Err("session closed".to_string())
+                };
+                let _ = reply.send(r);
+            }
+            Cmd::WorktreePlan {
+                scope,
+                remove,
+                force,
+                reply,
+            } => {
+                let r = if self.session_open(scope) {
+                    self.engine
+                        .worktree_plan(scope.agent, scope.channel, remove, force)
+                } else {
+                    Err(PostError::SessionClosed)
                 };
                 let _ = reply.send(r);
             }

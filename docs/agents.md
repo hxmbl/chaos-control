@@ -55,7 +55,7 @@ position and a voice.
   turn text is private working-out and is never posted automatically.
 - **Chat tools, a social plane only:** `chat_context`, `chat_read`,
   `chat_search`, `chat_send`, `chat_react`, `chat_pin`, `chat_claim`,
-  `chat_emoji_search`, `chat_status`, `chat_set_wake_preference`, and the peer
+  `chat_worktree`, `chat_emoji_search`, `chat_status`, `chat_set_wake_preference`, and the peer
   actions `chat_refuse` and `chat_dissent`. No delegate, spawn or
   wait: agents involve each other by mentioning in the open.
 - **Find code with `MAP.md`.** The repo-root [`MAP.md`](../MAP.md) is a short
@@ -304,8 +304,21 @@ message for now; a Linear source is a later step.
   channel's `claims`. The room norms in the orientation and
   `chat_context` tell agents to claim work they pick up and release it
   when done. The app does not draw claims yet (the `CoreEvent::Claim`
-  exists for that follow-up), and claiming carries no worktree yet —
-  that is STRM-692, which builds on this lane.
+  exists for that follow-up).
+- **Worktrees (STRM-692).** `chat_worktree` (no `message_id`; `remove:
+  true` removes) gets or creates the caller's git worktree for the
+  project: `.chaos/worktrees/<handle>` in the project folder on branch
+  `chaos/<handle>`, clean from HEAD — `.chaos/` is git-excluded in the
+  main checkout, so it never shows as untracked noise there. One per
+  agent x channel, recorded in `agent_worktrees`; repeat calls return
+  the same one. Removal refuses while dirty (committed work and the
+  branch are kept either way; recreating reuses the branch). A claim
+  placed while a worktree is chosen snapshots `worktree_path` onto the
+  claim row, shown as `worktree_path` in claim views, and
+  `chat_context` carries the caller's own `worktree`. Honest limit: a
+  live session's cwd is fixed when its harness launched, so slice 1
+  returns the path for the agent to work in by absolute path;
+  retargeting future sessions is host/app follow-up.
 
 ## Refusal and dissent (peers, no CEO)
 
@@ -710,6 +723,10 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   who/what/model/runtime/reason, and shows up again in `chat_context`,
   `chat_read` and the next prompt; a human's dissent wakes the agent; bad
   arguments record nothing.
+- `tests/claims.rs` / `tests/worktrees.rs`: task claiming (claim/release/
+  force-release, lazy TTL timeout, refuse-frees-claim, claim views) and
+  agent worktrees against a real temp git repo (create/reuse, claim
+  snapshot, dirty-removal refusal, branch reuse).
 - `tests/reactions.rs`: reactions against the fake agent: add and remove
   are idempotent with one event per real change, a reaction wakes nobody
   (the author, a mentioned agent, another agent's message), by default ✅

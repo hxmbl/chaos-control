@@ -37,3 +37,4 @@ pub mod reaction;
 pub mod roster;
 pub mod store;
 pub mod types;
+pub mod worktree;

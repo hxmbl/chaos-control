@@ -2253,6 +2253,35 @@ impl Store {
         tx.commit()?;
         Ok(freed)
     }
+    /// The worktree `agent` has chosen in `channel`, if any (STRM-692).
+    pub fn agent_worktree(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<Option<AgentWorktree>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        agent_worktree(self.project_workspace(&project)?, agent, channel)
+    }
+    /// Records `agent`'s chosen worktree. The first record wins: while
+    /// a worktree is chosen, re-recording changes nothing. Returns
+    /// whether the row was inserted (STRM-692).
+    pub fn insert_agent_worktree(&self, worktree: &AgentWorktree) -> Result<bool> {
+        let project = self
+            .project_for_channel(worktree.channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        insert_agent_worktree(self.project_workspace(&project)?, worktree)
+    }
+    /// Forgets `agent`'s chosen worktree in `channel` (the directory
+    /// itself is removed by the worktree module first). Returns
+    /// whether a row was there (STRM-692).
+    pub fn delete_agent_worktree(&self, agent: MemberId, channel: ChannelId) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        delete_agent_worktree(self.project_workspace(&project)?, agent, channel)
+    }
     pub fn advance_read(
         &self,
         agent: MemberId,
@@ -2850,6 +2879,22 @@ CREATE TABLE claims (
 CREATE UNIQUE INDEX claims_one_open ON claims (message_id) WHERE state = 'open';
 CREATE INDEX claims_by_channel ON claims (channel_id, state);
 ALTER TABLE stances ADD COLUMN claim_id INTEGER;
+"#,
+    // Agent-chosen worktrees (STRM-692) and claims recording where the
+    // work happens. One chosen worktree per agent x channel, created by
+    // an MCP tool (never by hand) so parallel agents each get an
+    // isolated checkout; a claim snapshots the claimant's worktree path
+    // at claim time so recovery can find the work afterwards.
+    r#"
+CREATE TABLE agent_worktrees (
+    agent_id   INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL REFERENCES channels(id),
+    path       TEXT NOT NULL,
+    branch     TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, channel_id)
+);
+ALTER TABLE claims ADD COLUMN worktree_path TEXT;
 "#,
 ];
 
@@ -5035,7 +5080,7 @@ pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
 
 // ---------- claims (STRM-340) ----------
 
-const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at";
+const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at, worktree_path";
 
 fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
     Ok(Claim {
@@ -5044,6 +5089,7 @@ fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
         message: MessageId(r.get(2)?),
         agent: MemberId(r.get(3)?),
         claimed_at: r.get::<_, i64>(4)? as Millis,
+        worktree_path: r.get::<_, Option<String>>(5)?.map(Arc::from),
     })
 }
 
@@ -5076,15 +5122,16 @@ pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
 /// `0` when nothing was inserted.
 pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
     let changed = c.execute(
-        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state)
-         SELECT channel_id, id, ?3, ?4, 'open' FROM messages
+        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state, worktree_path)
+         SELECT channel_id, id, ?3, ?4, 'open', ?5 FROM messages
          WHERE id = ?1 AND channel_id = ?2
            AND NOT EXISTS (SELECT 1 FROM claims WHERE message_id = ?1 AND state = 'open')",
         params![
             claim.message.0,
             claim.channel.0,
             claim.agent.0,
-            claim.claimed_at as i64
+            claim.claimed_at as i64,
+            claim.worktree_path.as_ref().map(|p| p.as_ref()),
         ],
     )?;
     Ok(if changed == 1 {
@@ -5138,6 +5185,56 @@ pub fn close_open_claim_by_id(
         "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
          WHERE id = ?1 AND channel_id = ?2 AND state = 'open'",
         params![claim_id, channel.0, now as i64, reason],
+    )? == 1)
+}
+// ---------- agent worktrees (STRM-692) ----------
+
+/// The worktree `agent` has chosen in `channel`, if any.
+pub fn agent_worktree(
+    c: &Connection,
+    agent: MemberId,
+    channel: ChannelId,
+) -> Result<Option<AgentWorktree>> {
+    c.query_row(
+        "SELECT agent_id, channel_id, path, branch, created_at FROM agent_worktrees
+         WHERE agent_id = ?1 AND channel_id = ?2",
+        params![agent.0, channel.0],
+        |r| {
+            Ok(AgentWorktree {
+                agent: MemberId(r.get(0)?),
+                channel: ChannelId(r.get(1)?),
+                path: Arc::from(r.get::<_, String>(2)?),
+                branch: Arc::from(r.get::<_, String>(3)?),
+                created_at: r.get::<_, i64>(4)? as Millis,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Records a chosen worktree; the first record wins while one is
+/// chosen, so re-choosing changes nothing.
+pub fn insert_agent_worktree(c: &Connection, w: &AgentWorktree) -> Result<bool> {
+    Ok(c.execute(
+        "INSERT INTO agent_worktrees (agent_id, channel_id, path, branch, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(agent_id, channel_id) DO NOTHING",
+        params![
+            w.agent.0,
+            w.channel.0,
+            w.path.as_ref(),
+            w.branch.as_ref(),
+            w.created_at as i64
+        ],
+    )? == 1)
+}
+
+/// Forgets a chosen worktree (the directory is removed separately,
+/// by the worktree module, before this is called).
+pub fn delete_agent_worktree(c: &Connection, agent: MemberId, channel: ChannelId) -> Result<bool> {
+    Ok(c.execute(
+        "DELETE FROM agent_worktrees WHERE agent_id = ?1 AND channel_id = ?2",
+        params![agent.0, channel.0],
     )? == 1)
 }
 
