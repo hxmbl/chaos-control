@@ -1865,13 +1865,15 @@ impl Store {
             ag.execute("UPDATE obligations SET state = 'unmet', resolved_kind = 'member_removed' WHERE agent_id = ?1 AND channel_id = ?2 AND state = 'open'", params![member.0, ch.0])?;
             ag.execute("UPDATE batches SET state = 'failed', outcome = 'member removed', settled_at = ?3 WHERE agent_id = ?1 AND channel_id = ?2 AND state IN ('pending', 'dispatched', 'accepted')", params![member.0, ch.0, now as i64])?;
         }
-        // The core grant is the last prerequisite: if it fails, the
-        // member stays and no claim has been touched. Only after this
-        // succeeds are releases and membership deletion committed
-        // together below.
+        // The core grant is the last prerequisite, so a failure here
+        // leaves the member and every claim untouched. Deleting it is
+        // compensated if the workspace transaction then fails: the
+        // member must not lose the grant without also leaving the
+        // channels.
+        let grant = crate::roster::project_grant(&self.core, project, member)?;
         crate::roster::leave_project(&self.core, project, member, now)?;
 
-        let (channels, released) = {
+        let workspace: Result<LeftProject> = (|| {
             let ws = self
                 .project_workspace_mut(project)
                 .map_err(|_| cannot_inspect_project_storage(project))?;
@@ -1903,9 +1905,12 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            (channels, released)
-        };
-        Ok((channels, released))
+            Ok((channels, released))
+        })();
+        if let (Err(_), Some(joined_at)) = (&workspace, grant) {
+            let _ = crate::roster::restore_grant(&self.core, project, member, joined_at);
+        }
+        workspace
     }
 
     /// Marks accepted turns interrupted and records a notice in their channel;
@@ -5888,6 +5893,57 @@ mod tests {
         assert!(s.remove_nickname(bot.id, "cODY").unwrap());
         assert!(!s.remove_nickname(bot.id, "cody").unwrap());
         assert!(s.nicknames_of(bot.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn leave_project_restores_the_grant_when_workspace_removal_fails() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cc-store-leave-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir).unwrap();
+        let p = pid(P1);
+        s.ensure_project(&p, "Starpoint", None, 0).unwrap();
+        let ch = s.ensure_channel(&p, "main", 0).unwrap();
+        let bot = s
+            .ensure_member(MemberKind::Agent, "claude", "Claude")
+            .unwrap();
+        s.join_project(&p, bot.id, 0).unwrap();
+        s.join(ch.id, &bot, 20, 0).unwrap();
+        assert!(s.is_project_member(&p, bot.id).unwrap());
+
+        // Another connection holds the project workspace write lock.
+        let mut other = Store::open(&dir).unwrap();
+        other
+            .project_workspace_mut(&p)
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        let err = s
+            .leave_project(&p, bot.id, 30)
+            .expect_err("leaving must fail while the workspace is locked");
+        assert!(
+            matches!(err, rusqlite::Error::SqliteFailure(..)),
+            "error was: {err}"
+        );
+        assert!(
+            s.is_project_member(&p, bot.id).unwrap(),
+            "a failed removal must not drop the core grant"
+        );
+        assert_eq!(s.members_of(ch.id).unwrap().len(), 1);
+
+        other
+            .project_workspace_mut(&p)
+            .unwrap()
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        s.leave_project(&p, bot.id, 31).unwrap();
+        assert!(!s.is_project_member(&p, bot.id).unwrap());
+        drop(s);
+        drop(other);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
