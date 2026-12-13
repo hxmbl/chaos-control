@@ -1570,10 +1570,14 @@ impl Engine {
                 None => false,
             };
             // Snapshot the claimant's chosen worktree (STRM-692), if
-            // any, so the claim record says where the work happens.
+            // any, so the claim record says where the work happens. A
+            // selection whose checkout was deleted outside Core is not
+            // a location: leave it off the new snapshot (existing
+            // claims keep their recorded path as history).
             let worktree_path = self
                 .store
                 .agent_worktree(member, m.channel)?
+                .filter(|w| crate::worktree::exists(std::path::Path::new(w.path.as_ref())))
                 .map(|w| w.path);
             let mut mine = Claim {
                 id: 0,
@@ -1710,7 +1714,20 @@ impl Engine {
             return Ok(match self.store.agent_worktree(agent, channel)? {
                 Some(existing) => {
                     let path = std::path::PathBuf::from(existing.path.as_ref());
-                    if crate::worktree::exists(&path) {
+                    if !crate::worktree::in_root(&root, &path) {
+                        // The project folder moved on: that checkout is
+                        // not ours to verify or remove here. Leave it
+                        // untouched and forget the outdated selection
+                        // so a checkout under the current folder can be
+                        // chosen.
+                        self.store.delete_agent_worktree(agent, channel)?;
+                        WorktreePlanOutcome::Done(WorktreeOutcome {
+                            path: None,
+                            branch: None,
+                            created: false,
+                            removed: false,
+                        })
+                    } else if crate::worktree::exists(&path) {
                         WorktreePlanOutcome::Planned(WorktreePlan {
                             action: WorktreeAction::Remove,
                             root,
@@ -1721,13 +1738,14 @@ impl Engine {
                             force,
                         })
                     } else {
-                        // Directory already gone: forget the choice.
+                        // Directory already gone: forget the choice;
+                        // nothing was removed.
                         self.store.delete_agent_worktree(agent, channel)?;
                         WorktreePlanOutcome::Done(WorktreeOutcome {
-                            path: Some(existing.path),
-                            branch: Some(existing.branch),
+                            path: None,
+                            branch: None,
                             created: false,
-                            removed: true,
+                            removed: false,
                         })
                     }
                 }
@@ -1758,7 +1776,11 @@ impl Engine {
 
         if let Some(existing) = self.store.agent_worktree(agent, channel)? {
             let path = std::path::PathBuf::from(existing.path.as_ref());
-            if crate::worktree::exists(&path) {
+            if !crate::worktree::in_root(&root, &path) {
+                // A selection saved under a previous project folder:
+                // leave that checkout intact and choose a new one here.
+                self.store.delete_agent_worktree(agent, channel)?;
+            } else if crate::worktree::exists(&path) {
                 // A `.git` entry only says the directory was a checkout:
                 // the agent may have switched it to another branch or
                 // replaced it with a worktree of another repository.
@@ -1773,9 +1795,10 @@ impl Engine {
                     channel,
                     force,
                 }));
+            } else {
+                // Stale row: the directory is gone, so forget it and recreate.
+                self.store.delete_agent_worktree(agent, channel)?;
             }
-            // Stale row: the directory is gone, so forget it and recreate.
-            self.store.delete_agent_worktree(agent, channel)?;
         }
         Ok(WorktreePlanOutcome::Planned(WorktreePlan {
             action: WorktreeAction::Create,

@@ -230,9 +230,10 @@ fn verify_worktree(root: &Path, path: &Path, branch: Option<&str>) -> Result<(),
         return Err(format!("{} is not the top of its checkout", path.display()));
     }
     if let Some(branch) = branch {
-        let head = git(&path, &["symbolic-ref", "--short", "HEAD"])
+        let head = git(&path, &["symbolic-ref", "HEAD"])
             .map_err(|_| format!("{} is on a detached HEAD, not {branch}", path.display()))?;
-        if head.trim() != branch {
+        let expected = format!("refs/heads/{branch}");
+        if head.trim() != expected {
             return Err(format!(
                 "{} is on {}, expected {branch}",
                 path.display(),
@@ -297,6 +298,15 @@ fn hidden_tracked_edits(path: &Path) -> Result<Vec<String>, String> {
     let listed = git(path, &["ls-files", "-v", "-s", "-z"])?;
     let mut hidden = Vec::new();
     let mut sparse: Option<Option<SparseCone>> = None;
+    // Executable-bit changes are tracked only when core.fileMode is on
+    // (unset means on). Without this a `chmod +x` hidden by
+    // assume-unchanged would look clean and removal would lose the
+    // record of it.
+    #[cfg(unix)]
+    let file_mode = git(path, &["config", "--bool", "core.fileMode"])
+        .ok()
+        .map(|value| value.trim() != "false")
+        .unwrap_or(true);
     for entry in listed.split('\0') {
         if entry.is_empty() {
             continue;
@@ -337,9 +347,17 @@ fn hidden_tracked_edits(path: &Path) -> Result<Vec<String>, String> {
                 &["hash-object", &format!("--path={file}"), "--", file],
             )
         };
-        match hash {
-            Ok(hash) if hash.trim() == sha => {}
-            _ => hidden.push(file.to_string()),
+        let mut changed = !matches!(hash, Ok(ref hash) if hash.trim() == sha);
+        #[cfg(unix)]
+        if !changed && file_mode && mode != "120000" {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = std::fs::metadata(&full)
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            changed = executable != (mode == "100755");
+        }
+        if changed {
+            hidden.push(file.to_string());
         }
     }
     Ok(hidden)
@@ -390,6 +408,15 @@ pub fn branch_for(handle: &str, channel: ChannelId) -> Result<String, String> {
 /// a file for linked worktrees, a directory for a main checkout).
 pub fn exists(path: &Path) -> bool {
     path.join(".git").exists()
+}
+
+/// Whether `path` is inside `root`'s `.chaos/worktrees` (lexically,
+/// with both made absolute). A recorded selection outside it belongs
+/// to a previous project folder: it is left alone and forgotten, never
+/// verified or removed against the new folder.
+pub fn in_root(root: &Path, path: &Path) -> bool {
+    let resolve = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    resolve(path).starts_with(resolve(root).join(".chaos").join("worktrees"))
 }
 
 /// Proves `path` is still `branch`'s checkout of `root`'s repository
@@ -460,6 +487,10 @@ pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, 
     } else {
         git(root, &["worktree", "add", "-b", &branch, &path_arg, "HEAD"])?;
     }
+    // A `post-checkout` hook can leave the new checkout on another
+    // branch or detached. Verify what git created before reporting
+    // success; on a mismatch the checkout stays for inspection.
+    verify(root, &path, &branch)?;
     Ok(Ensured {
         path,
         branch,
@@ -471,18 +502,28 @@ pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, 
 /// changes: removing is the agent's own tidy-up, never a way to lose
 /// work. The branch is kept either way. Tracked modifications and
 /// untracked files always refuse, including edits hidden from
-/// `git status` by assume-unchanged/skip-worktree. Ignored files
-/// (build output and the like) also refuse unless `force_ignored`, in
-/// which case they are discarded together with the checkout: keeping
-/// the branch cannot recover an ignored file's contents, so deleting
-/// one is an explicit choice, never a silent side effect. Git's own
-/// removal checks (a locked worktree, for instance) run first and can
-/// only refuse, never lose the ignored files.
+/// `git status` by assume-unchanged/skip-worktree, and the checkout
+/// must still be on its `chaos/<identity>` branch so detached work is
+/// never left unreachable. Ignored files (build output and the like)
+/// also refuse unless `force_ignored`, in which case they are discarded
+/// together with the checkout: keeping the branch cannot recover an
+/// ignored file's contents, so deleting one is an explicit choice,
+/// never a silent side effect. Git's own removal checks (a locked
+/// worktree, for instance) run first and can only refuse, never lose
+/// the ignored files.
 pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
     if !exists(path) {
         return Err(format!("{} is not a worktree", path.display()));
     }
-    verify_worktree(root, path, None)?;
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(format!("{} has no worktree name", path.display()));
+    };
+    // Require the checkout to still be on its agent branch. A detached
+    // HEAD (or another branch) can hold commits no retained ref
+    // protects, and removing the checkout would leave them unreachable;
+    // the agent can put the work on the branch and retry.
+    let branch = format!("chaos/{name}");
+    verify_worktree(root, path, Some(&branch))?;
     let status = git(
         path,
         &[
@@ -863,6 +904,43 @@ mod tests {
             std::os::unix::fs::symlink("other.txt", again.path.join("link.txt")).unwrap();
             let err = remove(&root, &again.path, false).unwrap_err();
             assert!(err.contains("hidden"), "error was: {err}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn flagged_executable_bits_refuse_removal() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = repo("mode");
+            // The blob hash ignores the executable bit, so a hidden
+            // `chmod +x` must be compared against the tracked mode.
+            let out = git_command(&root)
+                .args(["config", "core.fileMode", "true"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let wt = ensure(&root, "bot", ChannelId(13)).unwrap();
+            let run = |args: &[&str]| {
+                let out = git_command(&wt.path).args(args).output().unwrap();
+                assert!(out.status.success(), "git {args:?} failed");
+            };
+            let file = wt.path.join("README.md");
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&file, perms).unwrap();
+            run(&["update-index", "--assume-unchanged", "README.md"]);
+            let err = remove(&root, &wt.path, false).unwrap_err();
+            assert!(err.contains("hidden"), "error was: {err}");
+            assert!(wt.path.exists());
+
+            run(&["update-index", "--no-assume-unchanged", "README.md"]);
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&file, perms).unwrap();
+            remove(&root, &wt.path, false).unwrap();
+            assert!(!wt.path.exists());
             let _ = std::fs::remove_dir_all(&root);
         }
     }

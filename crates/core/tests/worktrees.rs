@@ -311,6 +311,23 @@ async fn reusing_a_recorded_worktree_verifies_its_branch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_checkout_is_not_recorded_on_a_new_claim() {
+    let (core, member, channel, root, data) = worktree_fixture("missing-claim").await;
+    let wt = core.worktree(member, channel, false, false).await.unwrap();
+    let path = std::path::PathBuf::from(wt.path.as_deref().unwrap());
+    // Deleted outside Core: the saved selection now points nowhere and
+    // must not become the recorded location of new work.
+    std::fs::remove_dir_all(&path).unwrap();
+    let task = core.post(member, channel, "task", None).await.unwrap();
+    let claim = core.claim(member, task.id, true).await.unwrap();
+    assert_eq!(claim.claim.as_ref().unwrap().worktree_path.as_deref(), None);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_worktree_rejects_a_stale_session_epoch() {
     let (core, member, channel, root, data) = worktree_fixture("stale-epoch").await;
     let err = core
