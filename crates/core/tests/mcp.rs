@@ -233,6 +233,15 @@ async fn channel_names_resolve_only_inside_the_sessions_project() {
             .unwrap_err();
         assert!(err.starts_with("not_found"), "{tool}: {err}");
     }
+    // A present but incorrectly typed channel is not_found too, never
+    // the session channel unchecked (STRM-766 CodeRabbit review).
+    for tool in ["chat_read", "chat_search"] {
+        let err = core
+            .tool(scope, tool, json!({"channel": 42, "query": "deploy"}))
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("not_found"), "{tool}: {err}");
+    }
     // Search across "all my channels" stays inside the project.
     let search = core
         .tool(scope, "chat_search", json!({"query": "deploy"}))
