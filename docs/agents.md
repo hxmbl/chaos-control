@@ -279,19 +279,22 @@ message, recorded in `claims` (channel, message, claimant, claimed_at),
 with closed episodes kept as history and why they closed. A task is a chat
 message for now; a Linear source is a later step.
 
-- **Tool.** `chat_claim {message_id, remove?}` claims or releases. It is
-  quiet like a reaction: it wakes and notifies nobody, and it does **not**
-  answer a reply obligation — the claimant still owes the report back in
-  the chat. Repeating your own claim changes nothing. Claiming a message
-  someone else holds changes nothing and answers `already_claimed` with
-  the holder and `claimed_at`, so the caller can coordinate without
-  another read. Any channel member may claim any message there (claims
-  are scoped by membership, the current permission model).
-- **Release.** The holder releases their own (`remove: true`). A human
-  may force-release anyone's (reassign/unclaim; the Core API
-  `Core::claim` carries this, the app button is later). Refusing a
-  message you claimed frees the claim with reason `refused` — the
-  refusal is the logged decline.
+- **Tool.** `chat_claim {message_id, remove?, claim_id?}` claims or
+  releases. It is quiet like a reaction: it wakes and notifies nobody,
+  and it does **not** answer a reply obligation — the claimant still owes
+  the report back in the chat. Repeating your own claim changes nothing.
+  Claiming a message someone else holds changes nothing and answers
+  `already_claimed` with the holder and `claimed_at`, so the caller can
+  coordinate without another read. Any channel member may claim any
+  message there (claims are scoped by membership, the current permission
+  model).
+- **Release.** The holder releases their own (`remove: true`). On a
+  release retry, send the `claim_id` returned by the original claim so a
+  lost response cannot release a newer episode; omit it only to release
+  the current episode regardless. A human may force-release anyone's
+  (reassign/unclaim; the Core API `Core::claim` carries this, the app
+  button is later). Refusing a message you claimed frees the claim with
+  reason `refused` — the refusal is the logged decline.
 - **Stall timeout.** A claim older than `CLAIM_TTL_MS` (2h) is released
   as `timeout` when the next claim on that message arrives. Expiry is
   lazy, evaluated on claim: a stalled claim can never block a message

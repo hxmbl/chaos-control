@@ -276,6 +276,63 @@ async fn refusing_a_claimed_message_frees_the_claim() {
     assert_eq!(h.obligation(bot.id, note.id).await, None);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_claim_rejects_invalid_remove_and_claim_id() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: validate the arguments").await;
+    h.quiesce().await;
+
+    // A supplied, wrongly-typed remove must not silently become a claim.
+    let err = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0, "remove": "true"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("boolean"), "error was: {err}");
+    assert!(h.core.open_claims(h.main).await.unwrap().is_empty());
+
+    let claimed = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap();
+    let claim_id = claimed["claim"]["claim_id"].as_i64().unwrap();
+
+    // A supplied invalid episode id must not become an unqualified release.
+    let err = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0, "remove": true, "claim_id": -1}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("positive"), "error was: {err}");
+    assert_eq!(h.core.open_claims(h.main).await.unwrap()[0].id, claim_id);
+
+    let released = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0, "remove": true, "claim_id": claim_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["changed"], json!(true));
+    assert!(h.core.open_claims(h.main).await.unwrap().is_empty());
+}
+
 /// A deduped replay of the same refusal (same client_request_id) must
 /// not free a claim taken after the original refusal (CodeRabbit on
 /// PR #161): the replay retries the release only for the episode that

@@ -1468,8 +1468,22 @@ impl Engine {
             }
             let timed_out_previous = match &open {
                 Some(previous) => {
-                    self.store
-                        .close_open_claim(m.channel, message, now, "timeout")?;
+                    // Close the episode we actually read, not whoever is
+                    // open now: another Core instance sharing the same
+                    // workspace may have replaced it already.
+                    let closed = self.store.close_open_claim_by_id(
+                        m.channel,
+                        previous.id,
+                        now,
+                        "timeout",
+                    )?;
+                    if !closed {
+                        return Ok(ClaimOutcome {
+                            changed: false,
+                            claim: self.store.open_claim(m.channel, message)?,
+                            timed_out_previous: false,
+                        });
+                    }
                     self.push_claim_event(m.channel, message, previous.agent, false);
                     true
                 }
@@ -1980,18 +1994,17 @@ impl Engine {
                         None => false,
                     },
                     None => {
-                        let claim_id = self
-                            .store
-                            .open_claim(req.channel, req.target)?
-                            .filter(|open| {
-                                open.agent == req.author
-                                    && open.claimed_at <= posted.message.sent_at
-                            })
-                            .map(|open| open.id);
-                        stance.claim_id = claim_id;
+                        // The refusal message exists but its stance
+                        // transaction never committed, so there is no
+                        // durable record of the episode it saw.
+                        // Timestamps cannot distinguish a same-ms
+                        // reclaim, so never free a claim on this retry:
+                        // leaving a stale claim is recoverable by the
+                        // claimant, closing a newer episode is not.
                         self.store
-                            .record_stance_and_close_claim(&stance, claim_id, now)
-                            .map_err(|e| PostError::Store(e.to_string()))?
+                            .insert_stance(&stance)
+                            .map_err(|e| PostError::Store(e.to_string()))?;
+                        false
                     }
                 }
             };
@@ -2284,12 +2297,13 @@ impl Engine {
         project: &ProjectId,
         member: MemberId,
     ) -> rusqlite::Result<Vec<ChannelId>> {
-        let released_claims = self.store.release_member_claims(project, member, now)?;
-        let channels = self.store.leave_project(project, member, now)?;
-        let _ = crate::roster::roster_remove(self.conn(), project, member);
+        let (channels, released_claims) = self.store.leave_project(project, member, now)?;
+        // The workspace changes are committed: report the releases they
+        // actually made before any later cleanup.
         for (channel, message) in released_claims {
             self.push_claim_event(channel, message, member, false);
         }
+        let _ = crate::roster::roster_remove(self.conn(), project, member);
         for ch in &channels {
             self.rt.remove(&(member, *ch));
         }

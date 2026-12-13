@@ -42,6 +42,10 @@ use crate::{
 
 pub type Result<T> = rusqlite::Result<T>;
 
+/// What leaving a project changed: the channels the member left, and
+/// the claim episodes the leave actually released.
+pub type LeftProject = (Vec<ChannelId>, Vec<(ChannelId, MessageId)>);
+
 /// A message about to be inserted.
 pub struct NewMessage<'a> {
     pub channel: ChannelId,
@@ -1833,20 +1837,27 @@ impl Store {
         set_project_setting_db(ws, project, key, value, now)
     }
 
+    /// Takes `member` out of `project`: agent database prerequisites
+    /// first, then one workspace transaction that releases exactly the
+    /// claims it found and deletes the memberships. Returns the channels
+    /// left and the claim episodes this call actually released, so the
+    /// caller can emit events only for real changes.
     pub fn leave_project(
         &mut self,
         project: &ProjectId,
         member: MemberId,
         now: Millis,
-    ) -> Result<Vec<ChannelId>> {
-        let ws = self
-            .project_workspace(project)
-            .map_err(|_| cannot_inspect_project_storage(project))?;
-        // find channels member is in
-        let mut stmt = ws.prepare("SELECT channel_id FROM memberships WHERE member_id = ?1")?;
-        let channels: Vec<ChannelId> = stmt
-            .query_map([member.0], |r| Ok(ChannelId(r.get(0)?)))?
-            .collect::<Result<_>>()?;
+    ) -> Result<LeftProject> {
+        let channels: Vec<ChannelId> = {
+            let ws = self
+                .project_workspace(project)
+                .map_err(|_| cannot_inspect_project_storage(project))?;
+            let mut stmt = ws.prepare("SELECT channel_id FROM memberships WHERE member_id = ?1")?;
+            stmt.query_map([member.0], |r| Ok(ChannelId(r.get(0)?)))?
+                .collect::<Result<_>>()?
+        };
+        // If these fail the member stays in the project, so claims must
+        // not have been touched yet.
         let ag = self
             .project_agents(project)
             .map_err(|_| cannot_inspect_project_storage(project))?;
@@ -1854,48 +1865,47 @@ impl Store {
             ag.execute("UPDATE obligations SET state = 'unmet', resolved_kind = 'member_removed' WHERE agent_id = ?1 AND channel_id = ?2 AND state = 'open'", params![member.0, ch.0])?;
             ag.execute("UPDATE batches SET state = 'failed', outcome = 'member removed', settled_at = ?3 WHERE agent_id = ?1 AND channel_id = ?2 AND state IN ('pending', 'dispatched', 'accepted')", params![member.0, ch.0, now as i64])?;
         }
-        for ch in &channels {
-            ws.execute(
-                "UPDATE claims SET state = 'released', released_at = ?3, release_reason = 'member_removed'
-                 WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'open'",
-                params![ch.0, member.0, now as i64],
-            )?;
-            ws.execute(
-                "DELETE FROM memberships WHERE channel_id = ?1 AND member_id = ?2",
-                params![ch.0, member.0],
-            )?;
-        }
+        // The core grant is the last prerequisite: if it fails, the
+        // member stays and no claim has been touched. Only after this
+        // succeeds are releases and membership deletion committed
+        // together below.
         crate::roster::leave_project(&self.core, project, member, now)?;
-        Ok(channels)
-    }
 
-    /// Releases every open claim `member` holds in `project`, returning
-    /// `(channel, message)` pairs so the caller can emit UI events.
-    pub fn release_member_claims(
-        &self,
-        project: &ProjectId,
-        member: MemberId,
-        now: Millis,
-    ) -> Result<Vec<(ChannelId, MessageId)>> {
-        let ws = self
-            .project_workspace(project)
-            .map_err(|_| cannot_inspect_project_storage(project))?;
-        let mut stmt = ws.prepare(
-            "SELECT channel_id, message_id FROM claims WHERE agent_id = ?1 AND state = 'open'",
-        )?;
-        let released: Vec<(ChannelId, MessageId)> = stmt
-            .query_map([member.0], |r| {
-                Ok((ChannelId(r.get(0)?), MessageId(r.get(1)?)))
-            })?
-            .collect::<Result<_>>()?;
-        if !released.is_empty() {
-            ws.execute(
-                "UPDATE claims SET state = 'released', released_at = ?2, release_reason = 'member_removed'
-                 WHERE agent_id = ?1 AND state = 'open'",
-                params![member.0, now as i64],
-            )?;
-        }
-        Ok(released)
+        let (channels, released) = {
+            let ws = self
+                .project_workspace_mut(project)
+                .map_err(|_| cannot_inspect_project_storage(project))?;
+            let tx = ws.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let channels: Vec<ChannelId> = {
+                let mut stmt =
+                    tx.prepare("SELECT channel_id FROM memberships WHERE member_id = ?1")?;
+                stmt.query_map([member.0], |r| Ok(ChannelId(r.get(0)?)))?
+                    .collect::<Result<_>>()?
+            };
+            let mut released = Vec::new();
+            for ch in &channels {
+                {
+                    let mut stmt = tx.prepare(
+                        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = 'member_removed'
+                         WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'open'
+                         RETURNING channel_id, message_id",
+                    )?;
+                    let rows = stmt.query_map(params![ch.0, member.0, now as i64], |r| {
+                        Ok((ChannelId(r.get(0)?), MessageId(r.get(1)?)))
+                    })?;
+                    for row in rows {
+                        released.push(row?);
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM memberships WHERE channel_id = ?1 AND member_id = ?2",
+                    params![ch.0, member.0],
+                )?;
+            }
+            tx.commit()?;
+            (channels, released)
+        };
+        Ok((channels, released))
     }
 
     /// Marks accepted turns interrupted and records a notice in their channel;

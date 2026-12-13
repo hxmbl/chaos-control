@@ -195,7 +195,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_claim",
-            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Safe to repeat; releasing another agent's claim is refused (a human can force-release).",
+            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Claiming is safe to repeat; on a release retry send the claim_id returned by the original claim so a lost response cannot release a newer episode. Releasing another agent's claim is refused (a human can force-release).",
             schema(
                 json!({"type": "object", "required": ["message_id"], "properties": {
                     "message_id": {"type": "integer", "description": "The message to claim or release (in this project)."},
@@ -737,8 +737,21 @@ pub fn call_tool(
         "chat_claim" => {
             let id = arg_u64(args, "message_id")
                 .ok_or_else(|| ToolError("message_id is required".into()))?;
-            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
-            let claim_id = arg_u64(args, "claim_id").map(|v| v as i64);
+            let remove = match args.get("remove") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| ToolError("remove must be a boolean when supplied".into()))?,
+            };
+            let claim_id = match args.get("claim_id") {
+                None => None,
+                Some(value) => {
+                    let id = value.as_i64().filter(|id| *id > 0).ok_or_else(|| {
+                        ToolError("claim_id must be a positive integer when supplied".into())
+                    })?;
+                    Some(id)
+                }
+            };
             let project = scope_project(engine, scope)?;
             let in_scope = engine
                 .store()
