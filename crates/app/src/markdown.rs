@@ -281,12 +281,24 @@ fn is_safe_link_dest(dest: &str) -> bool {
 }
 
 /// Whether a segmented inline flex item needs `min_w_0()` to avoid horizontal
-/// overflow. Long unbroken link URLs (no whitespace) need it (STRM-767), but
-/// word-wrappable segments must keep the auto min-content floor or flex
-/// layout can collapse them to ~0 width and wrap one character per line
-/// (STRM-913).
+/// overflow. Long unbroken tokens need it (STRM-767), but normal
+/// word-wrappable segments must keep the auto min-content (longest-word)
+/// floor or flex layout can collapse them to ~0 width and wrap one
+/// character per line (STRM-913).
 fn segment_needs_min_w_0(is_link: bool, text: &str) -> bool {
-    is_link && !text.chars().any(char::is_whitespace)
+    let has_whitespace = text.chars().any(char::is_whitespace);
+    if !has_whitespace {
+        // Unbreakable token: links may be long URLs (need min_w_0); short
+        // non-link tokens like @mentions keep their min-content floor.
+        return is_link;
+    }
+    // Mixed text: if any single unbroken run is very long, min-content would
+    // overflow narrow panes, so allow shrinking below that word.
+    longest_unbroken_run(text) > 40
+}
+
+fn longest_unbroken_run(text: &str) -> usize {
+    text.split_whitespace().map(|w| w.len()).max().unwrap_or(0)
 }
 
 pub fn render_message_markdown_with_mentions(
@@ -1737,6 +1749,10 @@ mod tests {
         assert!(!segment_needs_min_w_0(true, "this is a normal link label"));
         assert!(!segment_needs_min_w_0(false, "plain text with spaces"));
         assert!(!segment_needs_min_w_0(false, "@alice"));
+        // A long unbroken word inside otherwise wrappable text would overflow
+        // if we kept the min-content floor, so allow shrinking in that case.
+        let long_word = "a".repeat(300);
+        assert!(segment_needs_min_w_0(false, &format!("prefix {long_word}")));
 
         // Segmented path (link/mention) still renders mixed content.
         let theme = ui::Theme::light();
