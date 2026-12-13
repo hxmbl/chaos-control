@@ -82,9 +82,17 @@ async fn chat_claim_exposes_claim_state_context_and_message_views() {
     assert_eq!(claimed["claimed"], json!(true));
     assert_eq!(claimed["changed"], json!(true));
     assert_eq!(claimed["already_claimed"], json!(false));
+    let claim_id = claimed["claim"]["claim_id"].as_i64().unwrap();
+    assert!(claim_id > 0);
     assert_eq!(
         claimed["claim"],
-        json!({"message_id": task.id.0, "handle": "bot", "name": "bot", "claimed_at": T0})
+        json!({
+            "claim_id": claim_id,
+            "message_id": task.id.0,
+            "handle": "bot",
+            "name": "bot",
+            "claimed_at": T0
+        })
     );
     assert_eq!(claimed["timed_out_previous"], json!(false));
 
@@ -125,7 +133,13 @@ async fn chat_claim_exposes_claim_state_context_and_message_views() {
         .unwrap();
     assert_eq!(
         ctx["claims"],
-        json!([{"message_id": task.id.0, "handle": "bot", "name": "bot", "claimed_at": T0}])
+        json!([{
+            "claim_id": claim_id,
+            "message_id": task.id.0,
+            "handle": "bot",
+            "name": "bot",
+            "claimed_at": T0
+        }])
     );
     let read = h
         .core
@@ -316,4 +330,133 @@ async fn replayed_refusal_does_not_free_a_newer_claim() {
     let open = h.core.open_claims(h.main).await.unwrap();
     assert_eq!(open.len(), 1, "replay must not free the newer claim");
     assert_eq!(open[0].agent, bot.id);
+}
+
+/// Same-millisecond reclaim + refusal replay must not close the newer
+/// claim, and reusing a refusal `client_request_id` against a different
+/// message must reject without freeing the second claim (PR #161/#165).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_ms_reclaim_and_mismatched_refusal_replay_keep_claims() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task_a = h.say("task A").await;
+    let task_b = h.say("task B").await;
+    h.quiesce().await;
+
+    h.core.claim(bot.id, task_a.id, true).await.unwrap();
+    h.core.claim(bot.id, task_b.id, true).await.unwrap();
+
+    // Claim A, refuse A, and reclaim A all within the same millisecond (no h.advance).
+    let first = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_refuse",
+            json!({"message_id": task_a.id.0, "reason": "not mine", "client_request_id": "r-same-ms"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["deduped"], json!(false));
+
+    let reclaimed = h.core.claim(bot.id, task_a.id, true).await.unwrap();
+    assert!(reclaimed.changed);
+    let new_claim_id = reclaimed.claim.as_ref().unwrap().id;
+
+    // Identical replay in the same millisecond leaves the new claim open.
+    let replay = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_refuse",
+            json!({"message_id": task_a.id.0, "reason": "not mine", "client_request_id": "r-same-ms"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["deduped"], json!(true));
+    let open = h.core.open_claims(h.main).await.unwrap();
+    assert!(open.iter().any(|c| c.id == new_claim_id));
+
+    // Reusing the same client_request_id on task B fails and leaves task B claimed.
+    let mismatch = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_refuse",
+            json!({"message_id": task_b.id.0, "reason": "other", "client_request_id": "r-same-ms"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(mismatch.contains("no such message"), "got: {mismatch}");
+    let open = h.core.open_claims(h.main).await.unwrap();
+    assert!(
+        open.iter()
+            .any(|c| c.message == task_b.id && c.agent == bot.id)
+    );
+}
+
+/// Optional `claim_id` on `chat_claim` release guards against closing a
+/// newer claim episode; removed project members lose read/context access
+/// and have their open claims released (PR #161/#165).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn episode_bound_release_and_member_removal_cleanup() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: ownership").await;
+    h.quiesce().await;
+
+    let first = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap();
+    let old_claim_id = first["claim"]["claim_id"].as_i64().unwrap();
+    h.core.claim(bot.id, task.id, false).await.unwrap();
+
+    let second = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap();
+    let new_claim_id = second["claim"]["claim_id"].as_i64().unwrap();
+    assert_ne!(old_claim_id, new_claim_id);
+
+    // Delayed release naming old_claim_id does not close new_claim_id.
+    let stale_release = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0, "remove": true, "claim_id": old_claim_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_release["changed"], json!(false));
+    assert_eq!(stale_release["claimed"], json!(true));
+
+    // Removing the member releases their open claim and revokes chat_context / chat_read.
+    h.core.remove_member(&project_id(), bot.id).await.unwrap();
+    assert!(
+        h.core.open_claims(h.main).await.unwrap().is_empty(),
+        "removing the claimant frees their open claims"
+    );
+    let ctx_err = h
+        .core
+        .tool(scope(&h, bot.id), "chat_context", json!({}))
+        .await
+        .unwrap_err();
+    assert!(ctx_err.starts_with("not_found"), "got: {ctx_err}");
+    let read_err = h
+        .core
+        .tool(scope(&h, bot.id), "chat_read", json!({}))
+        .await
+        .unwrap_err();
+    assert!(read_err.starts_with("not_found"), "got: {read_err}");
 }

@@ -1426,6 +1426,20 @@ impl Engine {
         message: MessageId,
         claim: bool,
     ) -> Result<ClaimOutcome, PostError> {
+        self.claim_episode(now, member, message, claim, None)
+    }
+
+    /// Like [`Engine::claim`], optionally requiring a release to match
+    /// `expected_claim` (so a delayed retry cannot close a later
+    /// episode, STRM-340).
+    pub fn claim_episode(
+        &mut self,
+        now: Millis,
+        member: MemberId,
+        message: MessageId,
+        claim: bool,
+        expected_claim: Option<i64>,
+    ) -> Result<ClaimOutcome, PostError> {
         let m = self
             .store
             .message(message)?
@@ -1461,13 +1475,16 @@ impl Engine {
                 }
                 None => false,
             };
-            let mine = Claim {
+            let mut mine = Claim {
+                id: 0,
                 channel: m.channel,
                 message,
                 agent: member,
                 claimed_at: now,
             };
-            if self.store.insert_claim(&mine)? {
+            let inserted_id = self.store.insert_claim(&mine)?;
+            if inserted_id != 0 {
+                mine.id = inserted_id;
                 self.effects.push(Effect::Event(Box::new(CoreEvent::Claim {
                     channel: m.channel,
                     message,
@@ -1495,10 +1512,17 @@ impl Engine {
                     claim: None,
                     timed_out_previous: false,
                 }),
+                Some(open) if expected_claim.is_some_and(|cid| open.id != cid) => {
+                    Ok(ClaimOutcome {
+                        changed: false,
+                        claim: Some(open.clone()),
+                        timed_out_previous: false,
+                    })
+                }
                 Some(open) if open.agent == member => {
                     let changed = self
                         .store
-                        .close_open_claim_by(m.channel, message, member, now, "released")?;
+                        .close_open_claim_by_id(m.channel, open.id, now, "released")?;
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
                     }
@@ -1522,9 +1546,12 @@ impl Engine {
                             timed_out_previous: false,
                         });
                     }
-                    let changed =
-                        self.store
-                            .close_open_claim(m.channel, message, now, "force_released")?;
+                    let changed = self.store.close_open_claim_by_id(
+                        m.channel,
+                        open.id,
+                        now,
+                        "force_released",
+                    )?;
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
                     }
@@ -1888,6 +1915,12 @@ impl Engine {
                 client_request_id: req.client_request_id,
             },
         )?;
+        if posted.deduped
+            && (posted.message.origin != req.kind.origin()
+                || posted.message.reply_to != Some(req.target))
+        {
+            return Err(PostError::UnknownMessage);
+        }
         let runtime = self
             .rt
             .get(&(req.author, req.channel))
@@ -1897,7 +1930,7 @@ impl Engine {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(|m| Arc::from(m.chars().take(80).collect::<String>()));
-        let stance = Stance {
+        let mut stance = Stance {
             message: posted.message.id,
             channel: req.channel,
             kind: req.kind,
@@ -1906,43 +1939,60 @@ impl Engine {
             reason: Arc::from(reason),
             model,
             runtime,
+            claim_id: None,
             created_at: now,
         };
-        self.store
-            .insert_stance(&stance)
-            .map_err(|e| PostError::Store(e.to_string()))?;
         if req.kind == StanceKind::Refusal {
-            // Declining work you claimed frees the claim (STRM-340): the
-            // refusal is the logged decline, and the message is up for
-            // anyone else. Only the refuser's own claim is freed. The
-            // stance is inserted above, the release here: if that write
-            // fails or the process stops between them, a retry of the
-            // same chat_refuse dedupes (`posted.deduped`) and must still
-            // free the claim — but only the episode that predates the
-            // original refusal message, never a claim taken after it.
+            // Declining work you claimed frees that exact claim episode
+            // (STRM-340): stance insertion and claim release run in one
+            // workspace transaction, recording `claim_id` on the stance.
+            // A deduped retry only ever releases that recorded episode
+            // (never a newer reclaim, even in the same millisecond).
             let freed = if !posted.deduped {
-                self.store.close_open_claim_by(
-                    req.channel,
-                    req.target,
-                    req.author,
-                    now,
-                    "refused",
-                )?
+                let claim_id = self
+                    .store
+                    .open_claim(req.channel, req.target)?
+                    .filter(|open| open.agent == req.author)
+                    .map(|open| open.id);
+                stance.claim_id = claim_id;
+                self.store
+                    .record_stance_and_close_claim(&stance, claim_id, now)
+                    .map_err(|e| PostError::Store(e.to_string()))?
             } else {
-                match self.store.open_claim(req.channel, req.target)? {
-                    Some(open)
-                        if open.agent == req.author
-                            && open.claimed_at <= posted.message.sent_at =>
-                    {
-                        self.store.close_open_claim_by(
-                            req.channel,
-                            req.target,
-                            req.author,
-                            now,
-                            "refused",
-                        )?
+                match self.store.stance(posted.message.id)? {
+                    Some(existing) => match existing.claim_id {
+                        Some(cid) => {
+                            let still_same_episode = self
+                                .store
+                                .open_claim(req.channel, req.target)?
+                                .is_some_and(|open| open.id == cid && open.agent == req.author);
+                            if still_same_episode {
+                                self.store.close_open_claim_by_id(
+                                    req.channel,
+                                    cid,
+                                    now,
+                                    "refused",
+                                )?
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    },
+                    None => {
+                        let claim_id = self
+                            .store
+                            .open_claim(req.channel, req.target)?
+                            .filter(|open| {
+                                open.agent == req.author
+                                    && open.claimed_at <= posted.message.sent_at
+                            })
+                            .map(|open| open.id);
+                        stance.claim_id = claim_id;
+                        self.store
+                            .record_stance_and_close_claim(&stance, claim_id, now)
+                            .map_err(|e| PostError::Store(e.to_string()))?
                     }
-                    _ => false,
                 }
             };
             if freed {
@@ -1960,6 +2010,10 @@ impl Engine {
                 }));
                 self.publish_status(req.author, req.channel);
             }
+        } else {
+            self.store
+                .insert_stance(&stance)
+                .map_err(|e| PostError::Store(e.to_string()))?;
         }
         Ok(posted)
     }
@@ -2230,8 +2284,12 @@ impl Engine {
         project: &ProjectId,
         member: MemberId,
     ) -> rusqlite::Result<Vec<ChannelId>> {
+        let released_claims = self.store.release_member_claims(project, member, now)?;
         let channels = self.store.leave_project(project, member, now)?;
         let _ = crate::roster::roster_remove(self.conn(), project, member);
+        for (channel, message) in released_claims {
+            self.push_claim_event(channel, message, member, false);
+        }
         for ch in &channels {
             self.rt.remove(&(member, *ch));
         }

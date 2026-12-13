@@ -199,7 +199,8 @@ pub fn tools() -> Vec<Tool> {
             schema(
                 json!({"type": "object", "required": ["message_id"], "properties": {
                     "message_id": {"type": "integer", "description": "The message to claim or release (in this project)."},
-                    "remove": {"type": "boolean", "description": "Release your claim instead of claiming."}
+                    "remove": {"type": "boolean", "description": "Release your claim instead of claiming."},
+                    "claim_id": {"type": "integer", "description": "Optional claim episode id to require when releasing."}
                 }}),
             ),
         ),
@@ -291,7 +292,13 @@ fn scope_project(engine: &Engine, scope: Scope) -> Result<ProjectId, ToolError> 
 
 fn channel_arg(engine: &Engine, scope: Scope, args: &Value) -> Result<ChannelId, ToolError> {
     match args.get("channel").and_then(Value::as_str) {
-        None => Ok(scope.channel),
+        None => {
+            if engine.store().is_member(scope.channel, scope.agent)? {
+                Ok(scope.channel)
+            } else {
+                Err(ToolError("not_found: no such channel".into()))
+            }
+        }
         Some(name) => {
             let project = scope_project(engine, scope)?;
             let ch = engine
@@ -401,6 +408,7 @@ fn claim_view(engine: &Engine, claim: &Claim) -> Value {
         .map(|m| (m.handle, m.name))
         .unwrap_or_else(|| (Arc::from("previous-agent"), Arc::from("Previous agent")));
     json!({
+        "claim_id": claim.id,
         "message_id": claim.message,
         "handle": handle,
         "name": name,
@@ -494,6 +502,9 @@ pub fn call_tool(
 ) -> Result<Value, ToolError> {
     match name {
         "chat_context" => {
+            if !engine.store().is_member(scope.channel, scope.agent)? {
+                return Err(ToolError("not_found: no such channel".into()));
+            }
             let me = engine
                 .store()
                 .member(scope.agent)?
@@ -727,6 +738,7 @@ pub fn call_tool(
             let id = arg_u64(args, "message_id")
                 .ok_or_else(|| ToolError("message_id is required".into()))?;
             let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let claim_id = arg_u64(args, "claim_id").map(|v| v as i64);
             let project = scope_project(engine, scope)?;
             let in_scope = engine
                 .store()
@@ -737,7 +749,7 @@ pub fn call_tool(
                 return Err(PostError::UnknownMessage.into());
             }
             let message = MessageId(id as i64);
-            let outcome = engine.claim(now, scope.agent, message, !remove)?;
+            let outcome = engine.claim_episode(now, scope.agent, message, !remove, claim_id)?;
             let mine = outcome
                 .claim
                 .as_ref()

@@ -1856,12 +1856,46 @@ impl Store {
         }
         for ch in &channels {
             ws.execute(
+                "UPDATE claims SET state = 'released', released_at = ?3, release_reason = 'member_removed'
+                 WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'open'",
+                params![ch.0, member.0, now as i64],
+            )?;
+            ws.execute(
                 "DELETE FROM memberships WHERE channel_id = ?1 AND member_id = ?2",
                 params![ch.0, member.0],
             )?;
         }
         crate::roster::leave_project(&self.core, project, member, now)?;
         Ok(channels)
+    }
+
+    /// Releases every open claim `member` holds in `project`, returning
+    /// `(channel, message)` pairs so the caller can emit UI events.
+    pub fn release_member_claims(
+        &self,
+        project: &ProjectId,
+        member: MemberId,
+        now: Millis,
+    ) -> Result<Vec<(ChannelId, MessageId)>> {
+        let ws = self
+            .project_workspace(project)
+            .map_err(|_| cannot_inspect_project_storage(project))?;
+        let mut stmt = ws.prepare(
+            "SELECT channel_id, message_id FROM claims WHERE agent_id = ?1 AND state = 'open'",
+        )?;
+        let released: Vec<(ChannelId, MessageId)> = stmt
+            .query_map([member.0], |r| {
+                Ok((ChannelId(r.get(0)?), MessageId(r.get(1)?)))
+            })?
+            .collect::<Result<_>>()?;
+        if !released.is_empty() {
+            ws.execute(
+                "UPDATE claims SET state = 'released', released_at = ?2, release_reason = 'member_removed'
+                 WHERE agent_id = ?1 AND state = 'open'",
+                params![member.0, now as i64],
+            )?;
+        }
+        Ok(released)
     }
 
     /// Marks accepted turns interrupted and records a notice in their channel;
@@ -2111,9 +2145,9 @@ impl Store {
         open_claims(self.project_workspace(&project)?, channel)
     }
     /// Records `claim` as open, unless the message already has an open
-    /// claim or is not in `claim.channel`. Returns whether it was
-    /// inserted (STRM-340).
-    pub fn insert_claim(&self, claim: &Claim) -> Result<bool> {
+    /// claim or is not in `claim.channel`. Returns the new claim row id
+    /// (`0` if nothing was inserted, STRM-340).
+    pub fn insert_claim(&self, claim: &Claim) -> Result<i64> {
         let project = self
             .project_for_channel(claim.channel)
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -2161,6 +2195,48 @@ impl Store {
             now,
             reason,
         )
+    }
+    /// Closes the specific open claim episode `claim_id` with `reason`,
+    /// leaving any newer episode alone (STRM-340).
+    pub fn close_open_claim_by_id(
+        &self,
+        channel: ChannelId,
+        claim_id: i64,
+        now: Millis,
+        reason: &str,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        close_open_claim_by_id(
+            self.project_workspace(&project)?,
+            channel,
+            claim_id,
+            now,
+            reason,
+        )
+    }
+    /// Atomically records `stance` and, when `close_claim_id` is `Some`,
+    /// closes that exact claim episode as `"refused"` in one workspace
+    /// transaction (STRM-340).
+    pub fn record_stance_and_close_claim(
+        &mut self,
+        s: &Stance,
+        close_claim_id: Option<i64>,
+        now: Millis,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(s.channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let ws = self.project_workspace_mut(&project)?;
+        let tx = ws.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        insert_stance(&tx, s)?;
+        let freed = match close_claim_id {
+            Some(cid) => close_open_claim_by_id(&tx, s.channel, cid, now, "refused")?,
+            None => false,
+        };
+        tx.commit()?;
+        Ok(freed)
     }
     pub fn advance_read(
         &self,
@@ -2758,6 +2834,7 @@ CREATE TABLE claims (
 );
 CREATE UNIQUE INDEX claims_one_open ON claims (message_id) WHERE state = 'open';
 CREATE INDEX claims_by_channel ON claims (channel_id, state);
+ALTER TABLE stances ADD COLUMN claim_id INTEGER;
 "#,
 ];
 
@@ -4943,14 +5020,15 @@ pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
 
 // ---------- claims (STRM-340) ----------
 
-const CLAIM_COLS: &str = "channel_id, message_id, agent_id, claimed_at";
+const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at";
 
 fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
     Ok(Claim {
-        channel: ChannelId(r.get(0)?),
-        message: MessageId(r.get(1)?),
-        agent: MemberId(r.get(2)?),
-        claimed_at: r.get::<_, i64>(3)? as Millis,
+        id: r.get(0)?,
+        channel: ChannelId(r.get(1)?),
+        message: MessageId(r.get(2)?),
+        agent: MemberId(r.get(3)?),
+        claimed_at: r.get::<_, i64>(4)? as Millis,
     })
 }
 
@@ -4979,9 +5057,10 @@ pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
 
 /// Records a claim as open. The insert selects through `messages` and
 /// WHERE NOT EXISTS an open claim, so a message from another channel,
-/// or one already claimed, inserts nothing.
-pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<bool> {
-    Ok(c.execute(
+/// or one already claimed, inserts nothing. Returns the new row id, or
+/// `0` when nothing was inserted.
+pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
+    let changed = c.execute(
         "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state)
          SELECT channel_id, id, ?3, ?4, 'open' FROM messages
          WHERE id = ?1 AND channel_id = ?2
@@ -4992,7 +5071,12 @@ pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<bool> {
             claim.agent.0,
             claim.claimed_at as i64
         ],
-    )? == 1)
+    )?;
+    Ok(if changed == 1 {
+        c.last_insert_rowid()
+    } else {
+        0
+    })
 }
 
 /// Closes whoever's open claim is on the message, recording why.
@@ -5023,6 +5107,22 @@ pub fn close_open_claim_by(
         "UPDATE claims SET state = 'released', released_at = ?4, release_reason = ?5
          WHERE channel_id = ?1 AND message_id = ?2 AND agent_id = ?3 AND state = 'open'",
         params![channel.0, message.0, agent.0, now as i64, reason],
+    )? == 1)
+}
+
+/// Closes only the specific open claim row `claim_id` in `channel`,
+/// recording why.
+pub fn close_open_claim_by_id(
+    c: &Connection,
+    channel: ChannelId,
+    claim_id: i64,
+    now: Millis,
+    reason: &str,
+) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
+         WHERE id = ?1 AND channel_id = ?2 AND state = 'open'",
+        params![claim_id, channel.0, now as i64, reason],
     )? == 1)
 }
 
@@ -5376,8 +5476,7 @@ pub fn open_obligations(c: &Connection, batch: BatchId) -> Result<Vec<TriggerId>
 
 // ---------- stances ----------
 
-const STANCE_COLS: &str =
-    "message_id, channel_id, kind, member_id, target_id, reason, model, runtime, created_at";
+const STANCE_COLS: &str = "message_id, channel_id, kind, member_id, target_id, reason, model, runtime, claim_id, created_at";
 
 fn stance_from_row(r: &Row<'_>) -> Result<Stance> {
     Ok(Stance {
@@ -5389,7 +5488,8 @@ fn stance_from_row(r: &Row<'_>) -> Result<Stance> {
         reason: Arc::from(r.get::<_, String>(5)?),
         model: r.get::<_, Option<String>>(6)?.map(Arc::from),
         runtime: r.get::<_, Option<String>>(7)?.map(Arc::from),
-        created_at: r.get::<_, i64>(8)? as Millis,
+        claim_id: r.get(8)?,
+        created_at: r.get::<_, i64>(9)? as Millis,
     })
 }
 
@@ -5397,7 +5497,7 @@ fn stance_from_row(r: &Row<'_>) -> Result<Stance> {
 /// `chat_*` request-id dedup can hand back an existing message).
 pub fn insert_stance(c: &Connection, s: &Stance) -> Result<()> {
     c.execute(
-        &format!("INSERT OR IGNORE INTO stances ({STANCE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        &format!("INSERT OR IGNORE INTO stances ({STANCE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
         params![
             s.message.0,
             s.channel.0,
@@ -5407,6 +5507,7 @@ pub fn insert_stance(c: &Connection, s: &Stance) -> Result<()> {
             &*s.reason,
             s.model.as_deref(),
             s.runtime.as_deref(),
+            s.claim_id,
             s.created_at as i64
         ],
     )?;
@@ -6397,6 +6498,7 @@ mod tests {
             reason: Arc::from("no"),
             model: Some(Arc::from("m")),
             runtime: None,
+            claim_id: None,
             created_at: 1001,
         };
         s.insert_stance(&st).unwrap();
