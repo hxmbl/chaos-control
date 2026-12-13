@@ -174,6 +174,14 @@ type EngineFn = Box<dyn FnOnce(&mut Engine, Millis) + Send>;
 
 enum Cmd {
     Engine(EngineFn),
+    /// An HTTP MCP tool call: carries the session's `Scope` so the actor
+    /// rejects calls from retired or superseded session epochs.
+    McpTool {
+        scope: Scope,
+        name: String,
+        args: Value,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     AddAgent {
         spec: AgentSpec,
         channel: ChannelId,
@@ -1172,11 +1180,13 @@ impl Core {
             let tx = caller_tx.clone();
             Box::pin(async move {
                 let (reply, wait) = oneshot::channel();
-                let f: EngineFn = Box::new(move |engine, now| {
-                    let r = mcp::call_tool(engine, now, scope, &name, &args).map_err(|e| e.0);
-                    let _ = reply.send(r);
-                });
-                tx.send(Cmd::Engine(f)).map_err(|_| GONE.to_string())?;
+                tx.send(Cmd::McpTool {
+                    scope,
+                    name,
+                    args,
+                    reply,
+                })
+                .map_err(|_| GONE.to_string())?;
                 wait.await.map_err(|_| GONE.to_string())?
             })
         });
@@ -1762,6 +1772,27 @@ impl Core {
     /// The channel's pinned messages, newest pin first.
     pub async fn pins(&self, channel: ChannelId) -> Result<Vec<MessageId>, String> {
         self.with_engine(move |e, _| e.store().pins(channel))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Claims (`claim` true) or releases a message's claim for `member`
+    /// (STRM-340). Idempotent against the current holder, and never a
+    /// wake (see [`Engine::claim`]). A human member force-releases.
+    pub async fn claim(
+        &self,
+        member: MemberId,
+        message: MessageId,
+        claim: bool,
+    ) -> Result<crate::engine::ClaimOutcome, PostError> {
+        self.with_engine(move |e, now| e.claim(now, member, message, claim))
+            .await
+            .map_err(PostError::Store)?
+    }
+
+    /// The channel's open claims, oldest first (STRM-340).
+    pub async fn open_claims(&self, channel: ChannelId) -> Result<Vec<Claim>, String> {
+        self.with_engine(move |e, _| e.store().open_claims(channel))
             .await?
             .map_err(|e| e.to_string())
     }
@@ -2671,6 +2702,28 @@ impl Actor {
                 f(&mut self.engine, now);
                 // The command may have woken an agent or a chat membership.
                 self.recheck_blocked_dispatches();
+            }
+            Cmd::McpTool {
+                scope,
+                name,
+                args,
+                reply,
+            } => {
+                let r = if scope.epoch != 0
+                    && self
+                        .slots
+                        .get(&(scope.agent, scope.channel))
+                        .map(|s| s.epoch)
+                        != Some(scope.epoch)
+                {
+                    Err("session closed".to_string())
+                } else {
+                    let out =
+                        mcp::call_tool(&mut self.engine, now, scope, &name, &args).map_err(|e| e.0);
+                    self.recheck_blocked_dispatches();
+                    out
+                };
+                let _ = reply.send(r);
             }
             Cmd::AddAgent {
                 spec,

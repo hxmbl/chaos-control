@@ -42,6 +42,10 @@ use crate::{
 
 pub type Result<T> = rusqlite::Result<T>;
 
+/// What leaving a project changed: the channels the member left, and
+/// the claim episodes the leave actually released.
+pub type LeftProject = (Vec<ChannelId>, Vec<(ChannelId, MessageId)>);
+
 /// A message about to be inserted.
 pub struct NewMessage<'a> {
     pub channel: ChannelId,
@@ -1833,20 +1837,27 @@ impl Store {
         set_project_setting_db(ws, project, key, value, now)
     }
 
+    /// Takes `member` out of `project`: agent database prerequisites
+    /// first, then one workspace transaction that releases exactly the
+    /// claims it found and deletes the memberships. Returns the channels
+    /// left and the claim episodes this call actually released, so the
+    /// caller can emit events only for real changes.
     pub fn leave_project(
         &mut self,
         project: &ProjectId,
         member: MemberId,
         now: Millis,
-    ) -> Result<Vec<ChannelId>> {
-        let ws = self
-            .project_workspace(project)
-            .map_err(|_| cannot_inspect_project_storage(project))?;
-        // find channels member is in
-        let mut stmt = ws.prepare("SELECT channel_id FROM memberships WHERE member_id = ?1")?;
-        let channels: Vec<ChannelId> = stmt
-            .query_map([member.0], |r| Ok(ChannelId(r.get(0)?)))?
-            .collect::<Result<_>>()?;
+    ) -> Result<LeftProject> {
+        let channels: Vec<ChannelId> = {
+            let ws = self
+                .project_workspace(project)
+                .map_err(|_| cannot_inspect_project_storage(project))?;
+            let mut stmt = ws.prepare("SELECT channel_id FROM memberships WHERE member_id = ?1")?;
+            stmt.query_map([member.0], |r| Ok(ChannelId(r.get(0)?)))?
+                .collect::<Result<_>>()?
+        };
+        // If these fail the member stays in the project, so claims must
+        // not have been touched yet.
         let ag = self
             .project_agents(project)
             .map_err(|_| cannot_inspect_project_storage(project))?;
@@ -1854,14 +1865,52 @@ impl Store {
             ag.execute("UPDATE obligations SET state = 'unmet', resolved_kind = 'member_removed' WHERE agent_id = ?1 AND channel_id = ?2 AND state = 'open'", params![member.0, ch.0])?;
             ag.execute("UPDATE batches SET state = 'failed', outcome = 'member removed', settled_at = ?3 WHERE agent_id = ?1 AND channel_id = ?2 AND state IN ('pending', 'dispatched', 'accepted')", params![member.0, ch.0, now as i64])?;
         }
-        for ch in &channels {
-            ws.execute(
-                "DELETE FROM memberships WHERE channel_id = ?1 AND member_id = ?2",
-                params![ch.0, member.0],
-            )?;
-        }
+        // The core grant is the last prerequisite, so a failure here
+        // leaves the member and every claim untouched. Deleting it is
+        // compensated if the workspace transaction then fails: the
+        // member must not lose the grant without also leaving the
+        // channels.
+        let grant = crate::roster::project_grant(&self.core, project, member)?;
         crate::roster::leave_project(&self.core, project, member, now)?;
-        Ok(channels)
+
+        let workspace: Result<LeftProject> = (|| {
+            let ws = self
+                .project_workspace_mut(project)
+                .map_err(|_| cannot_inspect_project_storage(project))?;
+            let tx = ws.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let channels: Vec<ChannelId> = {
+                let mut stmt =
+                    tx.prepare("SELECT channel_id FROM memberships WHERE member_id = ?1")?;
+                stmt.query_map([member.0], |r| Ok(ChannelId(r.get(0)?)))?
+                    .collect::<Result<_>>()?
+            };
+            let mut released = Vec::new();
+            for ch in &channels {
+                {
+                    let mut stmt = tx.prepare(
+                        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = 'member_removed'
+                         WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'open'
+                         RETURNING channel_id, message_id",
+                    )?;
+                    let rows = stmt.query_map(params![ch.0, member.0, now as i64], |r| {
+                        Ok((ChannelId(r.get(0)?), MessageId(r.get(1)?)))
+                    })?;
+                    for row in rows {
+                        released.push(row?);
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM memberships WHERE channel_id = ?1 AND member_id = ?2",
+                    params![ch.0, member.0],
+                )?;
+            }
+            tx.commit()?;
+            Ok((channels, released))
+        })();
+        if let (Err(_), Some(joined_at)) = (&workspace, grant) {
+            let _ = crate::roster::restore_grant(&self.core, project, member, joined_at);
+        }
+        workspace
     }
 
     /// Marks accepted turns interrupted and records a notice in their channel;
@@ -2094,6 +2143,115 @@ impl Store {
             return Ok(Vec::new());
         };
         pins(self.project_workspace(&project)?, channel)
+    }
+    /// The open claim on `message` in `channel`, if anyone holds it
+    /// (STRM-340).
+    pub fn open_claim(&self, channel: ChannelId, message: MessageId) -> Result<Option<Claim>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        open_claim(self.project_workspace(&project)?, channel, message)
+    }
+    /// Every open claim in `channel`, oldest first (STRM-340).
+    pub fn open_claims(&self, channel: ChannelId) -> Result<Vec<Claim>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(Vec::new());
+        };
+        open_claims(self.project_workspace(&project)?, channel)
+    }
+    /// Records `claim` as open, unless the message already has an open
+    /// claim or is not in `claim.channel`. Returns the new claim row id
+    /// (`0` if nothing was inserted, STRM-340).
+    pub fn insert_claim(&self, claim: &Claim) -> Result<i64> {
+        let project = self
+            .project_for_channel(claim.channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        insert_claim(self.project_workspace(&project)?, claim)
+    }
+    /// Closes the open claim on `message` with `reason`, whoever holds
+    /// it. Returns whether a claim was open (STRM-340).
+    pub fn close_open_claim(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+        now: Millis,
+        reason: &str,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        close_open_claim(
+            self.project_workspace(&project)?,
+            channel,
+            message,
+            now,
+            reason,
+        )
+    }
+    /// Closes `agent`'s open claim on `message` with `reason`, leaving
+    /// anyone else's claim alone. Returns whether it was theirs and open
+    /// (STRM-340).
+    pub fn close_open_claim_by(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+        agent: MemberId,
+        now: Millis,
+        reason: &str,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        close_open_claim_by(
+            self.project_workspace(&project)?,
+            channel,
+            message,
+            agent,
+            now,
+            reason,
+        )
+    }
+    /// Closes the specific open claim episode `claim_id` with `reason`,
+    /// leaving any newer episode alone (STRM-340).
+    pub fn close_open_claim_by_id(
+        &self,
+        channel: ChannelId,
+        claim_id: i64,
+        now: Millis,
+        reason: &str,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        close_open_claim_by_id(
+            self.project_workspace(&project)?,
+            channel,
+            claim_id,
+            now,
+            reason,
+        )
+    }
+    /// Atomically records `stance` and, when `close_claim_id` is `Some`,
+    /// closes that exact claim episode as `"refused"` in one workspace
+    /// transaction (STRM-340).
+    pub fn record_stance_and_close_claim(
+        &mut self,
+        s: &Stance,
+        close_claim_id: Option<i64>,
+        now: Millis,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(s.channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let ws = self.project_workspace_mut(&project)?;
+        let tx = ws.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        insert_stance(&tx, s)?;
+        let freed = match close_claim_id {
+            Some(cid) => close_open_claim_by_id(&tx, s.channel, cid, now, "refused")?,
+            None => false,
+        };
+        tx.commit()?;
+        Ok(freed)
     }
     pub fn advance_read(
         &self,
@@ -2671,6 +2829,27 @@ CREATE TABLE message_pins (
     pinned_at   INTEGER NOT NULL
 );
 CREATE INDEX message_pins_by_channel ON message_pins (channel_id, pinned_at);
+"#,
+    // Task claims (STRM-340). A claim records that an agent is taking the
+    // work in a message: one open claim per message (partial unique
+    // index), recording the channel so open claims list without a join,
+    // and who claimed it when. Closed episodes stay as history with why
+    // they closed (released, timed out, refused, force-released by a
+    // human). Like pins and stances, claiming never wakes anyone.
+    r#"
+CREATE TABLE claims (
+    id             INTEGER PRIMARY KEY,
+    channel_id     INTEGER NOT NULL REFERENCES channels(id),
+    message_id     INTEGER NOT NULL REFERENCES messages(id),
+    agent_id       INTEGER NOT NULL,
+    claimed_at     INTEGER NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN ('open', 'released')),
+    released_at    INTEGER,
+    release_reason TEXT
+);
+CREATE UNIQUE INDEX claims_one_open ON claims (message_id) WHERE state = 'open';
+CREATE INDEX claims_by_channel ON claims (channel_id, state);
+ALTER TABLE stances ADD COLUMN claim_id INTEGER;
 "#,
 ];
 
@@ -4854,6 +5033,114 @@ pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
         .collect()
 }
 
+// ---------- claims (STRM-340) ----------
+
+const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at";
+
+fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
+    Ok(Claim {
+        id: r.get(0)?,
+        channel: ChannelId(r.get(1)?),
+        message: MessageId(r.get(2)?),
+        agent: MemberId(r.get(3)?),
+        claimed_at: r.get::<_, i64>(4)? as Millis,
+    })
+}
+
+/// The open claim on a message, if anyone holds it.
+pub fn open_claim(c: &Connection, channel: ChannelId, message: MessageId) -> Result<Option<Claim>> {
+    c.query_row(
+        &format!(
+            "SELECT {CLAIM_COLS} FROM claims
+             WHERE channel_id = ?1 AND message_id = ?2 AND state = 'open'"
+        ),
+        params![channel.0, message.0],
+        claim_from_row,
+    )
+    .optional()
+}
+
+/// Every open claim in a channel, oldest first.
+pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {CLAIM_COLS} FROM claims
+         WHERE channel_id = ?1 AND state = 'open'
+         ORDER BY claimed_at, message_id"
+    ))?;
+    stmt.query_map([channel.0], claim_from_row)?.collect()
+}
+
+/// Records a claim as open. The insert selects through `messages` and
+/// WHERE NOT EXISTS an open claim, so a message from another channel,
+/// or one already claimed, inserts nothing. Returns the new row id, or
+/// `0` when nothing was inserted.
+pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
+    let changed = c.execute(
+        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state)
+         SELECT channel_id, id, ?3, ?4, 'open' FROM messages
+         WHERE id = ?1 AND channel_id = ?2
+           AND NOT EXISTS (SELECT 1 FROM claims WHERE message_id = ?1 AND state = 'open')",
+        params![
+            claim.message.0,
+            claim.channel.0,
+            claim.agent.0,
+            claim.claimed_at as i64
+        ],
+    )?;
+    Ok(if changed == 1 {
+        c.last_insert_rowid()
+    } else {
+        0
+    })
+}
+
+/// Closes whoever's open claim is on the message, recording why.
+pub fn close_open_claim(
+    c: &Connection,
+    channel: ChannelId,
+    message: MessageId,
+    now: Millis,
+    reason: &str,
+) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
+         WHERE channel_id = ?1 AND message_id = ?2 AND state = 'open'",
+        params![channel.0, message.0, now as i64, reason],
+    )? == 1)
+}
+
+/// Closes only `agent`'s open claim on the message, recording why.
+pub fn close_open_claim_by(
+    c: &Connection,
+    channel: ChannelId,
+    message: MessageId,
+    agent: MemberId,
+    now: Millis,
+    reason: &str,
+) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE claims SET state = 'released', released_at = ?4, release_reason = ?5
+         WHERE channel_id = ?1 AND message_id = ?2 AND agent_id = ?3 AND state = 'open'",
+        params![channel.0, message.0, agent.0, now as i64, reason],
+    )? == 1)
+}
+
+/// Closes only the specific open claim row `claim_id` in `channel`,
+/// recording why.
+pub fn close_open_claim_by_id(
+    c: &Connection,
+    channel: ChannelId,
+    claim_id: i64,
+    now: Millis,
+    reason: &str,
+) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
+         WHERE id = ?1 AND channel_id = ?2 AND state = 'open'",
+        params![claim_id, channel.0, now as i64, reason],
+    )? == 1)
+}
+
 // ---------- cursors ----------
 
 pub fn cursor(c: &Connection, agent: MemberId, channel: ChannelId) -> Result<Cursor> {
@@ -5204,8 +5491,7 @@ pub fn open_obligations(c: &Connection, batch: BatchId) -> Result<Vec<TriggerId>
 
 // ---------- stances ----------
 
-const STANCE_COLS: &str =
-    "message_id, channel_id, kind, member_id, target_id, reason, model, runtime, created_at";
+const STANCE_COLS: &str = "message_id, channel_id, kind, member_id, target_id, reason, model, runtime, claim_id, created_at";
 
 fn stance_from_row(r: &Row<'_>) -> Result<Stance> {
     Ok(Stance {
@@ -5217,7 +5503,8 @@ fn stance_from_row(r: &Row<'_>) -> Result<Stance> {
         reason: Arc::from(r.get::<_, String>(5)?),
         model: r.get::<_, Option<String>>(6)?.map(Arc::from),
         runtime: r.get::<_, Option<String>>(7)?.map(Arc::from),
-        created_at: r.get::<_, i64>(8)? as Millis,
+        claim_id: r.get(8)?,
+        created_at: r.get::<_, i64>(9)? as Millis,
     })
 }
 
@@ -5225,7 +5512,7 @@ fn stance_from_row(r: &Row<'_>) -> Result<Stance> {
 /// `chat_*` request-id dedup can hand back an existing message).
 pub fn insert_stance(c: &Connection, s: &Stance) -> Result<()> {
     c.execute(
-        &format!("INSERT OR IGNORE INTO stances ({STANCE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        &format!("INSERT OR IGNORE INTO stances ({STANCE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
         params![
             s.message.0,
             s.channel.0,
@@ -5235,6 +5522,7 @@ pub fn insert_stance(c: &Connection, s: &Stance) -> Result<()> {
             &*s.reason,
             s.model.as_deref(),
             s.runtime.as_deref(),
+            s.claim_id,
             s.created_at as i64
         ],
     )?;
@@ -5605,6 +5893,57 @@ mod tests {
         assert!(s.remove_nickname(bot.id, "cODY").unwrap());
         assert!(!s.remove_nickname(bot.id, "cody").unwrap());
         assert!(s.nicknames_of(bot.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn leave_project_restores_the_grant_when_workspace_removal_fails() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cc-store-leave-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir).unwrap();
+        let p = pid(P1);
+        s.ensure_project(&p, "Starpoint", None, 0).unwrap();
+        let ch = s.ensure_channel(&p, "main", 0).unwrap();
+        let bot = s
+            .ensure_member(MemberKind::Agent, "claude", "Claude")
+            .unwrap();
+        s.join_project(&p, bot.id, 0).unwrap();
+        s.join(ch.id, &bot, 20, 0).unwrap();
+        assert!(s.is_project_member(&p, bot.id).unwrap());
+
+        // Another connection holds the project workspace write lock.
+        let mut other = Store::open(&dir).unwrap();
+        other
+            .project_workspace_mut(&p)
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        let err = s
+            .leave_project(&p, bot.id, 30)
+            .expect_err("leaving must fail while the workspace is locked");
+        assert!(
+            matches!(err, rusqlite::Error::SqliteFailure(..)),
+            "error was: {err}"
+        );
+        assert!(
+            s.is_project_member(&p, bot.id).unwrap(),
+            "a failed removal must not drop the core grant"
+        );
+        assert_eq!(s.members_of(ch.id).unwrap().len(), 1);
+
+        other
+            .project_workspace_mut(&p)
+            .unwrap()
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        s.leave_project(&p, bot.id, 31).unwrap();
+        assert!(!s.is_project_member(&p, bot.id).unwrap());
+        drop(s);
+        drop(other);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6225,6 +6564,7 @@ mod tests {
             reason: Arc::from("no"),
             model: Some(Arc::from("m")),
             runtime: None,
+            claim_id: None,
             created_at: 1001,
         };
         s.insert_stance(&st).unwrap();

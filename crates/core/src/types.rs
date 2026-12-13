@@ -388,6 +388,19 @@ pub struct Receipt {
     pub read_at: Millis,
 }
 
+/// An open claim on a message (STRM-340): the claimant is taking that
+/// piece of work, one owner at a time. Closed episodes (released by the
+/// claimant, timed out, freed by a refusal, or force-released by a
+/// human) stay in the store as history; this type is the open one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub id: i64,
+    pub channel: ChannelId,
+    pub message: MessageId,
+    pub agent: MemberId,
+    pub claimed_at: Millis,
+}
+
 /// A peer's position on a message: no, or disagreement. Humans and agents
 /// alike can take one; nobody overrules it (there is no single decider).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -441,6 +454,10 @@ pub struct Stance {
     /// What the agent runtime called itself in the handshake, e.g.
     /// "claude-agent-acp" (recorded by core, not by the agent).
     pub runtime: Option<Arc<str>>,
+    /// The claim episode this stance freed (refusals only, STRM-340),
+    /// so a deduped retry can recover an interrupted release without
+    /// ever closing a later claim on the same message.
+    pub claim_id: Option<i64>,
     pub created_at: Millis,
 }
 

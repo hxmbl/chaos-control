@@ -102,6 +102,14 @@ pub enum CoreEvent {
         member: MemberId,
         pinned: bool,
     },
+    /// A message was claimed (`claimed`) or its claim released (STRM-340).
+    /// Like a pin it never wakes or notifies anyone.
+    Claim {
+        channel: ChannelId,
+        message: MessageId,
+        member: MemberId,
+        claimed: bool,
+    },
     Agent(AgentStatus),
     /// A member's read receipt moved forward.
     Read(Receipt),
@@ -335,6 +343,29 @@ pub struct Engine {
     /// instruction is not proof of compliance, so this is never persisted as
     /// a claim that the agent actually read the conversation.
     refresh: HashMap<(MemberId, ChannelId), ContextRefresh>,
+}
+
+/// How long a claim may sit untouched before the next claim request
+/// releases it as timed out (STRM-340). Expiry is lazy — evaluated when
+/// a claim is placed, not by a timer — so a stalled claim can never
+/// block the message forever, but nothing happens in the background.
+pub const CLAIM_TTL_MS: Millis = 2 * 60 * 60 * 1000;
+
+/// What [`Engine::claim`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimOutcome {
+    /// Whether the open claim changed (placed, released, force-released,
+    /// or timed out and replaced). Repeating the holder's own claim, or
+    /// claiming/releasing against someone else's live claim as an agent,
+    /// changes nothing.
+    pub changed: bool,
+    /// The open claim after the call, if any: the caller's own on a
+    /// successful claim, the current holder's when `changed` is false
+    /// against a live claim.
+    pub claim: Option<Claim>,
+    /// The previous holder's claim had passed [`CLAIM_TTL_MS`] and was
+    /// released as timed out to make room for this one.
+    pub timed_out_previous: bool,
 }
 
 /// What [`Engine::react`] did.
@@ -1379,6 +1410,190 @@ impl Engine {
         Ok(changed)
     }
 
+    /// Claims (`claim` true) or releases (`claim` false) `message` for
+    /// `member` (STRM-340): an agent picking up work on its own. One open
+    /// claim per message. Claiming again as the current holder changes
+    /// nothing; claiming someone else's live claim changes nothing and
+    /// reports the current holder. A claim older than [`CLAIM_TTL_MS`]
+    /// is released as timed out when the next claim arrives (lazy
+    /// expiry). Releasing is the holder's own act, or a human's
+    /// force-release. Never wakes or notifies anyone, and never answers
+    /// a reply obligation: the claimant still owes the report back.
+    pub fn claim(
+        &mut self,
+        now: Millis,
+        member: MemberId,
+        message: MessageId,
+        claim: bool,
+    ) -> Result<ClaimOutcome, PostError> {
+        self.claim_episode(now, member, message, claim, None)
+    }
+
+    /// Like [`Engine::claim`], optionally requiring a release to match
+    /// `expected_claim` (so a delayed retry cannot close a later
+    /// episode, STRM-340).
+    pub fn claim_episode(
+        &mut self,
+        now: Millis,
+        member: MemberId,
+        message: MessageId,
+        claim: bool,
+        expected_claim: Option<i64>,
+    ) -> Result<ClaimOutcome, PostError> {
+        let m = self
+            .store
+            .message(message)?
+            .ok_or(PostError::UnknownMessage)?;
+        if !self.store.is_member(m.channel, member)? {
+            return Err(PostError::UnknownMessage);
+        }
+        let open = self.store.open_claim(m.channel, message)?;
+        if claim {
+            match &open {
+                Some(open) if open.agent == member => {
+                    return Ok(ClaimOutcome {
+                        changed: false,
+                        claim: Some(open.clone()),
+                        timed_out_previous: false,
+                    });
+                }
+                Some(open) if now.saturating_sub(open.claimed_at) <= CLAIM_TTL_MS => {
+                    return Ok(ClaimOutcome {
+                        changed: false,
+                        claim: Some(open.clone()),
+                        timed_out_previous: false,
+                    });
+                }
+                _ => {}
+            }
+            let timed_out_previous = match &open {
+                Some(previous) => {
+                    // Close the episode we actually read, not whoever is
+                    // open now: another Core instance sharing the same
+                    // workspace may have replaced it already.
+                    let closed = self.store.close_open_claim_by_id(
+                        m.channel,
+                        previous.id,
+                        now,
+                        "timeout",
+                    )?;
+                    if !closed {
+                        return Ok(ClaimOutcome {
+                            changed: false,
+                            claim: self.store.open_claim(m.channel, message)?,
+                            timed_out_previous: false,
+                        });
+                    }
+                    self.push_claim_event(m.channel, message, previous.agent, false);
+                    true
+                }
+                None => false,
+            };
+            let mut mine = Claim {
+                id: 0,
+                channel: m.channel,
+                message,
+                agent: member,
+                claimed_at: now,
+            };
+            let inserted_id = self.store.insert_claim(&mine)?;
+            if inserted_id != 0 {
+                mine.id = inserted_id;
+                self.effects.push(Effect::Event(Box::new(CoreEvent::Claim {
+                    channel: m.channel,
+                    message,
+                    member,
+                    claimed: true,
+                })));
+                Ok(ClaimOutcome {
+                    changed: true,
+                    claim: Some(mine),
+                    timed_out_previous,
+                })
+            } else {
+                // An open claim appeared between the read and the insert;
+                // report whoever holds it now.
+                Ok(ClaimOutcome {
+                    changed: false,
+                    claim: self.store.open_claim(m.channel, message)?,
+                    timed_out_previous,
+                })
+            }
+        } else {
+            match &open {
+                None => Ok(ClaimOutcome {
+                    changed: false,
+                    claim: None,
+                    timed_out_previous: false,
+                }),
+                Some(open) if expected_claim.is_some_and(|cid| open.id != cid) => {
+                    Ok(ClaimOutcome {
+                        changed: false,
+                        claim: Some(open.clone()),
+                        timed_out_previous: false,
+                    })
+                }
+                Some(open) if open.agent == member => {
+                    let changed = self
+                        .store
+                        .close_open_claim_by_id(m.channel, open.id, now, "released")?;
+                    if changed {
+                        self.push_claim_event(m.channel, message, member, false);
+                    }
+                    Ok(ClaimOutcome {
+                        changed,
+                        claim: None,
+                        timed_out_previous: false,
+                    })
+                }
+                Some(open) => {
+                    // Only a human (the CEO) may take a claim away from
+                    // its holder; agents coordinate in the open instead.
+                    let is_human = self
+                        .store
+                        .member(member)?
+                        .is_some_and(|mm| mm.kind == MemberKind::Human);
+                    if !is_human {
+                        return Ok(ClaimOutcome {
+                            changed: false,
+                            claim: Some(open.clone()),
+                            timed_out_previous: false,
+                        });
+                    }
+                    let changed = self.store.close_open_claim_by_id(
+                        m.channel,
+                        open.id,
+                        now,
+                        "force_released",
+                    )?;
+                    if changed {
+                        self.push_claim_event(m.channel, message, member, false);
+                    }
+                    Ok(ClaimOutcome {
+                        changed,
+                        claim: None,
+                        timed_out_previous: false,
+                    })
+                }
+            }
+        }
+    }
+
+    fn push_claim_event(
+        &mut self,
+        channel: ChannelId,
+        message: MessageId,
+        member: MemberId,
+        claimed: bool,
+    ) {
+        self.effects.push(Effect::Event(Box::new(CoreEvent::Claim {
+            channel,
+            message,
+            member,
+            claimed,
+        })));
+    }
+
     /// Which reactions answer a ping for `agent` in `channel`: the agent's own
     /// list (`agents.json`), else a roster model member's own list (stored on
     /// `model_members`), else the channel's project setting, else the default
@@ -1714,6 +1929,12 @@ impl Engine {
                 client_request_id: req.client_request_id,
             },
         )?;
+        if posted.deduped
+            && (posted.message.origin != req.kind.origin()
+                || posted.message.reply_to != Some(req.target))
+        {
+            return Err(PostError::UnknownMessage);
+        }
         let runtime = self
             .rt
             .get(&(req.author, req.channel))
@@ -1723,7 +1944,7 @@ impl Engine {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(|m| Arc::from(m.chars().take(80).collect::<String>()));
-        let stance = Stance {
+        let mut stance = Stance {
             message: posted.message.id,
             channel: req.channel,
             kind: req.kind,
@@ -1732,12 +1953,67 @@ impl Engine {
             reason: Arc::from(reason),
             model,
             runtime,
+            claim_id: None,
             created_at: now,
         };
-        self.store
-            .insert_stance(&stance)
-            .map_err(|e| PostError::Store(e.to_string()))?;
-        if req.kind == StanceKind::Refusal && !posted.deduped {
+        if req.kind == StanceKind::Refusal {
+            // Declining work you claimed frees that exact claim episode
+            // (STRM-340): stance insertion and claim release run in one
+            // workspace transaction, recording `claim_id` on the stance.
+            // A deduped retry only ever releases that recorded episode
+            // (never a newer reclaim, even in the same millisecond).
+            let freed = if !posted.deduped {
+                let claim_id = self
+                    .store
+                    .open_claim(req.channel, req.target)?
+                    .filter(|open| open.agent == req.author)
+                    .map(|open| open.id);
+                stance.claim_id = claim_id;
+                self.store
+                    .record_stance_and_close_claim(&stance, claim_id, now)
+                    .map_err(|e| PostError::Store(e.to_string()))?
+            } else {
+                match self.store.stance(posted.message.id)? {
+                    Some(existing) => match existing.claim_id {
+                        Some(cid) => {
+                            let still_same_episode = self
+                                .store
+                                .open_claim(req.channel, req.target)?
+                                .is_some_and(|open| open.id == cid && open.agent == req.author);
+                            if still_same_episode {
+                                self.store.close_open_claim_by_id(
+                                    req.channel,
+                                    cid,
+                                    now,
+                                    "refused",
+                                )?
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    },
+                    None => {
+                        // The refusal message exists but its stance
+                        // transaction never committed, so there is no
+                        // durable record of the episode it saw.
+                        // Timestamps cannot distinguish a same-ms
+                        // reclaim, so never free a claim on this retry:
+                        // leaving a stale claim is recoverable by the
+                        // claimant, closing a newer episode is not.
+                        self.store
+                            .insert_stance(&stance)
+                            .map_err(|e| PostError::Store(e.to_string()))?;
+                        false
+                    }
+                }
+            };
+            if freed {
+                self.push_claim_event(req.channel, req.target, req.author, false);
+            }
+            if posted.deduped {
+                return Ok(posted);
+            }
             let target_seq = self.store.message(req.target)?.map(|m| m.seq);
             // Agents only (humans have no runtime state or presence).
             if let Some(rt) = self.rt.get_mut(&(req.author, req.channel)) {
@@ -1747,6 +2023,10 @@ impl Engine {
                 }));
                 self.publish_status(req.author, req.channel);
             }
+        } else {
+            self.store
+                .insert_stance(&stance)
+                .map_err(|e| PostError::Store(e.to_string()))?;
         }
         Ok(posted)
     }
@@ -2017,7 +2297,12 @@ impl Engine {
         project: &ProjectId,
         member: MemberId,
     ) -> rusqlite::Result<Vec<ChannelId>> {
-        let channels = self.store.leave_project(project, member, now)?;
+        let (channels, released_claims) = self.store.leave_project(project, member, now)?;
+        // The workspace changes are committed: report the releases they
+        // actually made before any later cleanup.
+        for (channel, message) in released_claims {
+            self.push_claim_event(channel, message, member, false);
+        }
         let _ = crate::roster::roster_remove(self.conn(), project, member);
         for ch in &channels {
             self.rt.remove(&(member, *ch));

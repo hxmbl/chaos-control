@@ -190,6 +190,36 @@ pub fn mark_seeded(c: &Connection, project: &ProjectId, now: Millis) -> Result<b
     )? == 1)
 }
 
+/// The recorded project grant for `member`, if any: the `joined_at`
+/// value [`leave_project`] deletes, so a failed later step can restore
+/// it exactly.
+pub fn project_grant(
+    c: &Connection,
+    project: &ProjectId,
+    member: MemberId,
+) -> Result<Option<Millis>> {
+    c.query_row(
+        "SELECT joined_at FROM project_members WHERE project_id = ?1 AND member_id = ?2",
+        params![project.as_str(), member.0],
+        |r| r.get::<_, i64>(0).map(|v| v as Millis),
+    )
+    .optional()
+}
+
+/// Restores a grant read by [`project_grant`] after [`leave_project`]
+/// removed it and a later step failed. Leaves an existing grant alone.
+pub fn restore_grant(
+    c: &Connection,
+    project: &ProjectId,
+    member: MemberId,
+    joined_at: Millis,
+) -> Result<bool> {
+    Ok(c.execute(
+        "INSERT OR IGNORE INTO project_members (project_id, member_id, joined_at) VALUES (?1, ?2, ?3)",
+        params![project.as_str(), member.0, joined_at as i64],
+    )? == 1)
+}
+
 /// Takes `member` out of `project`: core grant removed here; workspace/agents
 /// cleanup must be done via `Store::leave_project` in split layout.
 /// This legacy signature is kept for compatibility but only removes core grant.
