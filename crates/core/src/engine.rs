@@ -2086,13 +2086,17 @@ impl Engine {
     /// The member's canonical model key via the shared harness
     /// grouping (`anthropic/claude-opus-5.5` on fx and
     /// `claude-opus-5-5` on Claude Code are one model); `None` when
-    /// the member has no model row (humans, legacy harness agents).
+    /// the member has no model row (humans, legacy harness agents) or
+    /// runs its harness's default model — a default names no model
+    /// (the grouping key `default@<harness>` is not one), so it can
+    /// never satisfy model diversity at the gate (STRM-342).
     fn model_key(&self, member: MemberId) -> Result<Option<Arc<str>>, PostError> {
         let mm = crate::roster::model_member(self.conn(), member)
             .map_err(|e| PostError::Store(e.to_string()))?;
-        Ok(mm.map(|mm| {
-            let info = crate::harness::ModelInfo::new(mm.model.as_deref(), mm.model_name.as_ref());
-            Arc::from(crate::harness::model_key(&mm.harness, &info))
+        Ok(mm.and_then(|mm| {
+            let id = mm.model.as_deref()?;
+            let info = crate::harness::ModelInfo::new(Some(id), mm.model_name.as_ref());
+            Some(Arc::from(crate::harness::model_key(&mm.harness, &info)))
         }))
     }
 

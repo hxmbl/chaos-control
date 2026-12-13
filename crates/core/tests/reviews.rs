@@ -378,3 +378,60 @@ async fn approval_does_not_carry_into_a_reclaimed_episode() {
         .unwrap();
     assert!(done.completed);
 }
+
+/// A reviewer on its harness's default model has no identified model:
+/// its approval is recorded but must not count toward the gate — the
+/// synthetic `default@<harness>` grouping key does not name a model,
+/// and the default could be the claimant's very model (STRM-342).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_model_reviewer_approval_does_not_count() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    // No model id: this member runs the fx harness's default model.
+    let default_reviewer = add_model(&h, "fx", "", "Default Model").await;
+    let diff = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: default reviewer").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    let default_review = h
+        .core
+        .review(
+            default_reviewer.member.id,
+            task.id,
+            ReviewOutcome::Approve,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !default_review.counts_toward_gate,
+        "a default-model approval is recorded but does not count"
+    );
+    assert_eq!(
+        default_review.review.reviewer_model, None,
+        "a harness default has no identified model key"
+    );
+
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    assert_eq!(blocked.gate.as_ref().unwrap().approvals, 0);
+
+    // An identified different-model approval still completes the claim.
+    let diff_review = h
+        .core
+        .review(diff.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(diff_review.counts_toward_gate);
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
+}
