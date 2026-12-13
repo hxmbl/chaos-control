@@ -7,6 +7,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chaos_core::{
     acp::{AcpAdapter, FnTransport},
@@ -31,6 +32,99 @@ fn git(dir: &std::path::Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+async fn worktree_fixture(
+    name: &str,
+) -> (
+    Core,
+    chaos_core::types::MemberId,
+    chaos_core::types::ChannelId,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("cc-strm692-{name}-root-{nanos}"));
+    let data = std::env::temp_dir().join(format!("cc-strm692-{name}-data-{nanos}"));
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    git(&root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join("README.md"), "hello\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "init"]);
+
+    let (core, _events) = Core::start(
+        HostConfig {
+            db: Some(data.clone()),
+            ..HostConfig::default()
+        },
+        ManualClock::new(T0),
+    )
+    .await
+    .unwrap();
+    core.ensure_project(project_id(), "Test", Some(root.to_str().unwrap()))
+        .await
+        .unwrap();
+    let channel = main_channel(&core).await.id;
+    let human = core.human("bot", "Bot", channel).await.unwrap();
+    (core, human.id, channel, root, data)
+}
+
+fn gate_worktree_git(root: &std::path::Path, started: &std::path::Path, release: &std::path::Path) {
+    let hook = root.join(".git/hooks/post-checkout");
+    let quote =
+        |path: &std::path::Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf started > {}\nwhile [ ! -f {} ]; do sleep 0.01; done\n",
+            quote(started),
+            quote(release)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+struct ReleaseHook(std::path::PathBuf, bool);
+
+impl ReleaseHook {
+    fn new(path: &std::path::Path) -> Self {
+        Self(path.to_path_buf(), false)
+    }
+
+    fn release(&mut self) {
+        if !self.1 {
+            let _ = std::fs::write(&self.0, "continue\n");
+            self.1 = true;
+        }
+    }
+}
+
+impl Drop for ReleaseHook {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -187,4 +281,100 @@ async fn worktree_without_a_project_folder_is_an_error() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("no folder"), "error was: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_worktree_operations_apply_in_order() {
+    let (core, member, channel, root, data) = worktree_fixture("ordering").await;
+    let started = root.join("create-started");
+    let release = root.join("release-create");
+    let mut release_hook = ReleaseHook::new(&release);
+    gate_worktree_git(&root, &started, &release);
+
+    let creating_core = core.clone();
+    let create =
+        tokio::spawn(async move { creating_core.worktree(member, channel, false, false).await });
+    wait_for_file(&started).await;
+
+    let removing_core = core.clone();
+    let remove =
+        tokio::spawn(async move { removing_core.worktree(member, channel, true, false).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!remove.is_finished(), "remove must wait for create's apply");
+
+    release_hook.release();
+    let created = create.await.unwrap().unwrap();
+    assert!(created.created);
+    let created_path = std::path::PathBuf::from(created.path.clone().unwrap().as_ref());
+    assert!(remove.await.unwrap().unwrap().removed);
+    let context = core
+        .tool(
+            Scope {
+                agent: member,
+                channel,
+                epoch: 0,
+            },
+            "chat_context",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(context["worktree"].is_null());
+    assert!(
+        !created_path.exists(),
+        "removed worktree checkout should be gone: {}",
+        created_path.display()
+    );
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_worktree_caller_does_not_skip_apply() {
+    let (core, member, channel, root, data) = worktree_fixture("cancel").await;
+    let started = root.join("create-started");
+    let release = root.join("release-create");
+    let mut release_hook = ReleaseHook::new(&release);
+    gate_worktree_git(&root, &started, &release);
+
+    let creating_core = core.clone();
+    let create =
+        tokio::spawn(async move { creating_core.worktree(member, channel, false, false).await });
+    wait_for_file(&started).await;
+    create.abort();
+    let err = create.await.unwrap_err();
+    assert!(err.is_cancelled(), "aborted caller should be cancelled");
+    release_hook.release();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let context = loop {
+        let context = core
+            .tool(
+                Scope {
+                    agent: member,
+                    channel,
+                    epoch: 0,
+                },
+                "chat_context",
+                json!({}),
+            )
+            .await
+            .unwrap();
+        if !context["worktree"].is_null() {
+            break context;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stored worktree selection after caller cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let path = context["worktree"]["path"].as_str().unwrap();
+    assert!(std::path::Path::new(path).join("README.md").exists());
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
 }

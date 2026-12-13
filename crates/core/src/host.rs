@@ -293,6 +293,7 @@ pub struct Core {
     /// executor, which is not a tokio runtime, and tokio I/O polled there
     /// panics ("there is no reactor running").
     rt: tokio::runtime::Handle,
+    worktree_operations: Arc<tokio::sync::Mutex<()>>,
 }
 
 const GONE: &str = "chaos-control core has stopped";
@@ -1151,41 +1152,76 @@ mod approval_tests {
 /// the HTTP MCP caller, which only holds the command channel.
 async fn run_worktree_tool(
     tx: &tokio::sync::mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
     scope: Scope,
     args: &Value,
 ) -> Result<Value, String> {
-    use crate::engine::WorktreePlanOutcome;
     let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let (reply, wait) = oneshot::channel();
-    let f: EngineFn = Box::new(move |e, _now| {
-        let r = e
-            .worktree_plan(scope.agent, scope.channel, remove, force)
-            .map_err(|pe| pe.to_string());
-        let _ = reply.send(r);
-    });
-    tx.send(Cmd::Engine(f)).map_err(|_| GONE.to_string())?;
-    let plan = wait.await.map_err(|_| GONE.to_string())??;
-    match plan {
-        WorktreePlanOutcome::Done(outcome) => Ok(mcp::worktree_tool_json(&outcome)),
-        WorktreePlanOutcome::Planned(plan) => {
-            let git_plan = plan.clone();
-            let created = tokio::task::spawn_blocking(move || git_plan.run_git())
-                .await
-                .map_err(|e| format!("git task failed: {e}"))?
-                .map_err(|e| format!("worktree error: {e}"))?;
-            let (reply, wait) = oneshot::channel();
-            let f: EngineFn = Box::new(move |e, now| {
-                let r = e
-                    .worktree_apply(now, scope.agent, scope.channel, &plan, created)
-                    .map_err(|pe| pe.to_string());
-                let _ = reply.send(r);
-            });
-            tx.send(Cmd::Engine(f)).map_err(|_| GONE.to_string())?;
-            let outcome = wait.await.map_err(|_| GONE.to_string())??;
-            Ok(mcp::worktree_tool_json(&outcome))
+    let outcome = run_worktree_operation(
+        tx,
+        rt,
+        operations,
+        scope.agent,
+        scope.channel,
+        remove,
+        force,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(mcp::worktree_tool_json(&outcome))
+}
+
+/// Runs plan, Git, and apply as one owned operation. The coordinator lock is
+/// held until apply has updated the store, and the Core-runtime task continues
+/// if its original caller drops the future.
+async fn run_worktree_operation(
+    tx: &tokio::sync::mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    agent: MemberId,
+    channel: ChannelId,
+    remove: bool,
+    force: bool,
+) -> Result<crate::engine::WorktreeOutcome, PostError> {
+    let guard = operations.lock_owned().await;
+    let tx = tx.clone();
+    let rt = rt.clone();
+    let operation_runtime = rt.clone();
+    rt.spawn(async move {
+        let _guard = guard;
+        use crate::engine::WorktreePlanOutcome;
+        let (reply, wait) = oneshot::channel();
+        let f: EngineFn = Box::new(move |e, _now| {
+            let r = e.worktree_plan(agent, channel, remove, force);
+            let _ = reply.send(r);
+        });
+        tx.send(Cmd::Engine(f))
+            .map_err(|_| PostError::Store(GONE.into()))?;
+        let plan = wait.await.map_err(|_| PostError::Store(GONE.into()))??;
+        match plan {
+            WorktreePlanOutcome::Done(outcome) => Ok(outcome),
+            WorktreePlanOutcome::Planned(plan) => {
+                let git_plan = plan.clone();
+                let created = operation_runtime
+                    .spawn_blocking(move || git_plan.run_git())
+                    .await
+                    .map_err(|e| PostError::Worktree(format!("git task failed: {e}")))?
+                    .map_err(PostError::Worktree)?;
+                let (reply, wait) = oneshot::channel();
+                let f: EngineFn = Box::new(move |e, now| {
+                    let r = e.worktree_apply(now, agent, channel, &plan, created);
+                    let _ = reply.send(r);
+                });
+                tx.send(Cmd::Engine(f))
+                    .map_err(|_| PostError::Store(GONE.into()))?;
+                wait.await.map_err(|_| PostError::Store(GONE.into()))?
+            }
         }
-    }
+    })
+    .await
+    .map_err(|e| PostError::Worktree(format!("worktree operation task failed: {e}")))?
 }
 
 impl Core {
@@ -1219,14 +1255,20 @@ impl Core {
         ));
         let tokens = Arc::new(Tokens::default());
         let caller_tx = tx.clone();
+        let worktree_operations = Arc::new(tokio::sync::Mutex::new(()));
+        let caller_worktree_operations = worktree_operations.clone();
+        let core_runtime = tokio::runtime::Handle::current();
+        let caller_runtime = core_runtime.clone();
         let caller: mcp::ToolCaller = Arc::new(move |scope: Scope, name: String, args: Value| {
             let tx = caller_tx.clone();
+            let operations = caller_worktree_operations.clone();
+            let rt = caller_runtime.clone();
             Box::pin(async move {
                 // chat_worktree runs its git step off the actor
                 // (STRM-692 review): plan/apply round-trips bookend a
                 // blocking git task instead of one actor call.
                 if name == "chat_worktree" {
-                    return run_worktree_tool(&tx, scope, &args).await;
+                    return run_worktree_tool(&tx, &rt, operations, scope, &args).await;
                 }
                 let (reply, wait) = oneshot::channel();
                 tx.send(Cmd::McpTool {
@@ -1271,7 +1313,8 @@ impl Core {
                 mcp_url: Arc::from(mcp_url),
                 tokens,
                 approvals,
-                rt: tokio::runtime::Handle::current(),
+                rt: core_runtime,
+                worktree_operations,
             },
             events_rx,
         ))
@@ -1859,26 +1902,16 @@ impl Core {
         remove: bool,
         force: bool,
     ) -> Result<crate::engine::WorktreeOutcome, PostError> {
-        use crate::engine::WorktreePlanOutcome;
-        let plan = self
-            .with_engine(move |e, _| e.worktree_plan(member, channel, remove, force))
-            .await
-            .map_err(PostError::Store)??;
-        match plan {
-            WorktreePlanOutcome::Done(outcome) => Ok(outcome),
-            WorktreePlanOutcome::Planned(plan) => {
-                let git_plan = plan.clone();
-                let created = tokio::task::spawn_blocking(move || git_plan.run_git())
-                    .await
-                    .map_err(|e| PostError::Worktree(format!("git task failed: {e}")))?
-                    .map_err(PostError::Worktree)?;
-                self.with_engine(move |e, now| {
-                    e.worktree_apply(now, member, channel, &plan, created)
-                })
-                .await
-                .map_err(PostError::Store)?
-            }
-        }
+        run_worktree_operation(
+            &self.tx,
+            &self.rt,
+            self.worktree_operations.clone(),
+            member,
+            channel,
+            remove,
+            force,
+        )
+        .await
     }
 
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
