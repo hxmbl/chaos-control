@@ -884,6 +884,7 @@ pub fn call_tool(
                 message,
                 !remove && !done,
                 claim_id,
+                done,
             )?;
             let mine = outcome
                 .claim

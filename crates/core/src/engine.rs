@@ -1580,7 +1580,7 @@ impl Engine {
         claim: bool,
         done: bool,
     ) -> Result<ClaimOutcome, PostError> {
-        self.claim_episode(now, member, message, claim, None)
+        self.claim_episode(now, member, message, claim, None, done)
     }
 
     /// Like [`Engine::claim`], optionally requiring a release to match
@@ -1593,6 +1593,7 @@ impl Engine {
         message: MessageId,
         claim: bool,
         expected_claim: Option<i64>,
+        done: bool,
     ) -> Result<ClaimOutcome, PostError> {
         let m = self
             .store
@@ -1768,6 +1769,8 @@ impl Engine {
                         changed: false,
                         claim: Some(open.clone()),
                         timed_out_previous: false,
+                        completed: false,
+                        gate: None,
                     })
                 }
                 Some(open) if open.agent == member => {
