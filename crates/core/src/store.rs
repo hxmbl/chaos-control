@@ -5185,6 +5185,8 @@ pub fn close_open_claim_by_id(
         "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
          WHERE id = ?1 AND channel_id = ?2 AND state = 'open'",
         params![claim_id, channel.0, now as i64, reason],
+    )? == 1)
+}
 // ---------- agent worktrees (STRM-692) ----------
 
 /// The worktree `agent` has chosen in `channel`, if any.
