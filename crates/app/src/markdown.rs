@@ -280,6 +280,15 @@ fn is_safe_link_dest(dest: &str) -> bool {
     false
 }
 
+/// Whether a segmented inline flex item needs `min_w_0()` to avoid horizontal
+/// overflow. Long unbroken link URLs (no whitespace) need it (STRM-767), but
+/// word-wrappable segments must keep the auto min-content floor or flex
+/// layout can collapse them to ~0 width and wrap one character per line
+/// (STRM-913).
+fn segment_needs_min_w_0(is_link: bool, text: &str) -> bool {
+    is_link && !text.chars().any(char::is_whitespace)
+}
+
 pub fn render_message_markdown_with_mentions(
     source: &str,
     known: &KnownMentions,
@@ -629,16 +638,16 @@ impl<'a> Renderer<'a> {
                 );
                 let styled =
                     StyledText::new(SharedString::from(seg_text.to_string())).with_runs(runs);
+                let min_w_0 = segment_needs_min_w_0(span.style.is_link(), seg_text);
                 if let Some(dest) = &span.style.link_dest {
                     let is_safe = is_safe_link_dest(dest);
                     let id = ElementId::Name(format!("md-link-{a}-{link_idx}").into());
                     link_idx += 1;
                     let tip = dest.clone();
-                    // A segment is a flex item: without `min_w_0` it refuses to
-                    // shrink below its longest word, so a long link or a long
-                    // run of text between mentions overflows the message and is
-                    // clipped at the right edge in narrow windows (STRM-767).
-                    let mut link_el = div().id(id).min_w_0().tooltip(Tooltip::text(tip));
+                    let mut link_el = div().id(id).whitespace_normal().tooltip(Tooltip::text(tip));
+                    if min_w_0 {
+                        link_el = link_el.min_w_0();
+                    }
                     if is_safe {
                         let url = dest.clone();
                         link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
@@ -655,18 +664,27 @@ impl<'a> Renderer<'a> {
                             format!("md-mention-{a}-{}-{}", hit.identity, link_idx).into(),
                         );
                         link_idx += 1;
-                        let mention_el = div()
+                        let mut mention_el = div()
                             .id(id)
-                            .min_w_0()
-                            .tooltip(Tooltip::text(info))
-                            .child(styled);
-                        container = container.child(mention_el);
+                            .whitespace_normal()
+                            .tooltip(Tooltip::text(info));
+                        if min_w_0 {
+                            mention_el = mention_el.min_w_0();
+                        }
+                        container = container.child(mention_el.child(styled));
                     } else {
-                        container =
-                            container.child(div().min_w_0().whitespace_normal().child(styled));
+                        let mut seg = div().whitespace_normal();
+                        if min_w_0 {
+                            seg = seg.min_w_0();
+                        }
+                        container = container.child(seg.child(styled));
                     }
                 } else {
-                    container = container.child(div().min_w_0().whitespace_normal().child(styled));
+                    let mut seg = div().whitespace_normal();
+                    if min_w_0 {
+                        seg = seg.min_w_0();
+                    }
+                    container = container.child(seg.child(styled));
                 }
             }
             offset = end;
@@ -1703,6 +1721,36 @@ mod tests {
         render_ok("**bold** *italic* ~~strike~~ `code` [link](https://x.test)");
         render_ok(
             "# Heading\n\nParagraph with **bold** and _italic_.\n\n- item 1\n- item 2\n\n1. one\n2. two\n\n> quote\n\n---\n\n```\nfn main() {}\n```",
+        );
+    }
+
+    #[test]
+    fn segmented_inline_min_width_only_for_unbreakable_links() {
+        // STRM-767: long unbroken link URLs need min_w_0() or they overflow.
+        assert!(segment_needs_min_w_0(
+            true,
+            "https://example.com/very/long/path"
+        ));
+        // STRM-913: word-wrappable text/mentions must keep the auto
+        // min-content floor, or flex layout collapses them to ~0 width and
+        // wraps one character per line.
+        assert!(!segment_needs_min_w_0(true, "this is a normal link label"));
+        assert!(!segment_needs_min_w_0(false, "plain text with spaces"));
+        assert!(!segment_needs_min_w_0(false, "@alice"));
+
+        // Segmented path (link/mention) still renders mixed content.
+        let theme = ui::Theme::light();
+        let mut known = KnownMentions::new();
+        known.insert_member("alice", "alice", &[] as &[&str]);
+        let mention_info = |id: &str| (id == "alice").then(|| SharedString::from("Alice"));
+        let _ = render_message_markdown_with_mentions(
+            "Hey @alice check [this link](https://example.com) and keep wrapping normally.",
+            &known,
+            Some(&mention_info),
+            theme.ink_soft,
+            &base_style(),
+            &theme,
+            "test",
         );
     }
 
