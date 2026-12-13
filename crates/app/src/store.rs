@@ -4072,6 +4072,17 @@ impl ChatStore {
                 cx.notify();
             }
             CoreEvent::Agent(status) => {
+                // The previous record for THIS (agent, channel), before
+                // insertion: the log decision compares per-channel
+                // records (STRM-797 review) — the aggregate below is
+                // for the roster, and comparing aggregates would
+                // suppress or mislabel one channel's lines by another's.
+                let prev_rec = self.core.as_ref().and_then(|attached| {
+                    attached
+                        .agent_statuses
+                        .get(&(status.agent, status.channel))
+                        .cloned()
+                });
                 if let Some(attached) = self.core.as_mut() {
                     attached
                         .agent_statuses
@@ -4095,24 +4106,37 @@ impl ChatStore {
                     (state, status.presence.clone())
                 });
                 let id = agent_id(status.agent);
+                let (_, channel_name) = self.approval_source(status.channel);
                 if let Some(agent) = self.workspace.agents.iter_mut().find(|a| a.id == id) {
-                    let prev = format!("{:?}", agent.state);
-                    agent.state = state;
-                    let presence_note = presence
+                    // Log decision compares this channel's previous
+                    // record with the incoming status; the roster
+                    // keeps the aggregate computed above.
+                    let to_state = |glow: ct::Glow| match glow {
+                        ct::Glow::Active => AgentState::Active,
+                        ct::Glow::Sleeping => AgentState::Sleeping,
+                        ct::Glow::Unresponsive => AgentState::Unresponsive,
+                    };
+                    let channel_state = to_state(status.glow);
+                    let prev_state = prev_rec
                         .as_ref()
-                        .map(|p| format!(" ({})", p))
-                        .unwrap_or_default();
-                    crate::debug::log(
-                        crate::debug::Level::Info,
-                        "agent",
-                        format!(
-                            "{} state {} -> {:?}{}",
-                            agent.name,
-                            prev.to_lowercase(),
-                            agent.state,
-                            presence_note
-                        ),
-                    );
+                        .map(|s| format!("{:?}", to_state(s.glow)).to_lowercase())
+                        .unwrap_or_else(|| format!("{:?}", channel_state).to_lowercase());
+                    let prev_presence = prev_rec.as_ref().and_then(|s| s.presence.as_ref());
+                    agent.state = state;
+                    // STRM-797: log real state changes (with channel)
+                    // and meaningful activity changes only; bare
+                    // working flips stay quiet (see
+                    // agent_status_log_line).
+                    if let Some(line) = agent_status_log_line(
+                        &agent.name,
+                        channel_name.as_ref(),
+                        &prev_state,
+                        channel_state,
+                        prev_presence,
+                        status.presence.as_ref(),
+                    ) {
+                        crate::debug::log(crate::debug::Level::Info, "agent", line);
+                    }
                     agent.presence = presence;
                 } else {
                     crate::debug::log(
@@ -4576,10 +4600,59 @@ fn core_channel(channel: Id) -> Option<ct::ChannelId> {
     )))
 }
 
-/// True when an agent's presence means a turn is in flight (`working` or the
-/// activity form `working: <label>`), as opposed to idle, retrying or red.
+/// True when an agent's presence means a turn is in flight (`working`, the
+/// activity form `working: <label>`, or the no-activity form `working
+/// (no activity reported)`, STRM-797), as opposed to idle, retrying or red.
 fn is_working_presence(presence: &str) -> bool {
-    presence == "working" || presence.starts_with("working:")
+    // Only the recognized forms count: an agent-set status that merely
+    // starts with the word (e.g. "working directory ready" while idle)
+    // is not a turn in flight (STRM-797 review).
+    presence == "working"
+        || presence == "working (no activity reported)"
+        || presence.starts_with("working:")
+}
+
+/// True when a presence carries no information beyond "a turn is
+/// running": the bare agent-set `working` or the engine's no-activity
+/// fallback (STRM-797). Flips to and from these are not log-worthy.
+fn is_bare_working_presence(presence: &str) -> bool {
+    presence == "working" || presence == "working (no activity reported)"
+}
+
+/// The CLI log line for an agent status change (STRM-797), if the
+/// change is worth one: real state changes always log (with channel
+/// and any meaningful presence); activity-label changes log as
+/// activity lines; bare working flips (turns starting/ending with no
+/// label) stay quiet — the engine's own dispatch/turn-ended lines in
+/// the same sink already carry outcome and duration.
+fn meaningful_presence(p: Option<&Arc<str>>) -> Option<&Arc<str>> {
+    p.filter(|p| !is_bare_working_presence(p))
+}
+
+fn agent_status_log_line(
+    name: &str,
+    channel: &str,
+    prev_state: &str,
+    state: AgentState,
+    prev_presence: Option<&Arc<str>>,
+    presence: Option<&Arc<str>>,
+) -> Option<String> {
+    let meaningful = meaningful_presence;
+    if prev_state != format!("{:?}", state).to_lowercase() {
+        let note = meaningful(presence)
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        return Some(format!(
+            "{name} #{channel} state {prev_state} -> {state:?}{note}"
+        ));
+    }
+    match (meaningful(prev_presence), meaningful(presence)) {
+        (prev, Some(p)) if prev != Some(p) => {
+            let label = p.strip_prefix("working: ").unwrap_or(p);
+            Some(format!("{name} #{channel} activity: {label}"))
+        }
+        _ => None,
+    }
 }
 
 /// App channels in `open` where at least one status is an Active agent whose
@@ -6253,6 +6326,94 @@ mod apply_core_event_tests {
             .into_iter()
             .collect();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn agent_status_log_lines_skip_bare_working_flips() {
+        let arc = |s: &str| -> Arc<str> { Arc::from(s) };
+        // A real state change logs, with channel and meaningful presence.
+        assert_eq!(
+            agent_status_log_line("Bot", "main", "sleeping", AgentState::Active, None, None,)
+                .as_deref(),
+            Some("Bot #main state sleeping -> Active")
+        );
+        assert_eq!(
+            agent_status_log_line(
+                "Bot",
+                "main",
+                "sleeping",
+                AgentState::Active,
+                None,
+                Some(&arc("needs sign-in: expired")),
+            )
+            .as_deref(),
+            Some("Bot #main state sleeping -> Active (needs sign-in: expired)")
+        );
+        // Bare working flips with no state change stay quiet.
+        assert_eq!(
+            agent_status_log_line(
+                "Bot",
+                "main",
+                "active",
+                AgentState::Active,
+                None,
+                Some(&arc("working")),
+            ),
+            None
+        );
+        assert_eq!(
+            agent_status_log_line(
+                "Bot",
+                "main",
+                "active",
+                AgentState::Active,
+                Some(&arc("working")),
+                Some(&arc("working (no activity reported)")),
+            ),
+            None
+        );
+        // A new meaningful activity label logs as an activity line,
+        // without the busy prefix.
+        assert_eq!(
+            agent_status_log_line(
+                "Bot",
+                "main",
+                "active",
+                AgentState::Active,
+                Some(&arc("working (no activity reported)")),
+                Some(&arc("working: checking Linear")),
+            )
+            .as_deref(),
+            Some("Bot #main activity: checking Linear")
+        );
+        // The same label again, and activity ending, log nothing.
+        assert_eq!(
+            agent_status_log_line(
+                "Bot",
+                "main",
+                "active",
+                AgentState::Active,
+                Some(&arc("working: checking Linear")),
+                Some(&arc("working: checking Linear")),
+            ),
+            None
+        );
+        assert_eq!(
+            agent_status_log_line(
+                "Bot",
+                "main",
+                "active",
+                AgentState::Active,
+                Some(&arc("working: checking Linear")),
+                None,
+            ),
+            None
+        );
+        // The no-activity form still reads as a turn in flight.
+        assert!(is_working_presence("working (no activity reported)"));
+        assert!(is_working_presence("working: running tests"));
+        assert!(!is_working_presence("retrying delivery (1 failed 1m ago)"));
+        assert!(!is_working_presence("working directory ready"));
     }
 
     #[test]
