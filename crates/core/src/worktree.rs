@@ -12,10 +12,21 @@
 //!
 //! This module only runs git. Callers run it off the core actor (the
 //! host's `spawn_blocking` path) — every git subprocess here is
-//! time-bounded so a waiting hook cannot hang a caller forever.
+//! time-bounded so a waiting hook cannot hang a caller forever, and
+//! output is drained while the deadline runs so an inherited pipe
+//! cannot extend that wait either.
+//!
+//! Safety is deliberately conservative: repository-location variables
+//! are scrubbed from the environment, an existing checkout is only
+//! reused after proving it is this agent x channel's worktree of this
+//! repository on the expected branch, and removal refuses tracked
+//! edits hidden by assume-unchanged/skip-worktree as well as ordinary
+//! dirty state. The branch is always kept.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::types::ChannelId;
@@ -25,31 +36,90 @@ use crate::types::ChannelId;
 /// could hang on a slow or interactive hook.
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Inherited variables that can make `git -C dir` operate on a
+/// different repository (or index/worktree) than `dir` names. They are
+/// removed from every subprocess environment.
+const GIT_LOCATION_ENV: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+];
+
 /// The outcome of [`ensure`]: the worktree's path and branch, and
 /// whether this call created it (false when an existing worktree was
 /// reused as-is).
+#[derive(Debug)]
 pub struct Ensured {
     pub path: PathBuf,
     pub branch: String,
     pub created: bool,
 }
 
+/// A `git` command rooted at `dir` with repository-location variables
+/// removed, so `-C` cannot be overridden by the caller's environment.
+fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).stdin(Stdio::null());
+    for var in GIT_LOCATION_ENV {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// Reads one pipe to EOF on its own thread. The receiver bounds the
+/// caller's wait; a child that leaves an inherited pipe open can only
+/// delay that reader, never `git()`.
+fn drain(mut pipe: impl Read + Send + 'static, tx: mpsc::Sender<std::io::Result<Vec<u8>>>) {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = tx.send(pipe.read_to_end(&mut buf).map(|_| buf));
+    });
+}
+
+fn collect(
+    rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    deadline: Instant,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    rx.recv_timeout(remaining)
+        .map_err(|_| {
+            format!(
+                "{what} did not close before the {}s timeout",
+                GIT_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("could not read {what}: {e}"))
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run git: {e}"))?;
+    let mut cmd = git_command(dir);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "could not capture git stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "could not capture git stderr".to_string())?;
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
+    drain(stdout, tx_out);
+    drain(stderr, tx_err);
+
     let deadline = Instant::now() + GIT_TIMEOUT;
-    loop {
+    let status = loop {
         match child
             .try_wait()
             .map_err(|e| format!("could not run git: {e}"))?
         {
-            Some(_) => break,
+            Some(status) => break status,
             None => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -63,29 +133,122 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("could not run git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // The child is reaped, but a hook's background child can still hold
+    // the pipes. Collection shares the same deadline instead of waiting
+    // on those handles without a bound.
+    let out = collect(rx_out, deadline, "git stdout")?;
+    let err = collect(rx_err, deadline, "git stderr")?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out).into_owned())
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = String::from_utf8_lossy(&err);
         Err(format!("git {} failed: {}", args.join(" "), stderr.trim()))
     }
 }
 
+fn canonical(path: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(path).map_err(|e| format!("could not resolve {}: {e}", path.display()))
+}
+
+fn common_git_dir(dir: &Path) -> Result<PathBuf, String> {
+    let out = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    canonical(Path::new(out.trim()))
+}
+
+/// Proves `path` is one of this root's `.chaos/worktrees` checkouts of
+/// the same repository, at the top of that checkout, and (when given)
+/// on `branch`. Reuse and removal both refuse anything else.
+fn verify_worktree(root: &Path, path: &Path, branch: Option<&str>) -> Result<(), String> {
+    let root = canonical(root)?;
+    let path = canonical(path)?;
+    let allowed = root.join(".chaos").join("worktrees");
+    if path == allowed || !path.starts_with(&allowed) {
+        return Err(format!(
+            "{} is not inside {}",
+            path.display(),
+            allowed.display()
+        ));
+    }
+    if common_git_dir(&path)? != common_git_dir(&root)? {
+        return Err(format!(
+            "{} is a worktree of a different repository than {}",
+            path.display(),
+            root.display()
+        ));
+    }
+    let top = git(&path, &["rev-parse", "--show-toplevel"])?;
+    if canonical(Path::new(top.trim()))? != path {
+        return Err(format!("{} is not the top of its checkout", path.display()));
+    }
+    if let Some(branch) = branch {
+        let head = git(&path, &["symbolic-ref", "--short", "HEAD"])
+            .map_err(|_| format!("{} is on a detached HEAD, not {branch}", path.display()))?;
+        if head.trim() != branch {
+            return Err(format!(
+                "{} is on {}, expected {branch}",
+                path.display(),
+                head.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Tracked files whose edits `git status` hides because they are
+/// marked assume-unchanged or skip-worktree. Comparing each flagged
+/// file's filtered hash with its index blob catches the edit without
+/// refreshing or otherwise changing the live index.
+fn hidden_tracked_edits(path: &Path) -> Result<Vec<String>, String> {
+    let listed = git(path, &["ls-files", "-v", "-z"])?;
+    let mut hidden = Vec::new();
+    for entry in listed.split('\0') {
+        let Some((tag, file)) = entry.split_once(' ') else {
+            continue;
+        };
+        let flagged = tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase());
+        if !flagged || file.is_empty() {
+            continue;
+        }
+        let index = git(path, &["ls-files", "-s", "--", file])?;
+        let Some(line) = index.lines().next() else {
+            continue;
+        };
+        let mut parts = line.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let sha = parts.next().unwrap_or("");
+        // Submodules are covered by `status --ignore-submodules=none`.
+        if mode == "160000" || sha.is_empty() {
+            continue;
+        }
+        let hash = git(
+            path,
+            &["hash-object", &format!("--path={file}"), "--", file],
+        );
+        match hash {
+            Ok(hash) if hash.trim() == sha => {}
+            _ => hidden.push(file.to_string()),
+        }
+    }
+    Ok(hidden)
+}
+
 /// The one encoding used for both the path component and the branch
-/// suffix: percent-encode every byte outside `[A-Za-z0-9._-]`, so
+/// suffix: percent-encode every byte outside `[A-Za-z0-9_-]`, so
 /// distinct handles always derive distinct identities (`a/b` and
-/// `a-b` cannot collide the way lossy sanitizing made them).
+/// `a-b` cannot collide the way lossy sanitizing made them). Dots are
+/// encoded too because Git rejects ref names with `..`, a leading dot
+/// or a `.lock` component.
 fn encode_handle(handle: &str) -> Result<String, String> {
     if handle.is_empty() || handle == "." || handle == ".." {
         return Err(format!("invalid agent handle for a worktree: {handle:?}"));
     }
     let mut out = String::with_capacity(handle.len());
     for b in handle.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -122,12 +285,14 @@ pub fn exists(path: &Path) -> bool {
 
 /// Creates `handle`'s worktree in `channel` at [`path_for`] on
 /// [`branch_for`] from the main checkout's HEAD, or returns the
-/// existing one untouched. A branch left behind by an earlier removed
-/// worktree is reused, so work is never lost by removing a worktree.
+/// existing one after proving it is the expected checkout. A branch
+/// left behind by an earlier removed worktree is reused, so work is
+/// never lost by removing a worktree.
 pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, String> {
     let path = path_for(root, handle, channel)?;
     let branch = branch_for(handle, channel)?;
     if exists(&path) {
+        verify_worktree(root, &path, Some(&branch))?;
         return Ok(Ensured {
             path,
             branch,
@@ -184,17 +349,27 @@ pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, 
 /// Removes the worktree at `path`, refusing while it has uncommitted
 /// changes: removing is the agent's own tidy-up, never a way to lose
 /// work. The branch is kept either way. Tracked modifications and
-/// untracked files always refuse. Ignored files (build output and
-/// the like — invisible to a plain `git status`) also refuse unless
-/// `force_ignored`, in which case only ignored files are cleaned
-/// (`git clean -fdX`) before removal: keeping the branch cannot
-/// recover an ignored file's contents, so deleting one is an explicit
-/// choice, never a silent side effect.
+/// untracked files always refuse, including edits hidden from
+/// `git status` by assume-unchanged/skip-worktree. Ignored files
+/// (build output and the like) also refuse unless `force_ignored`,
+/// in which case only ignored files are cleaned (`git clean -fdX`)
+/// before removal: keeping the branch cannot recover an ignored
+/// file's contents, so deleting one is an explicit choice, never a
+/// silent side effect.
 pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
     if !exists(path) {
         return Err(format!("{} is not a worktree", path.display()));
     }
-    let status = git(path, &["status", "--porcelain"])?;
+    verify_worktree(root, path, None)?;
+    let status = git(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
     if !status.trim().is_empty() {
         let n = status.lines().count();
         return Err(format!(
@@ -202,7 +377,26 @@ pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), Strin
             path.display()
         ));
     }
-    let ignored = git(path, &["status", "--porcelain", "--ignored=matching"])?;
+    let hidden = hidden_tracked_edits(path)?;
+    if !hidden.is_empty() {
+        return Err(format!(
+            "{} has {} tracked file(s) with hidden assume-unchanged/skip-worktree edits \
+             ({}); clear the flag or commit the work before removing",
+            path.display(),
+            hidden.len(),
+            hidden.join(", ")
+        ));
+    }
+    let ignored = git(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "--ignored=matching",
+        ],
+    )?;
     if !ignored.trim().is_empty() {
         if !force_ignored {
             let n = ignored.lines().count();
@@ -232,12 +426,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(args)
-                .output()
-                .unwrap();
+            let out = git_command(&dir).args(args).output().unwrap();
             assert!(
                 out.status.success(),
                 "git {args:?} failed: {}",
@@ -300,12 +489,7 @@ mod tests {
         let root = repo("ignored");
         let wt = ensure(&root, "bot", ChannelId(4)).unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&wt.path)
-                .args(args)
-                .output()
-                .unwrap();
+            let out = git_command(&wt.path).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?} failed");
         };
         std::fs::write(wt.path.join(".gitignore"), "scratch.txt\n").unwrap();
@@ -330,12 +514,7 @@ mod tests {
         // worktree: the branch and its commits stay.
         std::fs::write(wt.path.join("work.txt"), "agent work\n").unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&wt.path)
-                .args(args)
-                .output()
-                .unwrap();
+            let out = git_command(&wt.path).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?} failed");
         };
         run(&["add", "."]);
@@ -385,7 +564,108 @@ mod tests {
             branch_for("a-b", ChannelId(1)).unwrap()
         );
         assert_eq!(encode_handle("a/b").unwrap(), "a%2Fb");
+        assert_eq!(encode_handle("a.b").unwrap(), "a%2Eb");
         assert!(encode_handle("..").is_err());
         assert!(encode_handle("").is_err());
+    }
+
+    #[test]
+    fn encoded_handles_are_valid_git_refs() {
+        let root = repo("refs");
+        for handle in ["a..b", ".bot", "a.b", "a/b", "muse-ember-1-1-free"] {
+            let branch = branch_for(handle, ChannelId(1)).unwrap();
+            let out = git_command(&root)
+                .args(["check-ref-format", "--branch", &branch])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{branch} is not a valid branch: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reuse_refuses_a_checkout_on_the_wrong_branch() {
+        let root = repo("wrong-branch");
+        let wt = ensure(&root, "bot", ChannelId(6)).unwrap();
+        let out = git_command(&wt.path)
+            .args(["switch", "-c", "other-work"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let err = ensure(&root, "bot", ChannelId(6)).unwrap_err();
+        assert!(err.contains("expected chaos/bot-6"), "error was: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reuse_refuses_a_checkout_of_another_repository() {
+        let root = repo("foreign-a");
+        let other = repo("foreign-b");
+        let wt = ensure(&root, "bot", ChannelId(7)).unwrap();
+        // Replace the checkout with one of a different repository at
+        // the same path: the identity must not be trusted by location.
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        let out = git_command(&other)
+            .args(["worktree", "add", wt.path.to_str().unwrap(), "HEAD"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "foreign worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = ensure(&root, "bot", ChannelId(7)).unwrap_err();
+        assert!(err.contains("different repository"), "error was: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn hidden_tracked_edits_refuse_removal() {
+        let root = repo("hidden");
+        let wt = ensure(&root, "bot", ChannelId(5)).unwrap();
+        let run = |args: &[&str]| {
+            let out = git_command(&wt.path).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        for (flag, clear) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            run(&["update-index", flag, "README.md"]);
+            std::fs::write(wt.path.join("README.md"), "hidden edit\n").unwrap();
+            let err = remove(&root, &wt.path, false).unwrap_err();
+            assert!(err.contains("hidden"), "error was: {err}");
+            assert!(wt.path.exists());
+            run(&["update-index", clear, "README.md"]);
+            std::fs::write(wt.path.join("README.md"), "hello\n").unwrap();
+        }
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_status_config_cannot_hide_untracked_files() {
+        let root = repo("status-config");
+        let wt = ensure(&root, "bot", ChannelId(8)).unwrap();
+        let run = |args: &[&str]| {
+            let out = git_command(&wt.path).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run(&["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(wt.path.join("scratch.txt"), "untracked work\n").unwrap();
+        let err = remove(&root, &wt.path, false).unwrap_err();
+        assert!(err.contains("uncommitted"), "error was: {err}");
+
+        std::fs::remove_file(wt.path.join("scratch.txt")).unwrap();
+        // Clean removal still works with that config in place.
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

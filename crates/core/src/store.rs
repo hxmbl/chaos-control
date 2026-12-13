@@ -5198,7 +5198,7 @@ pub fn agent_worktree(
     c.query_row(
         "SELECT agent_id, channel_id, path, branch, created_at FROM agent_worktrees
          WHERE agent_id = ?1 AND channel_id = ?2",
-         params![agent.0, channel.0],
+        params![agent.0, channel.0],
         |r| {
             Ok(AgentWorktree {
                 agent: MemberId(r.get(0)?),
