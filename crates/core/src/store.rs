@@ -2160,8 +2160,8 @@ impl Store {
         open_claims(self.project_workspace(&project)?, channel)
     }
     /// Records `claim` as open, unless the message already has an open
-    /// claim or is not in `claim.channel`. Returns the new claim row id
-    /// (`0` if nothing was inserted, STRM-340).
+    /// claim or is not in `claim.channel`. Returns the new claim
+    /// episode's id, or 0 when nothing was inserted (STRM-340).
     pub fn insert_claim(&self, claim: &Claim) -> Result<i64> {
         let project = self
             .project_for_channel(claim.channel)
@@ -2169,13 +2169,15 @@ impl Store {
         insert_claim(self.project_workspace(&project)?, claim)
     }
     /// Closes the open claim on `message` with `reason`, whoever holds
-    /// it. Returns whether a claim was open (STRM-340).
+    /// it, persisting `gate` (the review-gate snapshot) when given.
+    /// Returns whether a claim was open (STRM-340).
     pub fn close_open_claim(
         &self,
         channel: ChannelId,
         message: MessageId,
         now: Millis,
         reason: &str,
+        gate: Option<&str>,
     ) -> Result<bool> {
         let project = self
             .project_for_channel(channel)
@@ -2186,6 +2188,7 @@ impl Store {
             message,
             now,
             reason,
+            gate,
         )
     }
     /// Closes `agent`'s open claim on `message` with `reason`, leaving
@@ -2281,6 +2284,31 @@ impl Store {
             .project_for_channel(channel)
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         delete_agent_worktree(self.project_workspace(&project)?, agent, channel)
+    }
+    /// Records a review of claimed work (STRM-342).
+    pub fn insert_review(&self, review: &Review) -> Result<()> {
+        let project = self
+            .project_for_channel(review.channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        insert_review(self.project_workspace(&project)?, review)
+    }
+    /// Every review of `target` in `channel`, oldest first (STRM-342).
+    pub fn reviews_for_message(
+        &self,
+        channel: ChannelId,
+        target: MessageId,
+    ) -> Result<Vec<Review>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        reviews_for_message(self.project_workspace(&project)?, channel, target)
+    }
+    /// The newest `limit` reviews in `channel`, oldest first (STRM-342).
+    pub fn recent_reviews(&self, channel: ChannelId, limit: usize) -> Result<Vec<Review>> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        recent_reviews(self.project_workspace(&project)?, channel, limit)
     }
     pub fn advance_read(
         &self,
@@ -2895,6 +2923,36 @@ CREATE TABLE agent_worktrees (
     PRIMARY KEY (agent_id, channel_id)
 );
 ALTER TABLE claims ADD COLUMN worktree_path TEXT;
+"#,
+    // Cross-model reviews of claimed work (STRM-342). One row per
+    // review: who reviewed whose claimed message, on which models,
+    // the outcome, and an optional note. History is kept; the
+    // completion gate reads each reviewer's latest word against the
+    // current claim episode.
+    r#"
+CREATE TABLE reviews (
+    id             INTEGER PRIMARY KEY,
+    channel_id     INTEGER NOT NULL REFERENCES channels(id),
+    target_id      INTEGER NOT NULL REFERENCES messages(id),
+    author_id      INTEGER NOT NULL,
+    reviewer_id    INTEGER NOT NULL,
+    reviewer_model TEXT,
+    author_model   TEXT,
+    outcome        TEXT NOT NULL CHECK (outcome IN ('approve', 'request_changes', 'object')),
+    note           TEXT,
+    created_at     INTEGER NOT NULL
+);
+CREATE INDEX reviews_by_target ON reviews (target_id, created_at, id);
+CREATE INDEX reviews_by_channel ON reviews (channel_id, created_at, id);
+"#,
+    // Review-gate audit hardening (STRM-342 review): the release
+    // record persists the gate snapshot it closed under, and each
+    // review binds to the claim episode (claims.id) it reviewed, so
+    // a same-millisecond reclaim cannot inherit the old episode's
+    // approvals through a timestamp filter.
+    r#"
+ALTER TABLE claims ADD COLUMN release_gate TEXT;
+ALTER TABLE reviews ADD COLUMN claim_id INTEGER;
 "#,
 ];
 
@@ -5141,18 +5199,21 @@ pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
     })
 }
 
-/// Closes whoever's open claim is on the message, recording why.
+/// Closes whoever's open claim is on the message, recording why and
+/// the gate snapshot (`gate`) the release closed under, when given.
 pub fn close_open_claim(
     c: &Connection,
     channel: ChannelId,
     message: MessageId,
     now: Millis,
     reason: &str,
+    gate: Option<&str>,
 ) -> Result<bool> {
     Ok(c.execute(
-        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4
+        "UPDATE claims SET state = 'released', released_at = ?3, release_reason = ?4,
+                release_gate = ?5
          WHERE channel_id = ?1 AND message_id = ?2 AND state = 'open'",
-        params![channel.0, message.0, now as i64, reason],
+        params![channel.0, message.0, now as i64, reason, gate],
     )? == 1)
 }
 
@@ -5236,6 +5297,76 @@ pub fn delete_agent_worktree(c: &Connection, agent: MemberId, channel: ChannelId
         "DELETE FROM agent_worktrees WHERE agent_id = ?1 AND channel_id = ?2",
         params![agent.0, channel.0],
     )? == 1)
+}
+
+// ---------- reviews (STRM-342) ----------
+
+const REVIEW_COLS: &str = "channel_id, target_id, author_id, reviewer_id, reviewer_model, author_model, outcome, note, created_at, claim_id";
+
+fn review_from_row(r: &Row<'_>) -> rusqlite::Result<Review> {
+    Ok(Review {
+        channel: ChannelId(r.get(0)?),
+        target: MessageId(r.get(1)?),
+        author: MemberId(r.get(2)?),
+        reviewer: MemberId(r.get(3)?),
+        reviewer_model: r.get::<_, Option<String>>(4)?.map(Arc::from),
+        author_model: r.get::<_, Option<String>>(5)?.map(Arc::from),
+        outcome: ReviewOutcome::parse(&r.get::<_, String>(6)?).unwrap_or(ReviewOutcome::Object),
+        note: r.get::<_, Option<String>>(7)?.map(Arc::from),
+        created_at: r.get::<_, i64>(8)? as Millis,
+        claim_id: r.get(9)?,
+    })
+}
+
+/// Records a review of claimed work.
+pub fn insert_review(c: &Connection, review: &Review) -> Result<()> {
+    c.execute(
+        &format!(
+            "INSERT INTO reviews ({REVIEW_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
+        params![
+            review.channel.0,
+            review.target.0,
+            review.author.0,
+            review.reviewer.0,
+            review.reviewer_model.as_ref().map(|m| m.as_ref()),
+            review.author_model.as_ref().map(|m| m.as_ref()),
+            review.outcome.as_str(),
+            review.note.as_ref().map(|n| n.as_ref()),
+            review.created_at as i64,
+            review.claim_id,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Every review of a message, oldest first.
+pub fn reviews_for_message(
+    c: &Connection,
+    channel: ChannelId,
+    target: MessageId,
+) -> Result<Vec<Review>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {REVIEW_COLS} FROM reviews
+         WHERE channel_id = ?1 AND target_id = ?2
+         ORDER BY id"
+    ))?;
+    stmt.query_map(params![channel.0, target.0], review_from_row)?
+        .collect()
+}
+
+/// The newest `limit` reviews in a channel, oldest first.
+pub fn recent_reviews(c: &Connection, channel: ChannelId, limit: usize) -> Result<Vec<Review>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {REVIEW_COLS} FROM reviews
+         WHERE channel_id = ?1
+         ORDER BY id DESC LIMIT ?2"
+    ))?;
+    let mut rows: Vec<Review> = stmt
+        .query_map(params![channel.0, limit as i64], review_from_row)?
+        .collect::<std::result::Result<_, _>>()?;
+    rows.reverse();
+    Ok(rows)
 }
 
 // ---------- cursors ----------

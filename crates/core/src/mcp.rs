@@ -1,8 +1,8 @@
 //! The chat MCP server agents use to take part in the room, plus the stdio
 //! bridge for agents that drop HTTP MCP servers.
 //!
-//! Twelve tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
-//! `chat_react`, `chat_pin`, `chat_claim`, `chat_worktree`, `chat_emoji_search`, `chat_status`,
+//! Thirteen tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
+//! `chat_react`, `chat_pin`, `chat_claim`, `chat_review`, `chat_worktree`, `chat_emoji_search`, `chat_status`,
 //! and the peer actions `chat_refuse` and `chat_dissent` (STRM-343). They just
 //! run: there is no approval gate. `chat_react` adds or removes a reaction and
 //! never wakes anyone (STRM-467); `chat_pin` pins or unpins a message for the
@@ -110,7 +110,7 @@ fn random_token() -> String {
 
 // ---------- tools ----------
 
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 14] = [
     "chat_context",
     "chat_read",
     "chat_search",
@@ -118,6 +118,7 @@ pub const TOOL_NAMES: [&str; 13] = [
     "chat_react",
     "chat_pin",
     "chat_claim",
+    "chat_review",
     "chat_worktree",
     "chat_emoji_search",
     "chat_refuse",
@@ -196,12 +197,24 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_claim",
-            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Claiming is safe to repeat; on a release retry send the claim_id returned by the original claim so a lost response cannot release a newer episode. Releasing another agent's claim is refused (a human can force-release).",
+            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Claiming is safe to repeat; on a release retry send the claim_id returned by the original claim so a lost response cannot release a newer episode. Releasing another agent's claim is refused (a human can force-release). With done: true (STRM-342) you complete the work instead of handing it back: completion needs a different-model approval and no outstanding objections, otherwise the answer reports the blocked gate; a human can complete past it (recorded as an override).",
             schema(
                 json!({"type": "object", "required": ["message_id"], "properties": {
                     "message_id": {"type": "integer", "description": "The message to claim or release (in this project)."},
                     "remove": {"type": "boolean", "description": "Release your claim instead of claiming."},
-                    "claim_id": {"type": "integer", "description": "Optional claim episode id to require when releasing."}
+                    "claim_id": {"type": "integer", "description": "Optional claim episode id to require when releasing."},
+                    "done": {"type": "boolean", "description": "Complete the claimed work through the cross-model review gate (implies release; STRM-342)."}
+                }}),
+            ),
+        ),
+        Tool::new(
+            "chat_review",
+            "Review claimed work (STRM-342): approve, request changes, or object to the work in a claimed message, with an optional note. You must be a channel member and not the claimant. Reviews are recorded with your model and the claimant's; only an approve from a different model counts toward the completion gate. Quiet: wakes and notifies nobody. The claimant completes with chat_claim done:true once approved with no objections outstanding.",
+            schema(
+                json!({"type": "object", "required": ["message_id", "outcome"], "properties": {
+                    "message_id": {"type": "integer", "description": "The claimed message to review (in this project)."},
+                    "outcome": {"type": "string", "enum": ["approve", "request_changes", "object"], "description": "Your verdict."},
+                    "note": {"type": "string", "description": "Optional note (what to change, or why you object)."}
                 }}),
             ),
         ),
@@ -403,6 +416,17 @@ fn message_view(engine: &Engine, m: &Message) -> Value {
     if let Ok(Some(open)) = engine.store().open_claim(m.channel, m.id) {
         v["claimed_by"] = claim_view(engine, &open);
     }
+    // STRM-342: cross-model reviews of this claimed work, oldest first.
+    if let Ok(reviews) = engine.store().reviews_for_message(m.channel, m.id)
+        && !reviews.is_empty()
+    {
+        v["reviews"] = json!(
+            reviews
+                .iter()
+                .map(|r| review_view(engine, r))
+                .collect::<Vec<_>>()
+        );
+    }
     if truncated {
         v["truncated"] = json!(true);
     }
@@ -421,6 +445,66 @@ pub(crate) fn worktree_tool_json(outcome: &crate::engine::WorktreeOutcome) -> Va
         "created": outcome.created,
         "removed": outcome.removed,
     })
+}
+
+/// A member's handle for views, falling back to previous-agent once
+/// they have left the project (as the app draws their messages).
+fn member_handle(engine: &Engine, member: MemberId) -> (Arc<str>, Arc<str>) {
+    engine
+        .store()
+        .member(member)
+        .ok()
+        .flatten()
+        .map(|m| (m.handle, m.name))
+        .unwrap_or_else(|| (Arc::from("previous-agent"), Arc::from("Previous agent")))
+}
+
+/// The review gate state as JSON (STRM-342): counting approvals and
+/// who currently blocks, by handle.
+fn gate_view(engine: &Engine, gate: &crate::engine::GateSummary) -> Value {
+    let handles = |ids: &[MemberId]| -> Vec<Value> {
+        ids.iter()
+            .map(|id| json!(member_handle(engine, *id).0))
+            .collect()
+    };
+    json!({
+        "approvals": gate.approvals,
+        "objected": handles(&gate.objected),
+        "changes_requested": handles(&gate.changes_requested),
+        "passes": gate.passes(),
+    })
+}
+
+/// A recorded review as JSON (STRM-342), with a one-line summary like
+/// the stance views ("Beta Model approved #12").
+fn review_view(engine: &Engine, review: &Review) -> Value {
+    let (handle, name) = member_handle(engine, review.reviewer);
+    let target_seq = engine
+        .store()
+        .message(review.target)
+        .ok()
+        .flatten()
+        .map(|m| m.seq);
+    let verb = match review.outcome {
+        ReviewOutcome::Approve => "approved",
+        ReviewOutcome::RequestChanges => "requested changes on",
+        ReviewOutcome::Object => "objected to",
+    };
+    let mut view = json!({
+        "target": review.target,
+        "target_seq": target_seq,
+        "handle": handle,
+        "name": name,
+        "outcome": review.outcome.as_str(),
+        "reviewer_model": review.reviewer_model,
+        "author_model": review.author_model,
+        "created_at": review.created_at,
+        "summary": target_seq.map(|seq| format!("{name} {verb} #{seq}")),
+    });
+    if let Some(note) = &review.note {
+        view["note"] = json!(note);
+    }
+    view
 }
 
 /// An open claim as JSON (STRM-340): the message, who holds it, and since
@@ -585,12 +669,14 @@ pub fn call_tool(
                     .iter().map(|c| claim_view(engine, c)).collect::<Vec<_>>(),
                 "worktree": engine.store().agent_worktree(scope.agent, scope.channel)?
                     .map(|w| json!({"path": w.path, "branch": w.branch, "created_at": w.created_at})),
+                "reviews": engine.store().recent_reviews(scope.channel, 10)?
+                    .iter().map(|r| review_view(engine, r)).collect::<Vec<_>>(),
                 "stances": engine.store().recent_stances(scope.channel, 10)?
                     .iter().map(|st| stance_view(engine, st)).collect::<Vec<_>>(),
                 "ping_answer_reactions": engine.ping_answers(scope.agent, scope.channel).to_list(),
                 "recent_reactions": engine.store().recent_reactions(scope.channel, 10)?
                     .iter().map(|r| recent_reaction_view(engine, r)).collect::<Vec<_>>(),
-                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; release it when done) — a claim does not answer a ping, so still report back. If you want isolation, chat_worktree creates your own git worktree to work in by path. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
+                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; complete finished work with chat_claim done:true, hand it back with remove:true) — a claim does not answer a ping, so still report back, and claimed work completes only after a different-model review approves it (chat_review / chat_claim done). If you want isolation, chat_worktree creates your own git worktree to work in by path. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
             }))
         }
         "chat_read" => {
@@ -796,7 +882,15 @@ pub fn call_tool(
                 return Err(PostError::UnknownMessage.into());
             }
             let message = MessageId(id as i64);
-            let outcome = engine.claim_episode(now, scope.agent, message, !remove, claim_id)?;
+            let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = engine.claim_episode(
+                now,
+                scope.agent,
+                message,
+                !remove && !done,
+                claim_id,
+                done,
+            )?;
             let mine = outcome
                 .claim
                 .as_ref()
@@ -813,6 +907,36 @@ pub fn call_tool(
                 "already_claimed": already_claimed,
                 "claim": outcome.claim.as_ref().map(|c| claim_view(engine, c)),
                 "timed_out_previous": outcome.timed_out_previous,
+                "completed": outcome.completed,
+                "gate": outcome.gate.as_ref().map(|g| gate_view(engine, g)),
+            }))
+        }
+        "chat_review" => {
+            let id = arg_u64(args, "message_id")
+                .ok_or_else(|| ToolError("message_id is required".into()))?;
+            let outcome = args
+                .get("outcome")
+                .and_then(Value::as_str)
+                .and_then(ReviewOutcome::parse)
+                .ok_or_else(|| {
+                    ToolError("outcome is required (approve, request_changes, or object)".into())
+                })?;
+            let note = args.get("note").and_then(Value::as_str);
+            let project = scope_project(engine, scope)?;
+            let in_scope = engine
+                .store()
+                .message(MessageId(id as i64))?
+                .and_then(|m| engine.store().channel(m.channel).ok().flatten())
+                .is_some_and(|ch| ch.project == project);
+            if !in_scope {
+                return Err(PostError::UnknownMessage.into());
+            }
+            let message = MessageId(id as i64);
+            let reviewed = engine.review(now, scope.agent, message, outcome, note)?;
+            Ok(json!({
+                "ok": true,
+                "review": review_view(engine, &reviewed.review),
+                "counts_toward_gate": reviewed.counts_toward_gate,
             }))
         }
         "chat_worktree" => {

@@ -394,6 +394,8 @@ pub struct Receipt {
 /// human) stay in the store as history; this type is the open one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
+    /// The claim episode's row id: reviews bind to it (STRM-342), so a
+    /// reclaim starts a fresh gate even in the same millisecond.
     pub id: i64,
     pub channel: ChannelId,
     pub message: MessageId,
@@ -404,6 +406,63 @@ pub struct Claim {
     /// on the claim so context and recovery can find it even after the
     /// worktree choice later changes.
     pub worktree_path: Option<Arc<str>>,
+}
+
+/// How a review of claimed work stands (STRM-342).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    /// The change is good to complete/commit.
+    Approve,
+    /// Not yet: changes are requested; the reviewer's latest word
+    /// blocks completion until they approve.
+    RequestChanges,
+    /// Disagreement: blocks completion while it is the reviewer's
+    /// latest word. An objection the author doesn't accept is a logged
+    /// disagreement for the human, never silently dropped.
+    Object,
+}
+
+impl ReviewOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewOutcome::Approve => "approve",
+            ReviewOutcome::RequestChanges => "request_changes",
+            ReviewOutcome::Object => "object",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ReviewOutcome> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approve" => Some(ReviewOutcome::Approve),
+            "request_changes" => Some(ReviewOutcome::RequestChanges),
+            "object" => Some(ReviewOutcome::Object),
+            _ => None,
+        }
+    }
+}
+
+/// One review of a claimed message (STRM-342): who reviewed the
+/// claimant's work, on which models (theirs and the author's, as
+/// recorded at review time), and with what outcome. History is kept;
+/// the gate reads each reviewer's latest word for the current claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Review {
+    pub channel: ChannelId,
+    pub target: MessageId,
+    /// The claimant whose work was reviewed.
+    pub author: MemberId,
+    pub reviewer: MemberId,
+    /// Model keys (model id, else model name, lowercased) when known
+    /// from `model_members`; `None` for members with no model row.
+    pub reviewer_model: Option<Arc<str>>,
+    pub author_model: Option<Arc<str>>,
+    pub outcome: ReviewOutcome,
+    pub note: Option<Arc<str>>,
+    pub created_at: Millis,
+    /// The claim episode (`claims.id`) this review was recorded
+    /// against; the gate counts only reviews for the current episode.
+    pub claim_id: Option<i64>,
 }
 
 /// An agent's chosen git worktree for a channel (STRM-692): their own
