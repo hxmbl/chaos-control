@@ -56,6 +56,16 @@ async fn worktree_fixture(
     std::fs::write(root.join("README.md"), "hello\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "init"]);
+    // Pin hooks to this fixture so a developer's global core.hooksPath
+    // cannot suppress the gate hook the timing tests install.
+    git(
+        &root,
+        &[
+            "config",
+            "core.hooksPath",
+            root.join(".git/hooks").to_str().unwrap(),
+        ],
+    );
 
     let (core, _events) = Core::start(
         HostConfig {
@@ -298,6 +308,130 @@ async fn reusing_a_recorded_worktree_verifies_its_branch() {
     core.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_worktree_rejects_a_stale_session_epoch() {
+    let (core, member, channel, root, data) = worktree_fixture("stale-epoch").await;
+    let err = core
+        .tool(
+            Scope {
+                agent: member,
+                channel,
+                epoch: 999,
+            },
+            "chat_worktree",
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("session closed"), "error was: {err}");
+    assert!(
+        !root.join(".chaos").join("worktrees").exists(),
+        "a stale session must not start git"
+    );
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worktree_for_a_superseded_project_root_is_not_recorded() {
+    let (core, member, channel, root, data) = worktree_fixture("root-change").await;
+    let other_root = std::env::temp_dir().join(format!(
+        "cc-strm692-root-change-other-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&other_root).unwrap();
+    let started = root.join("create-started");
+    let release = root.join("release-create");
+    let mut release_hook = ReleaseHook::new(&release);
+    gate_worktree_git(&root, &started, &release);
+
+    let creating_core = core.clone();
+    let create =
+        tokio::spawn(async move { creating_core.worktree(member, channel, false, false).await });
+    wait_for_file(&started).await;
+    // Point the project at another folder while git runs for the old one.
+    core.ensure_project(project_id(), "Test", Some(other_root.to_str().unwrap()))
+        .await
+        .unwrap();
+    release_hook.release();
+
+    let err = create.await.unwrap().unwrap_err();
+    assert!(matches!(err, PostError::Worktree(_)), "got {err:?}");
+    assert!(err.to_string().contains("changed"), "error was: {err}");
+    let context = core
+        .tool(
+            Scope {
+                agent: member,
+                channel,
+                epoch: 0,
+            },
+            "chat_context",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        context["worktree"].is_null(),
+        "a checkout for the old folder must not be recorded"
+    );
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&other_root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relative_project_root_is_resolved_once() {
+    let (core, member, channel, root, data) = worktree_fixture("relative").await;
+    let rel = std::path::PathBuf::from("target").join(format!(
+        "cc-strm692-relative-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let abs = std::env::current_dir().unwrap().join(&rel);
+    let _ = std::fs::remove_dir_all(&abs);
+    std::fs::create_dir_all(&abs).unwrap();
+    git(&abs, &["init", "-q", "-b", "main"]);
+    git(&abs, &["config", "user.email", "test@example.com"]);
+    git(&abs, &["config", "user.name", "Test"]);
+    std::fs::write(abs.join("README.md"), "hello\n").unwrap();
+    git(&abs, &["add", "."]);
+    git(&abs, &["commit", "-qm", "init"]);
+
+    core.ensure_project(project_id(), "Test", Some(rel.to_str().unwrap()))
+        .await
+        .unwrap();
+    let created = core.worktree(member, channel, false, false).await.unwrap();
+    let path = std::path::PathBuf::from(created.path.as_deref().unwrap());
+    assert!(
+        path.is_absolute(),
+        "recorded path must be absolute: {path:?}"
+    );
+    assert_eq!(
+        path,
+        abs.join(".chaos")
+            .join("worktrees")
+            .join(format!("bot-{}", channel.0))
+    );
+    assert!(path.join("README.md").exists());
+    // The old bug handed `git -C <root>` a root-relative path, nesting
+    // the checkout a second time under the folder itself.
+    assert!(!abs.join(&rel).exists(), "root was resolved twice");
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&abs);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

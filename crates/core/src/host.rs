@@ -182,6 +182,15 @@ enum Cmd {
         args: Value,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Plans a `chat_worktree` call for a session scope. Carries the
+    /// epoch so a call admitted under a closed or replaced session is
+    /// rejected before any git runs (STRM-692 review).
+    WorktreePlan {
+        scope: Scope,
+        remove: bool,
+        force: bool,
+        reply: oneshot::Sender<Result<crate::engine::WorktreePlanOutcome, PostError>>,
+    },
     AddAgent {
         spec: AgentSpec,
         channel: ChannelId,
@@ -1159,29 +1168,22 @@ async fn run_worktree_tool(
 ) -> Result<Value, String> {
     let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let outcome = run_worktree_operation(
-        tx,
-        rt,
-        operations,
-        scope.agent,
-        scope.channel,
-        remove,
-        force,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let outcome = run_worktree_operation(tx, rt, operations, scope, remove, force)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(mcp::worktree_tool_json(&outcome))
 }
 
 /// Runs plan, Git, and apply as one owned operation. The coordinator lock is
 /// held until apply has updated the store, and the Core-runtime task continues
-/// if its original caller drops the future.
+/// if its original caller drops the future. Planning carries the caller's
+/// [`Scope`], so the actor rejects a closed or replaced session before Git
+/// starts; the git step itself runs off the actor.
 async fn run_worktree_operation(
     tx: &tokio::sync::mpsc::UnboundedSender<Cmd>,
     rt: &tokio::runtime::Handle,
     operations: Arc<tokio::sync::Mutex<()>>,
-    agent: MemberId,
-    channel: ChannelId,
+    scope: Scope,
     remove: bool,
     force: bool,
 ) -> Result<crate::engine::WorktreeOutcome, PostError> {
@@ -1193,12 +1195,13 @@ async fn run_worktree_operation(
         let _guard = guard;
         use crate::engine::WorktreePlanOutcome;
         let (reply, wait) = oneshot::channel();
-        let f: EngineFn = Box::new(move |e, _now| {
-            let r = e.worktree_plan(agent, channel, remove, force);
-            let _ = reply.send(r);
-        });
-        tx.send(Cmd::Engine(f))
-            .map_err(|_| PostError::Store(GONE.into()))?;
+        tx.send(Cmd::WorktreePlan {
+            scope,
+            remove,
+            force,
+            reply,
+        })
+        .map_err(|_| PostError::Store(GONE.into()))?;
         let plan = wait.await.map_err(|_| PostError::Store(GONE.into()))??;
         match plan {
             WorktreePlanOutcome::Done(outcome) => Ok(outcome),
@@ -1211,7 +1214,7 @@ async fn run_worktree_operation(
                     .map_err(PostError::Worktree)?;
                 let (reply, wait) = oneshot::channel();
                 let f: EngineFn = Box::new(move |e, now| {
-                    let r = e.worktree_apply(now, agent, channel, &plan, created);
+                    let r = e.worktree_apply(now, scope.agent, scope.channel, &plan, created);
                     let _ = reply.send(r);
                 });
                 tx.send(Cmd::Engine(f))
@@ -1906,8 +1909,11 @@ impl Core {
             &self.tx,
             &self.rt,
             self.worktree_operations.clone(),
-            member,
-            channel,
+            Scope {
+                agent: member,
+                channel,
+                epoch: 0,
+            },
             remove,
             force,
         )
@@ -2285,10 +2291,16 @@ impl Core {
         if name == "chat_worktree" {
             let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let outcome = self
-                .worktree(scope.agent, scope.channel, remove, force)
-                .await
-                .map_err(|e| e.to_string())?;
+            let outcome = run_worktree_operation(
+                &self.tx,
+                &self.rt,
+                self.worktree_operations.clone(),
+                scope,
+                remove,
+                force,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             return Ok(mcp::worktree_tool_json(&outcome));
         }
         let name = name.to_string();
@@ -2799,6 +2811,18 @@ fn sync_human_nickname(
 }
 
 impl Actor {
+    /// Whether `scope` still names the live session for its agent and
+    /// channel. Epoch 0 is the in-process/UI path, which has no session
+    /// epoch to check.
+    fn session_open(&self, scope: Scope) -> bool {
+        scope.epoch == 0
+            || self
+                .slots
+                .get(&(scope.agent, scope.channel))
+                .map(|s| s.epoch)
+                == Some(scope.epoch)
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         // Recovery queued its dispatches in `Engine::new`. Apply them before
         // the first command, so they are held for the roster even when that
@@ -2838,19 +2862,27 @@ impl Actor {
                 args,
                 reply,
             } => {
-                let r = if scope.epoch != 0
-                    && self
-                        .slots
-                        .get(&(scope.agent, scope.channel))
-                        .map(|s| s.epoch)
-                        != Some(scope.epoch)
-                {
-                    Err("session closed".to_string())
-                } else {
+                let r = if self.session_open(scope) {
                     let out =
                         mcp::call_tool(&mut self.engine, now, scope, &name, &args).map_err(|e| e.0);
                     self.recheck_blocked_dispatches();
                     out
+                } else {
+                    Err("session closed".to_string())
+                };
+                let _ = reply.send(r);
+            }
+            Cmd::WorktreePlan {
+                scope,
+                remove,
+                force,
+                reply,
+            } => {
+                let r = if self.session_open(scope) {
+                    self.engine
+                        .worktree_plan(scope.agent, scope.channel, remove, force)
+                } else {
+                    Err(PostError::SessionClosed)
                 };
                 let _ = reply.send(r);
             }

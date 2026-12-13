@@ -146,6 +146,9 @@ pub enum PostError {
         retry_after_ms: Millis,
     },
     Store(String),
+    /// The call named a session epoch the actor no longer has open
+    /// (closed or replaced); the request is refused before any work.
+    SessionClosed,
     /// A git worktree the agent chose could not be created or removed
     /// (STRM-692); the message says why, in git's or the check's words.
     Worktree(String),
@@ -165,6 +168,7 @@ impl std::fmt::Display for PostError {
                 write!(f, "rate_limited: retry after {retry_after_ms} ms")
             }
             PostError::Store(e) => write!(f, "store error: {e}"),
+            PostError::SessionClosed => f.write_str("session closed"),
             PostError::Worktree(e) => write!(f, "worktree error: {e}"),
         }
     }
@@ -1689,7 +1693,13 @@ impl Engine {
         let root = project.root_path.clone().ok_or_else(|| {
             PostError::Worktree("this project has no folder on this machine".into())
         })?;
-        let root = std::path::PathBuf::from(root.as_ref());
+        // Make the folder absolute before deriving paths: Git's `-C`
+        // would otherwise resolve a relative root twice (once for the
+        // checkout, once for the path handed to `worktree add`).
+        let raw: &str = root.as_ref();
+        let root = std::path::absolute(raw).map_err(|e| {
+            PostError::Worktree(format!("could not resolve project folder {raw}: {e}"))
+        })?;
         let handle = member.handle.clone();
         let det_path =
             crate::worktree::path_for(&root, &handle, channel).map_err(PostError::Worktree)?;
@@ -1793,6 +1803,29 @@ impl Engine {
         let branch: Arc<str> = Arc::from(plan.branch.clone());
         match plan.action {
             WorktreeAction::Create => {
+                // The project may have been pointed at another folder
+                // while git ran off the actor. Both the check and the
+                // insert happen inside the actor, so a checkout for a
+                // superseded root can never become the recorded choice.
+                let project_id = self
+                    .store
+                    .project_for_channel(channel)
+                    .ok_or(PostError::UnknownChannel)?;
+                let project = self
+                    .store
+                    .project(&project_id)?
+                    .ok_or(PostError::UnknownChannel)?;
+                let current = project
+                    .root_path
+                    .as_deref()
+                    .and_then(|root| std::path::absolute(root).ok());
+                if current.as_deref() != Some(plan.root.as_path()) {
+                    return Err(PostError::Worktree(format!(
+                        "the project folder changed while {} was being created; \
+                         no worktree was recorded",
+                        plan.path.display()
+                    )));
+                }
                 self.store.insert_agent_worktree(&AgentWorktree {
                     agent,
                     channel,

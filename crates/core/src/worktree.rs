@@ -13,8 +13,9 @@
 //! This module only runs git. Callers run it off the core actor (the
 //! host's `spawn_blocking` path) — every git subprocess here is
 //! time-bounded so a waiting hook cannot hang a caller forever, and
-//! output is drained while the deadline runs so an inherited pipe
-//! cannot extend that wait either.
+//! output goes to private capture files rather than pipes so a hook
+//! descendant that inherits the descriptor cannot outlive the deadline
+//! by keeping a reader blocked.
 //!
 //! Safety is deliberately conservative: repository-location variables
 //! are scrubbed from the environment, an existing checkout is only
@@ -23,10 +24,11 @@
 //! edits hidden by assume-unchanged/skip-worktree as well as ordinary
 //! dirty state. The branch is always kept.
 
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::types::ChannelId;
@@ -70,48 +72,90 @@ fn git_command(dir: &Path) -> Command {
     cmd
 }
 
-/// Reads one pipe to EOF on its own thread. The receiver bounds the
-/// caller's wait; a child that leaves an inherited pipe open can only
-/// delay that reader, never `git()`.
-fn drain(mut pipe: impl Read + Send + 'static, tx: mpsc::Sender<std::io::Result<Vec<u8>>>) {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = tx.send(pipe.read_to_end(&mut buf).map(|_| buf));
-    });
+/// A private capture file for a git subprocess's output. Files rather
+/// than pipes: a hook descendant that inherits the descriptor can never
+/// keep a reader thread alive after the deadline, because there is no
+/// reader waiting on EOF — the file is read once the child is reaped.
+struct Capture {
+    path: PathBuf,
+    file: File,
 }
 
-fn collect(
-    rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    deadline: Instant,
-    what: &str,
-) -> Result<Vec<u8>, String> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    rx.recv_timeout(remaining)
-        .map_err(|_| {
-            format!(
-                "{what} did not close before the {}s timeout",
-                GIT_TIMEOUT.as_secs()
-            )
-        })?
-        .map_err(|e| format!("could not read {what}: {e}"))
+impl Capture {
+    fn new() -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        loop {
+            let path = dir.join(format!(
+                "chaos-git-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => return Ok(Self { path, file }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("could not create a git output file: {e}")),
+            }
+        }
+    }
+
+    fn contents(&mut self) -> Result<Vec<u8>, String> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| {
+                let mut buf = Vec::new();
+                self.file.read_to_end(&mut buf).map(|_| buf)
+            })
+            .map_err(|e| format!("could not read git output: {e}"))
+    }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Runs git with an optional stdin payload. Output goes to capture
+/// files, so a child (or a hook descendant) holding the write end open
+/// cannot extend the caller's wait past [`GIT_TIMEOUT`]; a timed-out
+/// child is killed and nothing is read back.
+fn git_input(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    let mut out = Capture::new()?;
+    let mut err = Capture::new()?;
+    let stdout = out
+        .file
+        .try_clone()
+        .map_err(|e| format!("could not capture git stdout: {e}"))?;
+    let stderr = err
+        .file
+        .try_clone()
+        .map_err(|e| format!("could not capture git stderr: {e}"))?;
     let mut cmd = git_command(dir);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "could not capture git stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "could not capture git stderr".to_string())?;
-    let (tx_out, rx_out) = mpsc::channel();
-    let (tx_err, rx_err) = mpsc::channel();
-    drain(stdout, tx_out);
-    drain(stderr, tx_err);
+    if let Some(data) = input {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "could not open git stdin".to_string())?;
+        stdin
+            .write_all(data)
+            .map_err(|e| format!("could not write to git: {e}"))?;
+        // Dropping closes stdin, so git sees EOF.
+    }
 
     let deadline = Instant::now() + GIT_TIMEOUT;
     let status = loop {
@@ -134,17 +178,18 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
             }
         }
     };
-    // The child is reaped, but a hook's background child can still hold
-    // the pipes. Collection shares the same deadline instead of waiting
-    // on those handles without a bound.
-    let out = collect(rx_out, deadline, "git stdout")?;
-    let err = collect(rx_err, deadline, "git stderr")?;
+    let out = out.contents()?;
+    let err = err.contents()?;
     if status.success() {
         Ok(String::from_utf8_lossy(&out).into_owned())
     } else {
         let stderr = String::from_utf8_lossy(&err);
         Err(format!("git {} failed: {}", args.join(" "), stderr.trim()))
     }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_input(dir, args, None)
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {
@@ -198,36 +243,100 @@ fn verify_worktree(root: &Path, path: &Path, branch: Option<&str>) -> Result<(),
     Ok(())
 }
 
-/// Tracked files whose edits `git status` hides because they are
-/// marked assume-unchanged or skip-worktree. Comparing each flagged
-/// file's filtered hash with its index blob catches the edit without
-/// refreshing or otherwise changing the live index.
+/// The directories a cone-mode sparse checkout includes. `None` when
+/// sparse checkout is off or not in cone mode: non-cone patterns are
+/// gitignore-style and not evaluated here, so a missing flagged file
+/// stays a hidden deletion (the safe refusal).
+struct SparseCone {
+    dirs: Vec<String>,
+}
+
+impl SparseCone {
+    /// Whether `file` sits outside every included directory. Files at
+    /// the repository root are always in the cone.
+    fn excludes(&self, file: &str) -> bool {
+        if !file.contains('/') {
+            return false;
+        }
+        !self.dirs.iter().any(|dir| {
+            file == dir
+                || file
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}
+
+fn sparse_cone(path: &Path) -> Option<SparseCone> {
+    let enabled = |key: &str| {
+        git(path, &["config", "--bool", key])
+            .ok()
+            .is_some_and(|v| v.trim() == "true")
+    };
+    if !enabled("core.sparseCheckout") || !enabled("core.sparseCheckoutCone") {
+        return None;
+    }
+    let list = git(path, &["sparse-checkout", "list"]).ok()?;
+    let dirs = list
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.trim_end_matches('/').to_string())
+        .collect();
+    Some(SparseCone { dirs })
+}
+
+/// Tracked files whose edits (or deletions) `git status` hides because
+/// they are marked assume-unchanged or skip-worktree. Flag and index
+/// metadata come from one `ls-files` listing compared against each
+/// file's own entry, never a pathspec lookup that a bracketed name
+/// could widen. Regular files compare their filtered hash; symlinks
+/// compare the link text the index stores. A skip-worktree path that a
+/// cone-mode sparse checkout excludes is absent by design and skipped.
 fn hidden_tracked_edits(path: &Path) -> Result<Vec<String>, String> {
-    let listed = git(path, &["ls-files", "-v", "-z"])?;
+    let listed = git(path, &["ls-files", "-v", "-s", "-z"])?;
     let mut hidden = Vec::new();
+    let mut sparse: Option<Option<SparseCone>> = None;
     for entry in listed.split('\0') {
-        let Some((tag, file)) = entry.split_once(' ') else {
-            continue;
-        };
-        let flagged = tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase());
-        if !flagged || file.is_empty() {
+        if entry.is_empty() {
             continue;
         }
-        let index = git(path, &["ls-files", "-s", "--", file])?;
-        let Some(line) = index.lines().next() else {
+        let Some((meta, file)) = entry.split_once('\t') else {
             continue;
         };
-        let mut parts = line.split_whitespace();
+        let mut parts = meta.split(' ');
+        let tag = parts.next().unwrap_or("");
         let mode = parts.next().unwrap_or("");
         let sha = parts.next().unwrap_or("");
+        let flagged = tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase());
         // Submodules are covered by `status --ignore-submodules=none`.
-        if mode == "160000" || sha.is_empty() {
+        if !flagged || file.is_empty() || sha.is_empty() || mode == "160000" {
             continue;
         }
-        let hash = git(
-            path,
-            &["hash-object", &format!("--path={file}"), "--", file],
-        );
+        let full = path.join(file);
+        if std::fs::symlink_metadata(&full).is_err() {
+            let cone = sparse.get_or_insert_with(|| sparse_cone(path));
+            if tag == "S" && cone.as_ref().is_some_and(|c| c.excludes(file)) {
+                continue;
+            }
+            hidden.push(file.to_string());
+            continue;
+        }
+        let hash = if mode == "120000" {
+            match std::fs::read_link(&full) {
+                Ok(target) => git_input(
+                    path,
+                    &["hash-object", "--stdin"],
+                    Some(target.as_os_str().as_encoded_bytes()),
+                ),
+                Err(e) => Err(format!("could not read link {}: {e}", full.display())),
+            }
+        } else {
+            git(
+                path,
+                &["hash-object", &format!("--path={file}"), "--", file],
+            )
+        };
         match hash {
             Ok(hash) if hash.trim() == sha => {}
             _ => hidden.push(file.to_string()),
@@ -363,11 +472,12 @@ pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, 
 /// work. The branch is kept either way. Tracked modifications and
 /// untracked files always refuse, including edits hidden from
 /// `git status` by assume-unchanged/skip-worktree. Ignored files
-/// (build output and the like) also refuse unless `force_ignored`,
-/// in which case only ignored files are cleaned (`git clean -fdX`)
-/// before removal: keeping the branch cannot recover an ignored
-/// file's contents, so deleting one is an explicit choice, never a
-/// silent side effect.
+/// (build output and the like) also refuse unless `force_ignored`, in
+/// which case they are discarded together with the checkout: keeping
+/// the branch cannot recover an ignored file's contents, so deleting
+/// one is an explicit choice, never a silent side effect. Git's own
+/// removal checks (a locked worktree, for instance) run first and can
+/// only refuse, never lose the ignored files.
 pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
     if !exists(path) {
         return Err(format!("{} is not a worktree", path.display()));
@@ -409,18 +519,20 @@ pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), Strin
             "--ignored=matching",
         ],
     )?;
-    if !ignored.trim().is_empty() {
-        if !force_ignored {
-            let n = ignored.lines().count();
-            return Err(format!(
-                "{} has {n} ignored file entr{} and no other changes; \
-                 remove them yourself or pass force to discard ignored files with the checkout",
-                path.display(),
-                if n == 1 { "y" } else { "ies" }
-            ));
-        }
-        git(path, &["clean", "-fdX"])?;
+    if !ignored.trim().is_empty() && !force_ignored {
+        let n = ignored.lines().count();
+        return Err(format!(
+            "{} has {n} ignored file entr{} and no other changes; \
+             remove them yourself or pass force to discard ignored files with the checkout",
+            path.display(),
+            if n == 1 { "y" } else { "ies" }
+        ));
     }
+    // `git worktree remove` deletes the checkout (ignored files with it)
+    // and checks for blockers such as a locked worktree before touching
+    // anything. Do not pre-clean: a refusal must leave ignored files in
+    // place, and `force` only authorizes losing them together with the
+    // checkout, never bypassing git's own checks.
     git(root, &["worktree", "remove", &path.to_string_lossy()])?;
     Ok(())
 }
@@ -677,6 +789,131 @@ mod tests {
         std::fs::remove_file(wt.path.join("scratch.txt")).unwrap();
         // Clean removal still works with that config in place.
         remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flagged_files_are_compared_with_their_own_index_entry() {
+        let root = repo("bracketed");
+        let run = |args: &[&str]| {
+            let out = git_command(&root).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        // `z[1]` is also a pathspec that matches `z1`: a per-file
+        // `ls-files -s -- <name>` lookup could compare the wrong row.
+        std::fs::write(root.join("z1"), "sibling\n").unwrap();
+        std::fs::write(root.join("z[1]"), "flagged\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "bracketed names"]);
+        let wt = ensure(&root, "bot", ChannelId(9)).unwrap();
+        let run_wt = |args: &[&str]| {
+            let out = git_command(&wt.path).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+
+        // A clean flagged file is not a hidden edit, even though its
+        // pathspec also names a sibling with a different hash.
+        run_wt(&["update-index", "--assume-unchanged", "z[1]"]);
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+
+        let again = ensure(&root, "bot", ChannelId(9)).unwrap();
+        let run_again = |args: &[&str]| {
+            let out = git_command(&again.path).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run_again(&["update-index", "--assume-unchanged", "z[1]"]);
+        std::fs::write(again.path.join("z[1]"), "edited\n").unwrap();
+        let err = remove(&root, &again.path, false).unwrap_err();
+        assert!(err.contains("hidden"), "error was: {err}");
+        assert!(again.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flagged_symlinks_compare_the_link_text() {
+        #[cfg(unix)]
+        {
+            let root = repo("symlink");
+            std::fs::write(root.join("target.txt"), "target\n").unwrap();
+            std::os::unix::fs::symlink("target.txt", root.join("link.txt")).unwrap();
+            let out = git_command(&root).args(["add", "."]).output().unwrap();
+            assert!(out.status.success());
+            let out = git_command(&root)
+                .args(["commit", "-qm", "symlink"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+
+            let wt = ensure(&root, "bot", ChannelId(10)).unwrap();
+            let run = |args: &[&str]| {
+                let out = git_command(&wt.path).args(args).output().unwrap();
+                assert!(out.status.success(), "git {args:?} failed");
+            };
+            // Unchanged link text hashes like the index blob, not the
+            // target file's contents.
+            run(&["update-index", "--assume-unchanged", "link.txt"]);
+            remove(&root, &wt.path, false).unwrap();
+            assert!(!wt.path.exists());
+
+            let again = ensure(&root, "bot", ChannelId(10)).unwrap();
+            run(&["update-index", "--assume-unchanged", "link.txt"]);
+            std::fs::remove_file(again.path.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink("other.txt", again.path.join("link.txt")).unwrap();
+            let err = remove(&root, &again.path, false).unwrap_err();
+            assert!(err.contains("hidden"), "error was: {err}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn intentional_sparse_absences_do_not_block_removal() {
+        let root = repo("sparse");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("src/included.txt"), "included\n").unwrap();
+        std::fs::write(root.join("other/excluded.txt"), "excluded\n").unwrap();
+        let run = |args: &[&str]| {
+            let out = git_command(&root).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run(&["add", "."]);
+        run(&["commit", "-qm", "sparse candidates"]);
+        run(&["sparse-checkout", "set", "src"]);
+
+        let wt = ensure(&root, "bot", ChannelId(11)).unwrap();
+        assert!(
+            !wt.path.join("other/excluded.txt").exists(),
+            "sparse checkout should omit the excluded file"
+        );
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_locked_worktree_keeps_ignored_files_when_forced_removal_fails() {
+        let root = repo("locked");
+        std::fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+        let run = |args: &[&str]| {
+            let out = git_command(&root).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run(&["add", ".gitignore"]);
+        run(&["commit", "-qm", "ignore scratch"]);
+        let wt = ensure(&root, "bot", ChannelId(12)).unwrap();
+        std::fs::write(wt.path.join("scratch.ignored"), "keep me\n").unwrap();
+        run(&["worktree", "lock", wt.path.to_str().unwrap()]);
+
+        // `force` authorizes losing ignored files with the checkout, not
+        // bypassing git's lock: the refusal must leave them in place.
+        let err = remove(&root, &wt.path, true).unwrap_err();
+        assert!(err.contains("locked"), "error was: {err}");
+        assert!(wt.path.join("scratch.ignored").exists());
+
+        run(&["worktree", "unlock", wt.path.to_str().unwrap()]);
+        remove(&root, &wt.path, true).unwrap();
         assert!(!wt.path.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
