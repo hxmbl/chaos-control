@@ -1058,10 +1058,72 @@ pub fn index_text(notes: &[NoteMeta]) -> String {
     out
 }
 
+/// The subset of `metas` git would share: notes git ignores in
+/// this project (untracked and matched by exclude rules) are
+/// kept out of the generated, shareable `INDEX.md`, so committing
+/// the index cannot disclose a locally-excluded note's file name
+/// or title. Tracked notes are included (git does not report
+/// tracked files as ignored). Best effort: when git is
+/// unavailable or errors, every note is included, as before.
+/// The tool listing itself is unaffected — local notes remain
+/// listed and readable through the tool.
+fn shareable_metas(root: &Path, metas: &[NoteMeta]) -> Vec<NoteMeta> {
+    let ignored = git_ignored_file_names(root, metas);
+    if ignored.is_empty() {
+        return metas.to_vec();
+    }
+    metas
+        .iter()
+        .filter(|m| !ignored.contains(&m.file_name))
+        .cloned()
+        .collect()
+}
+
+fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::HashSet<String> {
+    use std::io::Write as _;
+    let mut ignored = std::collections::HashSet::new();
+    if metas.is_empty() {
+        return ignored;
+    }
+    let mut child = match std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return ignored,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for meta in metas {
+            let _ = write!(stdin, "{KNOWLEDGE_DIR_LABEL}/{}\0", meta.file_name);
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return ignored;
+    };
+    // Exit 0 = some paths ignored, 1 = none; anything else is an
+    // error (not a repo, no git, ...) — include everything.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return ignored;
+    }
+    for path in output.stdout.split(|b| *b == 0) {
+        if let Ok(path) = std::str::from_utf8(path)
+            && let Some(name) = path.strip_prefix(&format!("{KNOWLEDGE_DIR_LABEL}/"))
+        {
+            ignored.insert(name.to_string());
+        }
+    }
+    ignored
+}
+
 /// The listing plus its generated index, for readers.
 pub fn snapshot(root: &Path) -> Result<Snapshot> {
     let notes = list(root)?;
-    let index = index_text(&notes);
+    let index = index_text(&shareable_metas(root, &notes));
     Ok(Snapshot { notes, index })
 }
 
@@ -1198,7 +1260,7 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     );
     metas.push(meta);
     metas.sort_by(|a, b| a.topic.cmp(&b.topic));
-    let index = index_text(&metas);
+    let index = index_text(&shareable_metas(root, &metas));
     // Recheck the directory and any existing entry at the
     // mutation boundary, after the index build: a swap during
     // that interval is refused instead of renamed through.
@@ -1280,7 +1342,7 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     // clean-refusal reason as `write`.
     let mut metas = list_in_dir(&dir)?;
     metas.retain(|meta| meta.topic != actual_topic && meta.file_name != entry.file_name);
-    let index = index_text(&metas);
+    let index = index_text(&shareable_metas(root, &metas));
     // Recheck at the mutation boundary (after the index build),
     // as in `write`: a swapped directory or entry is refused
     // instead of removed through the pathname.
@@ -1902,6 +1964,54 @@ mod tests {
             read(&root, "pipe"),
             Err(KnowledgeError::Io(_)) | Err(KnowledgeError::UnsafePath(_))
         ));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn git_ignored_notes_stay_out_of_the_generated_index() {
+        let root = temp_root("gitignoredindex");
+        // A real git repo where one note is locally excluded.
+        let git_ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !git_ok {
+            cleanup(&root);
+            return;
+        }
+        fs::write(dir(&root).join("secret.md"), "# Secret title\nlocal only\n").unwrap();
+        fs::write(
+            root.join(".git/info/exclude"),
+            ".chaos/knowledge/secret.md\n",
+        )
+        .unwrap();
+
+        // A tool write elsewhere regenerates the index: the
+        // ignored note stays readable/listable through the tool,
+        // but its name and title must not reach the shareable
+        // INDEX.md (on disk, returned, or in snapshots).
+        let written = write(&root, "public-note", "# Public\nbody").unwrap();
+        assert!(!written.index.contains("secret"), "{}", written.index);
+        assert!(written.index.contains("public-note"), "{}", written.index);
+        let on_disk = fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap();
+        assert!(!on_disk.contains("secret"), "{on_disk}");
+        assert!(
+            !snapshot(&root).unwrap().index.contains("secret"),
+            "snapshot index agrees"
+        );
+        let topics: Vec<String> = list(&root)
+            .unwrap()
+            .iter()
+            .map(|n| n.topic.clone())
+            .collect();
+        assert!(topics.contains(&"secret".to_string()), "{topics:?}");
+        assert_eq!(
+            read(&root, "secret").unwrap().body,
+            "# Secret title\nlocal only\n"
+        );
         cleanup(&root);
     }
 

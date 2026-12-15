@@ -524,16 +524,50 @@ fn migrated_legacy_block(text: &str) -> Option<String> {
 /// removes exact app-managed legacy blocks wherever they occur
 /// (above the scheme they exclude the `.chaos/` directory
 /// itself, which no child exception can undo; below it they win
-/// as the last match), drops every staging-exclusion line —
-/// current or superseded namespace — wherever it sits, and
-/// inserts the current staging patterns immediately after the
-/// contiguous core block, after the exceptions they must
-/// follow. Rules outside the managed block are preserved.
+/// as the last match), drops the staging-exclusion lines
+/// inside the managed block region (current or superseded
+/// namespace; identical operator lines elsewhere are preserved
+/// as theirs), and inserts the current staging patterns
+/// immediately after the contiguous core block, after the
+/// exceptions they must follow. Rules outside the managed
+/// block are preserved.
 /// `None` when the file is already canonical.
 fn scheme_upgrade(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
-    core_block_pos(&lines)?;
+    let core_pos = core_block_pos(&lines)?;
     let staging_lines: Vec<&str> = GIT_EXCLUDE_PATTERNS[GIT_EXCLUDE_CORE_PATTERNS..].to_vec();
+    let is_staging = |trimmed: &str| {
+        LEGACY_STAGING_PATTERNS.contains(&trimmed) || staging_lines.contains(&trimmed)
+    };
+    let is_managed = |trimmed: &str| {
+        trimmed == GIT_EXCLUDE_HEADER
+            || GIT_EXCLUDE_PATTERNS.contains(&trimmed)
+            || LEGACY_STAGING_PATTERNS.contains(&trimmed)
+    };
+    // The managed region: the header (when present) plus the
+    // contiguous managed lines after it, bounded by the block's
+    // own length — plus any staging lines immediately before it
+    // (misplaced managed copies). Only staging lines inside this
+    // region are ours to retire/reinsert; identical lines an
+    // operator wrote elsewhere are theirs and stay untouched.
+    let header_pos = lines.iter().position(|l| l.trim() == GIT_EXCLUDE_HEADER);
+    let region_start = header_pos.unwrap_or(core_pos);
+    let max_region = if header_pos.is_some() {
+        1 + GIT_EXCLUDE_PATTERNS.len()
+    } else {
+        GIT_EXCLUDE_PATTERNS.len()
+    };
+    let mut region_end = region_start;
+    while region_end < lines.len()
+        && region_end - region_start < max_region
+        && is_managed(lines[region_end].trim())
+    {
+        region_end += 1;
+    }
+    let mut region_begin = region_start;
+    while region_begin > 0 && is_staging(lines[region_begin - 1].trim()) {
+        region_begin -= 1;
+    }
     let mut kept: Vec<&str> = Vec::with_capacity(lines.len() + staging_lines.len());
     let mut i = 0;
     while i < lines.len() {
@@ -542,7 +576,7 @@ fn scheme_upgrade(text: &str) -> Option<String> {
             && lines.get(i + 1).is_some_and(|l| l.trim() == ".chaos/")
         {
             i += 2;
-        } else if LEGACY_STAGING_PATTERNS.contains(&trimmed) || staging_lines.contains(&trimmed) {
+        } else if (region_begin..region_end).contains(&i) && is_staging(trimmed) {
             i += 1;
         } else {
             kept.push(lines[i]);
@@ -776,18 +810,20 @@ fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
         // First install goes through the same staged replacement
         // as migration: a failed multi-line append could otherwise
         // leave the hide patterns installed without the knowledge
-        // exceptions behind them.
+        // exceptions behind them. The block is placed *before*
+        // the existing contents, so operator rules already in the
+        // file (e.g. an explicit exclusion for one knowledge
+        // note) keep their precedence over the new exceptions
+        // instead of being silently reversed by them.
         std::fs::create_dir_all(&info)?;
-        let mut installed = existing.clone();
-        if !installed.is_empty() && !installed.ends_with('\n') {
-            installed.push('\n');
-        }
+        let mut installed = String::new();
         installed.push_str(GIT_EXCLUDE_HEADER);
         installed.push('\n');
         for pattern in GIT_EXCLUDE_PATTERNS {
             installed.push_str(pattern);
             installed.push('\n');
         }
+        installed.push_str(&existing);
         if atomic_rewrite(&path, &installed, &existing)? {
             return Ok(true);
         }
@@ -1127,7 +1163,14 @@ mod tests {
              !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n\
              .chaos/knowledge/.staging-*.tmp\n**/.chaos/knowledge/.staging-*.tmp\n"
         ));
-        assert!(text.starts_with("# git ls-files --others\n*.log\n"));
+        // The managed block is installed before the operator's
+        // existing rules, whose precedence it must not reverse.
+        assert!(text.starts_with(GIT_EXCLUDE_HEADER), "{text}");
+        assert!(
+            text.find("# git ls-files --others\n*.log")
+                .is_some_and(|pos| pos > text.find("!**/.chaos/knowledge/**").unwrap()),
+            "existing rules follow the managed block: {text}"
+        );
         assert_eq!(
             std::fs::read_to_string(repo.join(".gitignore")).unwrap(),
             "target/\n"
@@ -1398,7 +1441,8 @@ mod tests {
             "the operator's symlink is not replaced"
         );
         let text = std::fs::read_to_string(&target).unwrap();
-        assert!(text.starts_with("*.log\n"), "{text}");
+        assert!(text.starts_with(GIT_EXCLUDE_HEADER), "{text}");
+        assert!(text.contains("*.log\n"), "{text}");
         assert!(text.contains("!.chaos/knowledge/**"), "{text}");
         assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
         let _ = std::fs::remove_dir_all(&repo);
@@ -1495,6 +1539,91 @@ mod tests {
         let text = std::fs::read_to_string(&final_target).unwrap();
         assert!(text.contains("!.chaos/knowledge/**"), "{text}");
         assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn first_install_preserves_an_existing_knowledge_exclusion() {
+        // The operator already excluded one note. Installing the
+        // managed block after it would put the knowledge
+        // exceptions last and silently un-exclude the note, so
+        // the block goes before the existing contents.
+        let repo = temp("exclude-first-secret");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        std::fs::write(&path, "*.log\n.chaos/knowledge/secret.md\n").unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let exceptions = text.rfind("!**/.chaos/knowledge/**").unwrap();
+        let secret = text.rfind(".chaos/knowledge/secret.md").unwrap();
+        assert!(
+            secret > exceptions,
+            "existing exclusion stays effective: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_customized_core_block_is_not_silently_superseded() {
+        // An exclusion inserted inside the installed block breaks
+        // contiguity; reopening must not append a fresh block
+        // after it (which would reverse the exclusion). The
+        // prepend path keeps the operator's line last.
+        let repo = temp("exclude-customized");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let path = repo.join(".git/info/exclude");
+        let installed = std::fs::read_to_string(&path).unwrap();
+        // Break contiguity with an operator line inside the block
+        // and put the exclusion after every exception (where it
+        // is effective): reopening must not supersede it.
+        let customized = installed
+            .replace(
+                "!.chaos/knowledge/\n",
+                "!.chaos/knowledge/\n# operator addition\n",
+            )
+            .replace(
+                "!**/.chaos/knowledge/**\n",
+                "!**/.chaos/knowledge/**\n.chaos/knowledge/secret.md\n",
+            );
+        assert_ne!(customized, installed);
+        std::fs::write(&path, &customized).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let exceptions = text.rfind("!**/.chaos/knowledge/**").unwrap();
+        let secret = text.rfind(".chaos/knowledge/secret.md").unwrap();
+        assert!(
+            secret > exceptions,
+            "customized exclusion stays effective: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn an_operators_own_staging_line_outside_the_block_survives() {
+        // A `.tmp-*` exclusion the operator wrote for their own
+        // drafts (same text as the superseded staging pattern)
+        // sits outside the managed region: upgrades must not
+        // delete what they cannot prove is theirs.
+        let repo = temp("exclude-operator-staging");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let path = repo.join(".git/info/exclude");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(f, ".chaos/knowledge/.tmp-*").unwrap();
+        }
+        assert!(!exclude_from_git(&repo).unwrap(), "nothing to upgrade");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.lines().any(|l| l.trim() == ".chaos/knowledge/.tmp-*"),
+            "operator line preserved: {text}"
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 

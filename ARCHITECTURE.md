@@ -235,7 +235,22 @@ the local state before committing. Installs are staged rewrites and need
 permission to create a sibling temp file; a directory that only allows
 appending the existing file cannot be installed automatically (the failure
 is logged and the previous policy left intact), so add the rules by hand
-and verify with `git status` there. (The app does remove its own legacy
+— in this order, after any existing operator rules they must not override
+(existing exclusions stay effective when they follow these lines) — and
+verify with `git status` there:
+
+```
+.chaos/*
+**/.chaos/*
+!.chaos/knowledge/
+!**/.chaos/knowledge/
+!.chaos/knowledge/**
+!**/.chaos/knowledge/**
+.chaos/knowledge/.staging-*.tmp
+**/.chaos/knowledge/.staging-*.tmp
+```
+
+(The app does remove its own legacy
 broad block again if an older build appended it after the scheme.) The
 generated `INDEX.md` lists every note in the folder, including locally
 excluded ones — committing it discloses their file names and titles.
