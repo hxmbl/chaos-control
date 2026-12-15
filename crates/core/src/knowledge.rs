@@ -460,9 +460,17 @@ fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
                 // stripped form ends in a space, it is `.md`,
                 // a device name, ...): the full file name is
                 // the identifier that can be asked for, when
-                // it validates. `.md` stems are the lone
-                // `guide.md` short ID case — that validates.
-                || topic_candidates(&ids[i]).is_err();
+                // it validates.
+                || topic_candidates(&ids[i]).is_err()
+                // A stem itself ending in `.md` (`guide.md` from
+                // `guide.md.md`): advertise the stable full file
+                // name — the identifier destructive resolution
+                // accepts — provided the file name validates.
+                // (When it does not, e.g. overlong stems, the
+                // short stem stays listed for read/write and
+                // delete by exact file name still works.)
+                || (strip_md_suffix(&ids[i]).is_some()
+                    && topic_candidates(&scanned[i].file_name).is_ok());
             if collides {
                 ids[i] = scanned[i].file_name.clone();
                 changed = true;
@@ -481,6 +489,21 @@ fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
 /// different note, and the identity passes the same request
 /// validation a caller gets. Files failing this remain ordinary
 /// files a peer can open directly; they are simply not topics.
+/// Whether `name` is a single safe file name (no separators,
+/// drives, controls, or dot segments) — the validated form an
+/// exact-file-name delete accepts without request-length limits.
+fn is_single_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.ends_with('.')
+        && !name.ends_with(' ')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.chars().any(|c| c.is_control())
+}
+
 fn listed_eligible(entry: &Scanned, identity: &str) -> bool {
     entry.is_file
         && !entry.is_symlink
@@ -521,8 +544,9 @@ fn pick_stage(topic: &str, scanned: &[Scanned], picks: Vec<usize>) -> Result<Opt
 /// so a repeated delete of the same string would otherwise
 /// drift onto the next note; a full file name cannot drift —
 /// when it is gone, the delete fails closed. Unsuffixed stems
-/// keep the ordinary exact/case-insensitive stem matching,
-/// which is stable (a file's stem never changes).
+/// keep exact stem matching, which is stable (a file's stem
+/// never changes); case-insensitive stem aliases are refused
+/// for the same retry-drift reason.
 fn resolve_delete_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
     let trimmed = topic.trim();
     let exact_file = picks_of(scanned, &|s: &Scanned| s.file_name == trimmed);
@@ -532,12 +556,15 @@ fn resolve_delete_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize
     if strip_md_suffix(trimmed).is_some() {
         return Ok(None);
     }
+    // Exact stem only — no case-insensitive stem stage: with
+    // `Alpha.md` and `alpha.md` both filed, a retry of
+    // `delete("Alpha")` after it lands must not drift onto the
+    // surviving case variant. (Case-insensitive *reads* keep
+    // working; destructive callers use the exact listed stem or
+    // the full file name, and the alias fallback in `delete`
+    // names the stable form.)
     let exact_stem = picks_of(scanned, &|s: &Scanned| s.stem == trimmed);
-    if let Some(index) = pick_stage(trimmed, scanned, exact_stem)? {
-        return Ok(Some(index));
-    }
-    let ci_stem = picks_of(scanned, &|s: &Scanned| same_stem(&s.stem, trimmed));
-    pick_stage(trimmed, scanned, ci_stem)
+    pick_stage(trimmed, scanned, exact_stem)
 }
 
 fn picks_of(scanned: &[Scanned], pred: &dyn Fn(&Scanned) -> bool) -> Vec<usize> {
@@ -615,6 +642,27 @@ fn resolve_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
         }
     }
     Ok(None)
+}
+
+/// Open a note file without blocking on special files: on Unix
+/// the open itself is nonblocking, so a FIFO swapped in after
+/// the scan cannot hang the actor — `verify_opened` then rejects
+/// it by type/identity before any byte is read. (Regular files
+/// are unaffected by O_NONBLOCK.)
+fn open_note_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: Linux 0o4000, macOS/*BSD 0x0004.
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        options.custom_flags(O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// Whether an opened file is still the entry the scan captured:
@@ -839,7 +887,7 @@ fn bounded_title(body: &str, stem: &str) -> String {
 /// core actor. Malformed UTF-8 inside the prefix is unreadable
 /// (the note is skipped by listings, same as before).
 fn read_prefix(entry: &Scanned, path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    let mut file = open_note_file(path)?;
     verify_opened(entry, &file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let mut buf = vec![0u8; max_bytes];
@@ -894,7 +942,7 @@ pub fn read(root: &Path, topic: &str) -> Result<Note> {
     // loaded whole onto the core actor. Tool-written notes are
     // at most MAX_BODY_CHARS, far below this bound; anything
     // larger can be opened as a file directly.
-    let file = match fs::File::open(&path) {
+    let file = match open_note_file(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(KnowledgeError::NotFound(identity));
@@ -990,7 +1038,9 @@ pub fn index_text(notes: &[NoteMeta]) -> String {
          generated — update notes with `chat_knowledge` or by editing files, \
          not this file. It is advisory: regenerated best-effort on each \
          write/delete, so a failure there never blocks the note itself; \
-         the `chat_knowledge` listing is authoritative.\n",
+         the `chat_knowledge` listing is authoritative. It lists every \
+         note in this folder, including any kept out of git locally — \
+         committing it discloses those notes' file names and titles.\n",
     );
     if notes.is_empty() {
         out.push_str(
@@ -1106,13 +1156,17 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
             let stem = candidates[0].clone();
             let file_name = format!("{stem}.md");
             let path = dir.join(&file_name);
-            // The same ID rule as listings: when the stem itself
-            // is not a usable topic (the reserved `index.md`, or
-            // `.md` whose stripped stem is empty), return the
-            // full file name, which round-trips through read,
-            // write, and delete. A lone `guide.md` stem from
-            // `guide.md.md` stays the short ID.
-            let topic = if stem.trim() == stem.as_str() && topic_candidates(&stem).is_ok() {
+            // The same ID rule as listings: when the stem is not
+            // a usable topic (the reserved `index.md`, or `.md`
+            // whose stripped stem is empty), or the stem itself
+            // ends in `.md` (the stable full file name is the
+            // advertised, deletable identifier), return the full
+            // file name, which round-trips through read, write,
+            // and delete.
+            let topic = if stem.trim() == stem.as_str()
+                && strip_md_suffix(&stem).is_none()
+                && topic_candidates(&stem).is_ok()
+            {
                 stem.clone()
             } else {
                 file_name.clone()
@@ -1175,27 +1229,49 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
 /// unreadable or non-UTF-8 note can be removed through the tool;
 /// a symlinked note is refused, never followed or removed through.
 pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
-    let candidates = topic_candidates(topic)?;
+    let trimmed = topic.trim();
     let Some(dir) = existing_dir(root)? else {
+        let candidates = topic_candidates(topic)?;
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
     let scanned = scan_dir(&dir)?;
-    // Destructive resolution is filename-stable (see
-    // `resolve_delete_index`): a repeated delete of the same
-    // string fails closed instead of drifting to the next note
-    // when listed topics demote after a neighbour is removed.
-    let Some(index) = resolve_delete_index(&scanned, topic)? else {
-        // Alias forms read/write accept (short stems ending in
-        // `.md`) are refused here with the stable name, rather
-        // than reported as simply missing.
-        if let Some(alias_index) = resolve_index(&scanned, topic)? {
-            return Err(KnowledgeError::AmbiguousTopic(format!(
-                "\"{}\" identifies a note by alias; delete uses its full file name \"{}\"",
-                topic.trim(),
-                scanned[alias_index].file_name
-            )));
+    // Exact full file name of an existing note first: allows
+    // deleting longer-named notes (whose stem/file name exceed
+    // request-validation length limits) by the one stable,
+    // validated-as-a-single-name form — without loosening
+    // validation for any other form. The generated index file
+    // itself is never deletable this way.
+    let exact_name = is_single_file_name(trimmed)
+        && !trimmed.eq_ignore_ascii_case(INDEX_FILE)
+        && scanned.iter().any(|s| s.file_name == trimmed);
+    let index = if exact_name {
+        scanned.iter().position(|s| s.file_name == trimmed)
+    } else {
+        let candidates = topic_candidates(topic)?;
+        // Destructive resolution is filename-stable (see
+        // `resolve_delete_index`): a repeated delete of the same
+        // string fails closed instead of drifting to the next
+        // note when listed topics demote after a neighbour is
+        // removed.
+        match resolve_delete_index(&scanned, topic)? {
+            Some(index) => Some(index),
+            None => {
+                // Alias forms read/write accept (short stems
+                // ending in `.md`, case variants) are refused
+                // here with the stable name, rather than
+                // reported as simply missing.
+                if let Some(alias_index) = resolve_index(&scanned, topic)? {
+                    return Err(KnowledgeError::AmbiguousTopic(format!(
+                        "\"{}\" identifies a note by alias; delete uses its full file name \"{}\"",
+                        trimmed, scanned[alias_index].file_name
+                    )));
+                }
+                return Err(KnowledgeError::NotFound(candidates[0].clone()));
+            }
         }
-        return Err(KnowledgeError::NotFound(candidates[0].clone()));
+    };
+    let Some(index) = index else {
+        return Err(KnowledgeError::NotFound(trimmed.to_string()));
     };
     let entry = &scanned[index];
     let path = verified_note_path(&dir, entry)?;
@@ -1397,13 +1473,15 @@ mod tests {
         // A topic that itself ends in `.md` is filed with one more
         // suffix, and every name for it reads back the same note.
         let written = write(&root, "guide.md.md", "# Guide\nbody").unwrap();
-        assert_eq!(written.note.topic, "guide.md");
+        // A stem ending in `.md` is advertised and returned
+        // under its stable full file name (the identifier
+        // destructive resolution accepts).
+        assert_eq!(written.note.topic, "guide.md.md");
         assert!(dir(&root).join("guide.md.md").is_file());
-        assert_eq!(read(&root, "guide.md").unwrap(), written.note);
         assert_eq!(read(&root, "guide.md.md").unwrap(), written.note);
         assert_eq!(
             list(&root).unwrap()[0].topic,
-            "guide.md",
+            "guide.md.md",
             "the listing topic round-trips"
         );
 
@@ -1733,7 +1811,7 @@ mod tests {
         let deleted = delete(&root, "guide.md").unwrap();
         assert_eq!(deleted.topic, "guide");
         assert!(!dir(&root).join("guide.md").exists());
-        // The survivor's listed topic demotes to `guide.md`, but
+        // The survivor is listed under its stable full file name;
         // repeating the same destructive request must not drift
         // onto it: delete fails closed and names the stable
         // full file name.
@@ -1744,9 +1822,16 @@ mod tests {
             "names the stable file name to use: {err}"
         );
         assert_eq!(
-            read(&root, "guide.md").unwrap().body,
+            read(&root, "guide.md.md").unwrap().body,
             "# Guide\nlonger\n",
-            "read aliases still work, and the survivor is intact"
+            "the survivor is intact under its stable name"
+        );
+        assert!(
+            matches!(
+                read(&root, "guide.md"),
+                Err(KnowledgeError::AmbiguousTopic(_))
+            ),
+            "the ambiguous short form fails closed for reads too"
         );
         // Deleting by the stable full name works.
         delete(&root, "guide.md.md").unwrap();
@@ -1771,6 +1856,56 @@ mod tests {
     }
 
     #[test]
+    fn longer_named_notes_delete_by_exact_file_name() {
+        // Stem is 62 chars + `.md` (65): listed under that stem
+        // (its full name exceeds request-validation limits), and
+        // deletable by the exact full file name, which the
+        // delete path accepts as a validated single name.
+        let root = temp_root("longdelete");
+        let stem62 = "a".repeat(62);
+        let file_name = format!("{stem62}.md.md");
+        fs::write(dir(&root).join(&file_name), "# Long\nbody\n").unwrap();
+        assert_eq!(list(&root).unwrap()[0].topic, format!("{stem62}.md"));
+        // The short listed stem refuses destructively (retry
+        // drift guard) and names the stable file name...
+        let refused = delete(&root, &format!("{stem62}.md")).unwrap_err();
+        assert!(
+            matches!(refused, KnowledgeError::AmbiguousTopic(_)),
+            "{refused}"
+        );
+        assert!(dir(&root).join(&file_name).exists());
+        // ...while the exact file name deletes it.
+        let deleted = delete(&root, &file_name).unwrap();
+        assert_eq!(deleted.topic, format!("{stem62}.md"));
+        assert!(!dir(&root).join(&file_name).exists());
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_notes_are_refused_without_blocking() {
+        let root = temp_root("fifo");
+        let fifo = dir(&root).join("pipe.md");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            cleanup(&root);
+            return;
+        }
+        // Listing skips non-regular entries; a read refuses on
+        // type instead of opening the FIFO and blocking.
+        assert!(list(&root).unwrap().is_empty());
+        assert!(matches!(
+            read(&root, "pipe"),
+            Err(KnowledgeError::Io(_)) | Err(KnowledgeError::UnsafePath(_))
+        ));
+        cleanup(&root);
+    }
+
+    #[test]
     fn case_variants_resolve_to_the_filed_note() {
         let root = temp_root("casefold");
         write(&root, "Alpha", "# Alpha\none").unwrap();
@@ -1784,8 +1919,16 @@ mod tests {
         assert_eq!(rewritten.note.topic, "Alpha");
         assert_eq!(list(&root).unwrap().len(), 1, "still a single note");
         assert_eq!(read(&root, "ALPHA").unwrap().body, "# Alpha\ntwo\n");
-        // ...and so does a delete.
-        let deleted = delete(&root, "aLpHa").unwrap();
+        // Deletes are exact-stem only (a case-variant retry must
+        // never drift onto a surviving case variant): aLpHa is
+        // refused with the stable name, Alpha itself deletes.
+        let refused = delete(&root, "aLpHa").unwrap_err();
+        assert!(
+            matches!(refused, KnowledgeError::AmbiguousTopic(_)),
+            "{refused}"
+        );
+        assert_eq!(read(&root, "Alpha").unwrap().body, "# Alpha\ntwo\n");
+        let deleted = delete(&root, "Alpha").unwrap();
         assert_eq!(deleted.topic, "Alpha");
         assert!(list(&root).unwrap().is_empty());
         cleanup(&root);

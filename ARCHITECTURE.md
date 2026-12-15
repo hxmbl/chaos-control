@@ -220,15 +220,26 @@ Permissions are enforced in core, not by where files sit:
 `.git/info/exclude` (found by walking up; a worktree's `.git` file is followed
 to the common git dir) as `**/.chaos/*` (any depth, so projects launched from
 a subfolder are covered) — except `.chaos/knowledge/`, which is
-excepted (there and in this repo's `.gitignore`) so shared project knowledge
-shows in `git status` and travels with the repo. That guarantee covers the
+excepted there so shared project knowledge shows in `git status` and
+travels with the repo. (This repo deliberately tracks no `.chaos` rules in
+its `.gitignore`: tracked per-directory rules outrank `info/exclude`, so
+blanket tracked exceptions would silently override an operator's local
+note exclusions recorded there. Repos that do track exceptions must record
+local note exclusions in the tracked file too.) That guarantee covers the
 app-managed rules: if the exclude file already carries a broad `.chaos` rule
 of the operator's own, it is preserved and no knowledge exception is added,
 so root notes can stay hidden from `git status` and a subfolder project's
 `.chaos/project.toml` can show as untracked — with custom rules (or after a
 downgrade / mixed-version open), check `git status` for both the notes and
-the local state before committing. (The app does remove its own legacy broad
-block again if an older build appended it after the scheme.) A shared UUID
+the local state before committing. Installs are staged rewrites and need
+permission to create a sibling temp file; a directory that only allows
+appending the existing file cannot be installed automatically (the failure
+is logged and the previous policy left intact), so add the rules by hand
+and verify with `git status` there. (The app does remove its own legacy
+broad block again if an older build appended it after the scheme.) The
+generated `INDEX.md` lists every note in the folder, including locally
+excluded ones — committing it discloses their file names and titles.
+A shared UUID
 is shared identity, not a shared chat: each install keeps its own database
 until a sync layer exists; knowledge notes are the shared files, carried by
 git itself.

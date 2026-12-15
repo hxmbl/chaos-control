@@ -26,6 +26,14 @@
 //! then notes can stay hidden from `git status` while a subfolder
 //! project's `.chaos/project.toml` can show as untracked — check
 //! `git status` for both before committing with custom rules.
+//! Installs are staged rewrites needing a sibling temp file: a
+//! directory that allows appending the existing file but not
+//! creating one cannot be installed automatically (the failure
+//! is logged, the previous policy left intact) — add the rules
+//! by hand there and verify with `git status`. Tracked
+//! `.gitignore` rules outrank this file, so a repo tracking
+//! blanket knowledge exceptions there needs local note
+//! exclusions recorded in the tracked file too.
 //! Committing `project.toml` itself remains a later, explicit
 //! "Share project identity" action.
 
@@ -478,12 +486,17 @@ fn migrated_legacy_block(text: &str) -> Option<String> {
     // effect reversed though its text survives. Move such lines
     // to just after the replacement block so the exclusion the
     // operator wrote stays effective.
+    // Only rules targeting the intended `.chaos/knowledge`
+    // subtree (a `.chaos` segment immediately followed by a
+    // `knowledge` segment): unrelated rules mentioning
+    // "knowledge" elsewhere stay put, order and all.
     let is_knowledge_exclude = |line: &str| {
         let line = line.trim();
-        !line.is_empty()
-            && !line.starts_with('#')
-            && !line.starts_with('!')
-            && line.contains("knowledge")
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            return false;
+        }
+        let segments: Vec<&str> = line.split('/').collect();
+        segments.windows(2).any(|w| w == [".chaos", "knowledge"])
     };
     let mut migrated_lines: Vec<&str> =
         Vec::with_capacity(lines.len() + GIT_EXCLUDE_PATTERNS.len());
@@ -660,14 +673,15 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
 }
 
 /// The file setup should actually rewrite: the exclude file
-/// itself, or its target when the operator has symlinked it to a
-/// shared file (the link stays intact either way). A dangling
-/// link whose target directory exists resolves to that target
-/// path, so setup creates the file there as the append-based
-/// base did; only a link that cannot be resolved that far is
-/// reported rather than replaced.
+/// itself, or the final target of its symlink chain when the
+/// operator has symlinked it (every link stays intact either
+/// way). A dangling chain whose final target's directory exists
+/// resolves to that final path, so setup creates the file there
+/// as the append-based base did; only a chain that cannot be
+/// resolved that far (loops, missing directories) is reported
+/// rather than replaced.
 fn exclude_target(path: &Path) -> std::io::Result<PathBuf> {
-    let unresolvable = |e: &std::io::Error| {
+    fn unresolvable(e: &std::io::Error) -> std::io::Error {
         std::io::Error::new(
             e.kind(),
             format!(
@@ -675,26 +689,44 @@ fn exclude_target(path: &Path) -> std::io::Result<PathBuf> {
                  install the Chaos Control exclude rules at its target by hand"
             ),
         )
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
-            Ok(target) => Ok(target),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let raw = std::fs::read_link(path).map_err(|e| unresolvable(&e))?;
-                let target = if raw.is_absolute() {
+    }
+    let mut current = path.to_path_buf();
+    let mut followed_link = false;
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                followed_link = true;
+                let raw = std::fs::read_link(&current).map_err(|e| unresolvable(&e))?;
+                current = if raw.is_absolute() {
                     raw
                 } else {
-                    path.parent().unwrap_or(Path::new(".")).join(raw)
+                    current.parent().unwrap_or(Path::new(".")).join(raw)
                 };
-                match target.parent() {
-                    Some(parent) if parent.is_dir() => Ok(target),
-                    _ => Err(unresolvable(&e)),
-                }
             }
-            Err(e) => Err(unresolvable(&e)),
-        },
-        _ => Ok(path.to_path_buf()),
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !followed_link {
+                    // Plain missing file (its info directory may
+                    // not exist yet): the normal install path
+                    // creates both.
+                    return Ok(current);
+                }
+                // Final missing target of a dangling chain:
+                // creatable when its directory exists (setup
+                // creates the file there).
+                return match current.parent() {
+                    Some(parent) if parent.is_dir() => Ok(current),
+                    _ => Err(unresolvable(&e)),
+                };
+            }
+            Err(e) => return Err(unresolvable(&e)),
+        }
     }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "info/exclude is a symlink chain that does not resolve within 40 hops; \
+         install the Chaos Control exclude rules at its target by hand",
+    ))
 }
 
 fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
@@ -1384,7 +1416,7 @@ mod tests {
         let path = repo.join(".git/info/exclude");
         std::fs::write(
             &path,
-            "*.log\n.chaos/knowledge/secret.md\n\
+            "*.log\nknowledge/*.md\n!knowledge/public.md\n.chaos/knowledge/secret.md\n\
              # Chaos Control project identity (local unless shared)\n.chaos/\nbuild/\n",
         )
         .unwrap();
@@ -1395,6 +1427,18 @@ mod tests {
         assert!(
             secret > exceptions,
             "operator exclusion must follow the exceptions: {text}"
+        );
+        // Unrelated `knowledge/` rules (not `.chaos/knowledge`)
+        // stay where they were, in their original order: moving
+        // the positive rule after its negation would hide
+        // `knowledge/public.md` outside `.chaos/`.
+        let star = text.find("*.log").unwrap();
+        let any_md = text.find("knowledge/*.md").unwrap();
+        let public = text.find("!knowledge/public.md").unwrap();
+        let header = text.find(GIT_EXCLUDE_HEADER).unwrap();
+        assert!(
+            star < any_md && any_md < public && public < header,
+            "unrelated rules preserved in place and order: {text}"
         );
         assert!(text.starts_with("*.log\n"), "{text}");
         assert!(text.ends_with("build/\n"), "{text}");
@@ -1419,6 +1463,36 @@ mod tests {
             "the link itself is preserved"
         );
         let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("!.chaos/knowledge/**"), "{text}");
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_chain_creates_only_the_final_target() {
+        // exclude -> alias -> final (missing): setup must create
+        // `final` and leave both links intact, never replace the
+        // intermediate alias with a regular file.
+        let repo = temp("exclude-chain");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::create_dir_all(repo.join("shared")).unwrap();
+        let final_target = repo.join("shared/final-exclude");
+        let alias = repo.join("shared/alias");
+        std::os::unix::fs::symlink(&final_target, &alias).unwrap();
+        let link = repo.join(".git/info/exclude");
+        std::os::unix::fs::symlink(&alias, &link).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        for p in [&link, &alias] {
+            assert!(
+                std::fs::symlink_metadata(p)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{p:?} must remain a symlink"
+            );
+        }
+        let text = std::fs::read_to_string(&final_target).unwrap();
         assert!(text.contains("!.chaos/knowledge/**"), "{text}");
         assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
         let _ = std::fs::remove_dir_all(&repo);

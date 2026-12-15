@@ -411,9 +411,16 @@ down, the next finds without the human repeating it.
 - **Shared in git.** Notes are committed with the repo: the rest
   of `.chaos/` (identity, worktrees) stays local, but
   `.chaos/knowledge/` is excepted from that exclusion (in the
-  app's `info/exclude` scheme and this repo's `.gitignore`, at any
-  depth so subfolder projects are covered), so notes show in
-  `git status` and travel with clones. That guarantee covers the
+  app's `info/exclude` scheme, at any depth so subfolder
+  projects are covered), so notes show in `git status` and
+  travel with clones. Tracked `.gitignore` rules outrank
+  `info/exclude`: this repo therefore tracks no `.chaos` rules
+  (its generated index header says the same), and repos that do
+  track blanket knowledge exceptions must also record a local
+  note exclusion there for it to take effect. The generated
+  `INDEX.md` lists every note in the folder, including locally
+  excluded ones — committing it discloses their file names and
+  titles. That guarantee covers the
   app-managed rules: when an existing exclude file contains a
   broad `.chaos` rule of the operator's own, the app preserves
   it and does not add the knowledge exception, so root notes
