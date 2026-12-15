@@ -30,14 +30,22 @@
 //! under the canonical project root, and a note must resolve to a
 //! plain file directly inside it; anything else is refused rather
 //! than read, written, or deleted through the link. (A peer with
-//! shell access can still remove a stray link by hand.) The
-//! directory and the note's identity are also re-verified
-//! immediately before a read opens the file (reads go through the
-//! opened handle) and before a write/delete mutates it, so a swap
-//! that lands while a call is building its listing is refused
-//! instead of being followed through the path. A peer with direct
-//! filesystem access can still edit files between calls, exactly
-//! as with any peer file.
+//! shell access can still remove a stray link by hand.) Reads go
+//! through the opened handle, whose regular-file type and
+//! device/inode identity are verified against the scan before
+//! any bytes are read, and writes/deletes re-verify the
+//! directory and the existing entry after building the index,
+//! immediately before mutating — so a swap that lands while a
+//! call is in flight is refused instead of followed through the
+//! pathname. One residual window remains by design: a swap
+//! landing in the final instant between that recheck and the
+//! rename/unlink syscall itself cannot be excluded without
+//! fd-relative syscalls, and a peer with direct filesystem
+//! access can edit files between calls exactly as with any
+//! peer file. Explicit reads also refuse bodies over
+//! [`MAX_READ_BYTES`] rather than loading them whole; the
+//! writer's `.tmp-*` staging files are git-excluded by the
+//! managed rules, so they can never be staged.
 //!
 //! Topics round-trip: the topic a listing returns always selects
 //! the note it came from. Ordinarily that is the file's stem
@@ -71,9 +79,10 @@
 //! e.g. `strm-612-permissions.md` — then `# Title`, followed by
 //! Context / Facts / Decisions / Sources as needed.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -83,6 +92,11 @@ pub const INDEX_FILE: &str = "INDEX.md";
 pub const INDEX_PREVIEW_CHARS: usize = 4_000;
 /// The largest note a tool write accepts, in characters.
 pub const MAX_BODY_CHARS: usize = 32_000;
+/// The largest note an explicit read loads, in bytes: generous
+/// headroom over anything a tool write can produce, while a
+/// hand-placed oversized file is refused instead of being loaded
+/// whole on the core actor (it can be opened as a file directly).
+const MAX_READ_BYTES: u64 = 1_048_576;
 const MAX_TOPIC_CHARS: usize = 64;
 
 /// Where a project's notes live, relative to its root folder,
@@ -409,6 +423,19 @@ fn same_stem(a: &str, b: &str) -> bool {
 fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
     let mut ids: Vec<String> = scanned.iter().map(|s| s.stem.clone()).collect();
     loop {
+        // Indexed lookups built once per pass: case-folded stem
+        // counts, current id counts, and the lowercased file
+        // names — no pairwise comparisons.
+        let mut stem_counts: HashMap<String, usize> = HashMap::new();
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        let mut file_names_lower: HashSet<String> = HashSet::new();
+        for (entry, id) in scanned.iter().zip(ids.iter()) {
+            *stem_counts
+                .entry(entry.stem.to_ascii_lowercase())
+                .or_insert(0) += 1;
+            *id_counts.entry(id.clone()).or_insert(0) += 1;
+            file_names_lower.insert(entry.file_name.to_ascii_lowercase());
+        }
         let mut changed = false;
         for i in 0..scanned.len() {
             if ids[i] == scanned[i].file_name {
@@ -417,15 +444,17 @@ fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
             // Promote this entry to its full file name when its
             // stem identity would not select it uniquely: another
             // file shares the stem (case-insensitively), another
-            // file's stem-id is the same string, or this stem is
+            // file's stem-id is the same string, this stem is
             // itself another file's name (the `guide.md` stem of
-            // `guide.md.md` beside the file `guide.md`).
-            let collides = scanned.iter().enumerate().any(|(j, s)| {
-                j != i
-                    && (same_stem(&s.stem, &scanned[i].stem)
-                        || ids[j] == ids[i]
-                        || same_stem(&s.file_name, &ids[i]))
-            });
+            // `guide.md.md` beside the file `guide.md`), or the
+            // stem as a topic is reserved (`index.md` for the
+            // file `index.md.md`, whose usable topic is its name).
+            let collides = stem_counts
+                .get(&scanned[i].stem.to_ascii_lowercase())
+                .is_some_and(|&n| n > 1)
+                || id_counts.get(&ids[i]).is_some_and(|&n| n > 1)
+                || file_names_lower.contains(&ids[i].to_ascii_lowercase())
+                || strip_md_suffix(&ids[i]).is_some_and(|s| s.eq_ignore_ascii_case("index"));
             if collides {
                 ids[i] = scanned[i].file_name.clone();
                 changed = true;
@@ -435,6 +464,16 @@ fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
             return ids;
         }
     }
+}
+
+/// Whether a hand-placed file's stem is addressable as a tool
+/// topic at all: it must survive the same trimming and validation
+/// a request gets (` note` can never be asked for — the request
+/// trims to `note` and would select a different note). Such
+/// files are not advertised in listings; they remain ordinary
+/// files a peer can open directly.
+fn addressable_stem(stem: &str) -> bool {
+    stem.trim() == stem && validate_stem(stem, MAX_TOPIC_CHARS, stem).is_ok()
 }
 
 fn ambiguous_error(topic: &str, scanned: &[Scanned], picks: &[usize]) -> KnowledgeError {
@@ -504,6 +543,62 @@ fn resolve_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
         }
     }
     Ok(None)
+}
+
+/// Whether an opened file is still the entry the scan captured:
+/// a regular file with the scanned device/inode identity (Unix).
+/// Reads go through the opened handle only after this passes, so
+/// an entry swapped between verification and open is refused
+/// instead of read through the pathname.
+fn verify_opened(entry: &Scanned, file: &fs::File) -> Result<()> {
+    let meta = file
+        .metadata()
+        .map_err(|e| io(&format!("inspecting {}", entry.path.display()), e))?;
+    if !meta.is_file() {
+        return Err(KnowledgeError::UnsafePath(format!(
+            "note {} is not a regular file",
+            entry.path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != entry.dev || meta.ino() != entry.ino {
+            return Err(KnowledgeError::UnsafePath(format!(
+                "note {} changed while it was being accessed; try again",
+                entry.path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = entry;
+    Ok(())
+}
+
+/// Whether the entry at `entry.path` is still the file the scan
+/// captured (same kind, and on Unix the same device/inode):
+/// re-checked immediately before a write/delete mutation, after
+/// the index build, for a swap during that interval.
+fn verify_entry_unchanged(entry: &Scanned) -> Result<()> {
+    let meta = fs::symlink_metadata(&entry.path)
+        .map_err(|e| io(&format!("inspecting {}", entry.path.display()), e))?;
+    if meta.file_type().is_symlink() != entry.is_symlink || meta.is_file() != entry.is_file {
+        return Err(KnowledgeError::UnsafePath(format!(
+            "note {} changed while it was being accessed; try again",
+            entry.path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != entry.dev || meta.ino() != entry.ino {
+            return Err(KnowledgeError::UnsafePath(format!(
+                "note {} changed while it was being accessed; try again",
+                entry.path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `path` exists as a plain (non-symlink) directory?
@@ -636,14 +731,41 @@ fn note_from(topic: String, file_name: String, body: String) -> Note {
     }
 }
 
-/// Read at most `max_bytes` of a file for metadata extraction
-/// (title). Bounded so a large hand-placed note does not make
-/// every `chat_context` / hint read it whole on the core actor.
-/// Non-UTF-8 is treated as unreadable (the note is skipped by
-/// listings, same as before).
-fn read_prefix(path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    use std::io::Read;
+/// Decode a bounded prefix: valid UTF-8 as-is, clipped at
+/// `valid_up_to()` only when the cut split a codepoint at the
+/// limit, and `None` for genuinely malformed UTF-8 anywhere in
+/// the prefix (validated once — no trimming-until-valid loop).
+fn decode_prefix(bytes: &[u8]) -> Option<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s.to_string()),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])
+            .ok()
+            .map(|s| s.to_string()),
+        Err(_) => None,
+    }
+}
+
+/// The title a listing would show for `body`: bounded-prefix
+/// extraction, so generated indexes and listings always agree
+/// (an explicit read still returns the full body and its title).
+fn bounded_title(body: &str, stem: &str) -> String {
+    let limit = body.len().min(META_READ_BYTES);
+    match decode_prefix(&body.as_bytes()[..limit]) {
+        Some(prefix) => title_of(&prefix, stem),
+        None => stem.to_string(),
+    }
+}
+
+/// Read at most `max_bytes` of a note for metadata extraction
+/// (title), from the handle whose identity was just verified
+/// against the scan. Bounded so a large hand-placed note does
+/// not make every `chat_context` / hint read it whole on the
+/// core actor. Malformed UTF-8 inside the prefix is unreadable
+/// (the note is skipped by listings, same as before).
+fn read_prefix(entry: &Scanned, path: &Path, max_bytes: usize) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
+    verify_opened(entry, &file)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let mut buf = vec![0u8; max_bytes];
     let mut read = 0usize;
     while read < max_bytes {
@@ -654,14 +776,8 @@ fn read_prefix(path: &Path, max_bytes: usize) -> std::io::Result<String> {
         read += n;
     }
     buf.truncate(read);
-    // If we cut mid-codepoint, trim to a valid UTF-8 boundary.
-    if read == max_bytes {
-        while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-            buf.pop();
-        }
-    }
-    String::from_utf8(buf)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not utf-8"))
+    decode_prefix(&buf)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not utf-8"))
 }
 
 const META_READ_BYTES: usize = 8 * 1024;
@@ -689,8 +805,38 @@ pub fn read(root: &Path, topic: &str) -> Result<Note> {
             path.display()
         )));
     }
-    match fs::read_to_string(&path) {
-        Ok(body) => Ok(note_from(identity, entry.file_name.clone(), body)),
+    // Read from the opened handle (identity-checked), with a
+    // body-size bound: a hand-placed oversized note must not be
+    // loaded whole onto the core actor. Tool-written notes are
+    // at most MAX_BODY_CHARS, far below this bound; anything
+    // larger can be opened as a file directly.
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KnowledgeError::NotFound(identity));
+        }
+        Err(e) => return Err(io(&format!("reading {}", path.display()), e)),
+    };
+    verify_opened(entry, &file)?;
+    let len = file
+        .metadata()
+        .map_err(|e| io(&format!("reading {}", path.display()), e))?
+        .len();
+    if len > MAX_READ_BYTES {
+        return Err(KnowledgeError::Io(format!(
+            "reading {}: note is {len} bytes (max {MAX_READ_BYTES}); open the file directly to read it",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    match file.read_to_end(&mut bytes) {
+        Ok(_) => match String::from_utf8(bytes) {
+            Ok(body) => Ok(note_from(identity, entry.file_name.clone(), body)),
+            Err(e) => Err(io(
+                &format!("reading {}", path.display()),
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            )),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(KnowledgeError::NotFound(identity))
         }
@@ -713,10 +859,17 @@ fn list_in_dir(dir: &Path) -> Result<Vec<NoteMeta>> {
         if entry.stem.eq_ignore_ascii_case("index") {
             continue;
         }
+        // Not advertised as a tool topic when the stem could not
+        // be asked for as-is (leading/trailing space, device
+        // names, overlong): passing a listed topic back must
+        // select this note, never a different one.
+        if !addressable_stem(&entry.stem) {
+            continue;
+        }
         let Ok(path) = verified_note_path(dir, entry) else {
             continue;
         };
-        let Ok(prefix) = read_prefix(&path, META_READ_BYTES) else {
+        let Ok(prefix) = read_prefix(entry, &path, META_READ_BYTES) else {
             continue;
         };
         notes.push(NoteMeta {
@@ -788,11 +941,31 @@ pub fn snapshot(root: &Path) -> Result<Snapshot> {
 /// available as data in `INDEX.md`, `chat_context`, and the
 /// `chat_knowledge` listing (where a reader asked for them).
 pub fn hint(root: &Path) -> Option<String> {
-    let snapshot = snapshot(root).ok()?;
-    if snapshot.notes.is_empty() {
+    // Cheap path for session guidance: count addressable notes
+    // by directory scan (names only, no index generation) and
+    // confirm at least one is readable with a bounded prefix
+    // read. The full snapshot (titles + index) stays available
+    // as data through `chat_context`/`chat_knowledge`.
+    let dir = existing_dir(root).ok()??;
+    let scanned = scan_dir(&dir).ok()?;
+    let mut count = 0usize;
+    let mut any_readable = false;
+    for entry in scanned
+        .iter()
+        .filter(|e| e.is_file && !e.is_symlink && addressable_stem(&e.stem))
+        .filter(|e| !e.stem.eq_ignore_ascii_case("index"))
+    {
+        count += 1;
+        if !any_readable
+            && let Ok(path) = verified_note_path(&dir, entry)
+            && read_prefix(entry, &path, META_READ_BYTES).is_ok()
+        {
+            any_readable = true;
+        }
+    }
+    if !any_readable {
         return None;
     }
-    let count = snapshot.notes.len();
     let noun = if count == 1 { "note" } else { "notes" };
     Some(format!(
         "Project knowledge (shared in git, survives context refreshes): `{KNOWLEDGE_DIR_LABEL}/` \
@@ -842,7 +1015,16 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
             let stem = candidates[0].clone();
             let file_name = format!("{stem}.md");
             let path = dir.join(&file_name);
-            (stem, file_name, path, true)
+            // A stem that is itself the reserved index name
+            // (`index.md`, filed as `index.md.md`) cannot be the
+            // returned topic — asking for it is reserved — so
+            // return the full file name, which round-trips.
+            let topic = if strip_md_suffix(&stem).is_some_and(|s| s.eq_ignore_ascii_case("index")) {
+                file_name.clone()
+            } else {
+                stem.clone()
+            };
+            (topic, file_name, path, true)
         }
     };
     let mut stored = body.to_string();
@@ -859,9 +1041,24 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     // direct peer edit is picked up by the next write or in git.)
     let mut metas = list_in_dir(&dir)?;
     metas.retain(|meta| meta.topic != actual_topic && meta.file_name != note.file_name);
-    metas.push(note.meta());
+    // The index entry uses the same bounded title extraction as
+    // listings, so it cannot disagree with the next snapshot
+    // (the written note itself still reports its full title).
+    let mut meta = note.meta();
+    meta.title = bounded_title(
+        &stored,
+        strip_md_suffix(&note.file_name).unwrap_or(&note.file_name),
+    );
+    metas.push(meta);
     metas.sort_by(|a, b| a.topic.cmp(&b.topic));
     let index = index_text(&metas);
+    // Recheck the directory and any existing entry at the
+    // mutation boundary, after the index build: a swap during
+    // that interval is refused instead of renamed through.
+    verify_knowledge_dir(&dir)?;
+    if let Some(index) = resolved {
+        verify_entry_unchanged(&scanned[index])?;
+    }
     atomic_write(&path, &stored)?;
     // Best effort: the note above is committed and the returned
     // index text is generated in memory either way. A failed index
@@ -869,7 +1066,8 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     // the caller retry a write that has in fact landed — the next
     // successful write regenerates the file — but it is reported
     // via `index_written` instead of passing silently.
-    let index_written = atomic_write(&dir.join(INDEX_FILE), &index).is_ok();
+    let index_written =
+        verify_knowledge_dir(&dir).is_ok() && atomic_write(&dir.join(INDEX_FILE), &index).is_ok();
     Ok(Written {
         note,
         created,
@@ -900,6 +1098,11 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     let mut metas = list_in_dir(&dir)?;
     metas.retain(|meta| meta.topic != actual_topic && meta.file_name != entry.file_name);
     let index = index_text(&metas);
+    // Recheck at the mutation boundary (after the index build),
+    // as in `write`: a swapped directory or entry is refused
+    // instead of removed through the pathname.
+    verify_knowledge_dir(&dir)?;
+    verify_entry_unchanged(entry)?;
     match fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -909,7 +1112,8 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     }
     // Best effort, as in `write`: the deletion has landed and the
     // returned index is generated in memory either way.
-    let index_written = atomic_write(&dir.join(INDEX_FILE), &index).is_ok();
+    let index_written =
+        verify_knowledge_dir(&dir).is_ok() && atomic_write(&dir.join(INDEX_FILE), &index).is_ok();
     Ok(Deleted {
         topic: actual_topic,
         index,
@@ -1249,6 +1453,111 @@ mod tests {
         assert_eq!(listed[0].title, "Big title");
         // The explicit single-note read still returns the body.
         assert!(read(&root, "big").unwrap().body.len() > 200_000);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn leading_space_stems_are_not_advertised_as_topics() {
+        let root = temp_root("leadingspace");
+        fs::write(dir(&root).join(" guide.md"), "# Space\nspace file\n").unwrap();
+        fs::write(dir(&root).join("guide.md"), "# Plain\nguide file\n").unwrap();
+        // The leading-space stem can never be asked for as-is
+        // (requests trim), so listing it would hand back a topic
+        // that selects the other note. Only `guide` is advertised.
+        let listed = list(&root).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].topic, "guide");
+        assert_eq!(
+            read(&root, " guide").unwrap().body,
+            "# Plain\nguide file\n",
+            "a trimmed request selects the plain note, as before"
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn index_md_md_note_returns_a_usable_topic() {
+        let root = temp_root("indexmdmd");
+        let written = write(&root, "index.md.md", "# Index-ish\nbody").unwrap();
+        assert_eq!(written.note.topic, "index.md.md");
+        assert_eq!(read(&root, "index.md.md").unwrap(), written.note);
+        assert_eq!(
+            list(&root).unwrap()[0].topic,
+            "index.md.md",
+            "the listing topic round-trips too"
+        );
+        // The generated index stays reserved under its short names.
+        assert!(matches!(
+            read(&root, "index.md"),
+            Err(KnowledgeError::ReservedTopic)
+        ));
+        let deleted = delete(&root, "index.md.md").unwrap();
+        assert_eq!(deleted.topic, "index.md.md");
+        assert!(!dir(&root).join("index.md.md").exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn oversized_hand_placed_notes_are_refused_on_explicit_read() {
+        let root = temp_root("oversize");
+        fs::write(
+            dir(&root).join("huge.md"),
+            format!("# Huge\n{}", "x".repeat(MAX_READ_BYTES as usize)),
+        )
+        .unwrap();
+        let err = read(&root, "huge").unwrap_err();
+        assert!(matches!(err, KnowledgeError::Io(_)), "{err}");
+        assert!(err.to_string().contains("bytes"), "{err}");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn malformed_utf8_within_the_prefix_skips_but_a_split_codepoint_lists() {
+        let root = temp_root("prefixutf8");
+        // Exactly at the prefix limit with an invalid byte inside:
+        // skipped, like any malformed note (explicit read agrees).
+        let mut bad = b"# Title\n".to_vec();
+        bad.push(0xff);
+        bad.resize(META_READ_BYTES, b'x');
+        fs::write(dir(&root).join("badfull.md"), &bad).unwrap();
+        assert!(list(&root).unwrap().is_empty());
+        assert!(read(&root, "badfull").is_err());
+        fs::remove_file(dir(&root).join("badfull.md")).unwrap();
+
+        // A valid multibyte codepoint split by the limit is a
+        // truncation artifact, not malformed content: listed.
+        let mut split = b"# Title\n".to_vec();
+        split.resize(META_READ_BYTES - 1, b'x');
+        split.push(0xc3); // first byte of `é`, cut by the limit
+        assert_eq!(split.len(), META_READ_BYTES);
+        fs::write(dir(&root).join("split.md"), &split).unwrap();
+        let listed = list(&root).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].title, "Title");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn generated_index_uses_the_bounded_listing_title() {
+        let root = temp_root("latetitle");
+        let body = format!("{}# Late\nbody", "\n".repeat(META_READ_BYTES + 16));
+        let written = write(&root, "late-topic", &body).unwrap();
+        // The note itself reports its full title...
+        assert_eq!(written.note.title, "Late");
+        assert_eq!(read(&root, "late-topic").unwrap().title, "Late");
+        // ...but the generated index uses the bounded listing
+        // title (the stem here), exactly as a snapshot would, so
+        // the next write cannot silently rename the entry.
+        assert!(
+            written.index.contains("`late-topic.md` — late-topic"),
+            "{}",
+            written.index
+        );
+        assert_eq!(
+            snapshot(&root).unwrap().index,
+            written.index,
+            "index generation and snapshot agree"
+        );
         cleanup(&root);
     }
 

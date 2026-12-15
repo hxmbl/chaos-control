@@ -423,17 +423,26 @@ pub fn git_common_dir(folder: &Path) -> Option<PathBuf> {
 /// `**/` forms match `.chaos/` at any depth, not only at the repo
 /// root: a project launched from a subfolder keeps its whole local
 /// `.chaos/` (identity, worktrees) out of git too, exactly as the
-/// older anchored-or-bare `.chaos/` block did at every level.
+/// older anchored-or-bare `.chaos/` block did at every level. The
+/// last two patterns come after the knowledge exceptions and keep
+/// the knowledge writer's `.tmp-*` staging files out of git too,
+/// so a concurrent `git add` (or a crash before the rename) can
+/// never stage one; final notes and `INDEX.md` stay visible.
 const GIT_EXCLUDE_HEADER: &str =
     "# Chaos Control local state (shared knowledge travels with the repo)";
-const GIT_EXCLUDE_PATTERNS: [&str; 6] = [
+const GIT_EXCLUDE_PATTERNS: [&str; 8] = [
     ".chaos/*",
     "**/.chaos/*",
     "!.chaos/knowledge/",
     "!**/.chaos/knowledge/",
     "!.chaos/knowledge/**",
     "!**/.chaos/knowledge/**",
+    ".chaos/knowledge/.tmp-*",
+    "**/.chaos/knowledge/.tmp-*",
 ];
+/// How many leading patterns form the core scheme (everything but
+/// the staging-file exclusions, which older installs may lack).
+const GIT_EXCLUDE_CORE_PATTERNS: usize = 6;
 /// The block older builds appended, migrated in place when found.
 const LEGACY_GIT_EXCLUDE_HEADER: &str = "# Chaos Control project identity (local unless shared)";
 
@@ -466,42 +475,57 @@ fn migrated_legacy_block(text: &str) -> Option<String> {
     Some(migrated)
 }
 
-/// A legacy block appended *after* the shared scheme makes the
-/// scheme ineffective: git's last matching pattern wins, so the
-/// broad rule hides the knowledge exceptions above it. That is
-/// the mixed-version/rollback case — an older build opening a
-/// migrated checkout appends its block at the end (its presence
-/// check only asked whether the scheme lines exist, which the
-/// scheme's own `.chaos/*` lines don't satisfy). Returning to
-/// this build removes that app-managed block again. A broad rule
-/// the operator wrote themselves (not the exact legacy block) is
-/// left alone, as everywhere else here.
-fn without_legacy_block_after_scheme(text: &str) -> Option<String> {
-    if !has_shared_knowledge_scheme(text) {
+/// Brings an installed core scheme up to date: removes exact
+/// app-managed legacy blocks wherever they occur (above the
+/// scheme they exclude the `.chaos/` directory itself, which no
+/// child exception can undo; below it they win as the last match)
+/// and appends any missing scheme patterns (the staging-file
+/// exclusions older installs lack) at the end, after the
+/// exceptions they must follow. Standalone broad rules the
+/// operator wrote themselves are left alone, as everywhere here.
+/// `None` when the file is already current.
+fn scheme_upgrade(text: &str) -> Option<String> {
+    if !has_core_scheme(text) {
         return None;
     }
-    let mut lines: Vec<&str> = text.lines().collect();
-    let last_exception = lines.iter().rposition(|l| {
-        let l = l.trim();
-        GIT_EXCLUDE_PATTERNS.contains(&l) && l.starts_with('!')
-    })?;
-    // Only a legacy block after the scheme's last exception
-    // overrides it; one at or before the exceptions does not.
-    let pos = (last_exception + 1..lines.len().saturating_sub(1)).find(|&i| {
-        lines[i].trim() == LEGACY_GIT_EXCLUDE_HEADER && lines[i + 1].trim() == ".chaos/"
-    })?;
-    lines.splice(pos..pos + 2, std::iter::empty());
-    let mut repaired = lines.join("\n");
-    if text.ends_with('\n') || !text.is_empty() {
-        repaired.push('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut removed_legacy = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == LEGACY_GIT_EXCLUDE_HEADER
+            && lines.get(i + 1).is_some_and(|l| l.trim() == ".chaos/")
+        {
+            removed_legacy = true;
+            i += 2;
+        } else {
+            kept.push(lines[i]);
+            i += 1;
+        }
     }
-    Some(repaired)
+    let missing: Vec<&str> = GIT_EXCLUDE_PATTERNS
+        .iter()
+        .copied()
+        .filter(|p| !kept.iter().any(|l| l.trim() == *p))
+        .collect();
+    if !removed_legacy && missing.is_empty() {
+        return None;
+    }
+    kept.extend(missing);
+    let mut upgraded = kept.join("\n");
+    if text.ends_with('\n') || !text.is_empty() {
+        upgraded.push('\n');
+    }
+    Some(upgraded)
 }
 
-/// Whether the shared-knowledge scheme is already in an exclude file.
-fn has_shared_knowledge_scheme(text: &str) -> bool {
+/// Whether an exclude file carries the core shared-knowledge
+/// scheme (hide local state, except knowledge).
+fn has_core_scheme(text: &str) -> bool {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    GIT_EXCLUDE_PATTERNS.iter().all(|p| lines.contains(p))
+    GIT_EXCLUDE_PATTERNS[..GIT_EXCLUDE_CORE_PATTERNS]
+        .iter()
+        .all(|p| lines.contains(p))
 }
 
 /// Rewrites `path` by temp file in the same directory plus rename,
@@ -514,9 +538,13 @@ fn has_shared_knowledge_scheme(text: &str) -> bool {
 /// `expected` is the file's contents as the caller read them to
 /// compute `contents`: if the file no longer matches just before
 /// the rename (an operator saved a rule meanwhile), the rewrite
-/// is refused (`Ok(false)`) instead of silently replacing their
-/// newer version with a stale snapshot, and the caller recomputes
-/// from the current contents. Returns whether the rewrite landed.
+/// is refused (`Ok(false)`) and the caller recomputes from the
+/// current contents. Returns whether the rewrite landed. The
+/// comparison-plus-rename is not atomic against writers outside
+/// the app's own lock (see `exclude_from_git`): a save landing in
+/// the final instant before the rename can still be replaced —
+/// that residual window is documented for operators rather than
+/// promised away.
 fn atomic_rewrite(path: &Path, contents: &str, expected: &str) -> std::io::Result<bool> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -577,7 +605,25 @@ fn atomic_rewrite(path: &Path, contents: &str, expected: &str) -> std::io::Resul
 /// Returns whether it changed the file. Never touches `.gitignore`
 /// (a repo may carry its same exception there for fresh clones, as
 /// this one does); does nothing outside a repo.
+///
+/// App writers are serialised on a process-wide lock across the
+/// whole read-compute-replace cycle, so concurrent opens in this
+/// process cannot replace each other's newer save with a stale
+/// snapshot. A direct editor save cannot join that protocol: the
+/// expected-contents check in `atomic_rewrite` catches saves that
+/// land before its final comparison and the caller recomputes,
+/// but a save in the final instant before the rename can still
+/// be lost — keep a copy of hand-written rules, and check
+/// `git status` after an upgrade (see the module docs).
 pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
+    static EXCLUDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = EXCLUDE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    exclude_from_git_inner(folder)
+}
+
+fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
     let Some(git) = git_common_dir(folder) else {
         return Ok(false);
     };
@@ -593,14 +639,15 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
         };
-        if has_shared_knowledge_scheme(&existing) {
-            // Already migrated — unless an older build has since
-            // appended its broad block after the scheme, which
-            // would override the knowledge exceptions.
-            let Some(repaired) = without_legacy_block_after_scheme(&existing) else {
+        if has_core_scheme(&existing) {
+            // Already migrated — unless the install needs its
+            // upgrade: an exact legacy block (from any position,
+            // e.g. appended by a rollback build) or scheme
+            // patterns an older install lacks.
+            let Some(upgraded) = scheme_upgrade(&existing) else {
                 return Ok(false);
             };
-            if atomic_rewrite(&path, &repaired, &existing)? {
+            if atomic_rewrite(&path, &upgraded, &existing)? {
                 return Ok(true);
             }
             continue;
@@ -616,21 +663,25 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
             }
             continue;
         }
+        // First install goes through the same staged replacement
+        // as migration: a failed multi-line append could otherwise
+        // leave the hide patterns installed without the knowledge
+        // exceptions behind them.
         std::fs::create_dir_all(&info)?;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        let lead = if existing.is_empty() || existing.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        writeln!(f, "{lead}{GIT_EXCLUDE_HEADER}")?;
-        for pattern in GIT_EXCLUDE_PATTERNS {
-            writeln!(f, "{pattern}")?;
+        let mut installed = existing.clone();
+        if !installed.is_empty() && !installed.ends_with('\n') {
+            installed.push('\n');
         }
-        return Ok(true);
+        installed.push_str(GIT_EXCLUDE_HEADER);
+        installed.push('\n');
+        for pattern in GIT_EXCLUDE_PATTERNS {
+            installed.push_str(pattern);
+            installed.push('\n');
+        }
+        if atomic_rewrite(&path, &installed, &existing)? {
+            return Ok(true);
+        }
+        continue;
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -963,7 +1014,8 @@ mod tests {
         // Local state excluded at any depth, shared knowledge excepted.
         assert!(text.contains(
             ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
-             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n"
+             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n\
+             .chaos/knowledge/.tmp-*\n**/.chaos/knowledge/.tmp-*\n"
         ));
         assert!(text.starts_with("# git ls-files --others\n*.log\n"));
         assert_eq!(
@@ -1008,7 +1060,8 @@ mod tests {
         assert!(text.starts_with("*.log\n"));
         assert!(text.contains(
             ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
-             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n"
+             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n\
+             .chaos/knowledge/.tmp-*\n**/.chaos/knowledge/.tmp-*\n"
         ));
         assert!(text.ends_with("build/\n"));
         assert!(!text.lines().any(|l| l.trim() == ".chaos/"));
@@ -1095,6 +1148,57 @@ mod tests {
         assert!(!exclude_from_git(&repo).unwrap());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().any(|l| l.trim() == "/.chaos"), "{text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn legacy_block_above_the_scheme_is_removed_too() {
+        // A legacy broad rule above the scheme excludes the
+        // `.chaos/` directory itself, which no child exception
+        // can undo — position does not matter, the exact
+        // app-managed block goes.
+        let repo = temp("exclude-legacy-above");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let path = repo.join(".git/info/exclude");
+        let scheme = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("# Chaos Control project identity (local unless shared)\n.chaos/\n{scheme}"),
+        )
+        .unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(LEGACY_GIT_EXCLUDE_HEADER), "{text}");
+        assert!(!text.lines().any(|l| l.trim() == ".chaos/"), "{text}");
+        assert!(text.contains("!.chaos/knowledge/**"), "{text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn an_older_six_pattern_install_gains_the_staging_exclusions() {
+        let repo = temp("exclude-upgrade");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        std::fs::write(
+            &path,
+            "# Chaos Control local state (shared knowledge travels with the repo)\n\
+             .chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
+             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n",
+        )
+        .unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            "idempotent after upgrade"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Appended after the exceptions, so staging files lose.
+        let exceptions = text.rfind("!**/.chaos/knowledge/**").unwrap();
+        let staging = text.rfind("**/.chaos/knowledge/.tmp-*").unwrap();
+        assert!(staging > exceptions, "{text}");
+        assert!(text.contains(".chaos/knowledge/.tmp-*\n"), "{text}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
