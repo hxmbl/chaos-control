@@ -1097,12 +1097,27 @@ fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::
         Ok(child) => child,
         Err(_) => return ignored,
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for meta in metas {
-            let _ = write!(stdin, "{KNOWLEDGE_DIR_LABEL}/{}\0", meta.file_name);
+    // Write stdin from a thread while this thread drains stdout
+    // via wait_with_output: with many notes the request exceeds
+    // the pipe buffer in both directions, and writing it all
+    // before reading would deadlock against git's output.
+    let Some(mut stdin) = child.stdin.take() else {
+        return ignored;
+    };
+    let requests: Vec<String> = metas
+        .iter()
+        .map(|meta| format!("{KNOWLEDGE_DIR_LABEL}/{}\0", meta.file_name))
+        .collect();
+    let writer = std::thread::spawn(move || {
+        for request in &requests {
+            if write!(stdin, "{request}").is_err() {
+                break;
+            }
         }
-    }
-    let Ok(output) = child.wait_with_output() else {
+    });
+    let output = child.wait_with_output();
+    let _ = writer.join();
+    let Ok(output) = output else {
         return ignored;
     };
     // Exit 0 = some paths ignored, 1 = none; anything else is an

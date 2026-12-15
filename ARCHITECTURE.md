@@ -235,9 +235,8 @@ the local state before committing. Installs are staged rewrites and need
 permission to create a sibling temp file; a directory that only allows
 appending the existing file cannot be installed automatically (the failure
 is logged and the previous policy left intact), so add the rules by hand
-— in this order, after any existing operator rules they must not override
-(existing exclusions stay effective when they follow these lines) — and
-verify with `git status` there:
+before any existing operator rules (existing exclusions after them keep
+their precedence), in this order, and verify with `git status` there:
 
 ```
 .chaos/*
