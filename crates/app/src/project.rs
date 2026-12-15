@@ -37,8 +37,11 @@
 //! exception for a local path (identity, worktrees) blocks
 //! migration paths that would remove a broad `.chaos/` rule
 //! (the broad rule is left in place until the exception is
-//! removed by hand), because no re-exclusion in this file can
-//! override a tracked negation. The writer's staging-file
+//! removed by hand; first install falls back to the broad
+//! block itself while one holds), because no re-exclusion in
+//! this file can override a tracked negation. The inspection
+//! covers every sibling worktree sharing this file and the
+//! triggering project folder's own ignore files. The writer's staging-file
 //! exclusions sit last in this file so operator rules here
 //! cannot re-include them; a tracked knowledge negation would
 //! still outrank them — check `git status` there too.
@@ -954,47 +957,136 @@ fn repo_root(folder: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Whether a tracked `.gitignore` (repo root, or `.chaos/` itself)
-/// excepts a local `.chaos/` path — identity, worktrees — with a
-/// negation. Tracked per-directory rules outrank `info/exclude`,
-/// so such an exception would become effective the moment a
-/// broad parent exclusion is replaced by the scheme's child
-/// patterns, and no re-exclusion recorded in `info/exclude` can
-/// override it. Migration/upgrade paths that would remove a
+/// Roots of every checkout sharing this repo's `info/exclude`:
+/// the main worktree plus each linked worktree registered in
+/// the common git dir. A rewrite of the shared file affects
+/// them all, so their tracked rules count too.
+fn sibling_worktree_roots(folder: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(common) = git_common_dir(folder) {
+        if let Some(parent) = common.parent() {
+            roots.push(parent.to_path_buf());
+        }
+        if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+            for entry in entries.flatten() {
+                if let Ok(text) = std::fs::read_to_string(entry.path().join("gitdir")) {
+                    let gitfile = PathBuf::from(text.trim());
+                    if let Some(parent) = gitfile.parent() {
+                        roots.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// A negation pattern from the `.gitignore` in directory
+/// `dir_rel` (relative to the repo root, `""` for the root),
+/// resolved to the root-relative form
+/// [`local_negation_exclusions`] classifies. Git semantics:
+/// a leading `/` anchors at `dir_rel` (so `/project.toml` in
+/// the root ignore file is the root file, never identity,
+/// while in `.chaos/` it is identity); a pattern containing a
+/// slash is relative to `dir_rel`; a slash-less pattern (or a
+/// `**/`-only prefix) matches a basename at any depth under
+/// `dir_rel`.
+fn resolve_negation(dir_rel: &str, pattern: &str) -> String {
+    if let Some(anchored) = pattern.strip_prefix('/') {
+        if dir_rel.is_empty() {
+            format!("/{anchored}")
+        } else {
+            format!("{dir_rel}/{anchored}")
+        }
+    } else {
+        let mut basename = pattern;
+        while let Some(rest) = basename.strip_prefix("**/") {
+            basename = rest;
+        }
+        if !basename.contains('/') {
+            if dir_rel.ends_with(".chaos") {
+                format!("{dir_rel}/{basename}")
+            } else {
+                basename.to_string()
+            }
+        } else if dir_rel.is_empty() {
+            pattern.to_string()
+        } else {
+            format!("{dir_rel}/{pattern}")
+        }
+    }
+}
+
+/// Whether the `.gitignore` at `path` (in repo-relative
+/// directory `dir_rel`) negates a local `.chaos/` path.
+fn ignore_file_has_local_exception(path: &Path, dir_rel: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        let owned: Vec<String> = text
+            .lines()
+            .map(|line| match line.trim().strip_prefix('!') {
+                Some(pattern) => format!("!{}", resolve_negation(dir_rel, pattern)),
+                None => line.to_string(),
+            })
+            .collect();
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        !local_negation_exclusions(&lines).is_empty()
+    })
+}
+
+/// Whether any tracked `.gitignore` that applies to a local
+/// `.chaos/` path sharing this `info/exclude` excepts such a
+/// path — identity, worktrees — with a negation: every sibling
+/// worktree's root and `.chaos/` ignore files, plus the
+/// triggering project folder's own when it is a subfolder
+/// project. Tracked per-directory rules outrank
+/// `info/exclude`, so such an exception would become effective
+/// the moment a broad parent exclusion is replaced by the
+/// scheme's child patterns, and no re-exclusion recorded in
+/// `info/exclude` can override it. Paths that would remove a
 /// broad rule inspect this first and leave the file untouched
 /// while it holds (see [`migrated_legacy_block`] /
-/// [`scheme_upgrade`]). Knowledge negations don't count:
-/// exposing notes is the scheme's point.
+/// [`scheme_upgrade`]); first install falls back to the broad
+/// block itself. Knowledge negations don't count: exposing
+/// notes is the scheme's point.
 fn tracked_local_exception(folder: &Path) -> bool {
     let Some(root) = repo_root(folder) else {
         return false;
     };
-    // Patterns in `.chaos/.gitignore` are relative to `.chaos/`,
-    // so prefix its negations before applying the root-relative
-    // local-path check.
-    [
-        (root.join(".gitignore"), ""),
-        (root.join(".chaos/.gitignore"), ".chaos/"),
-    ]
-    .iter()
-    .any(|(path, prefix)| {
-        std::fs::read_to_string(path).is_ok_and(|text| {
-            let owned: Vec<String> = text
-                .lines()
-                .map(|line| {
-                    let trimmed = line.trim();
-                    match trimmed.strip_prefix('!') {
-                        Some(pattern) => {
-                            format!("!{prefix}{}", pattern.strip_prefix('/').unwrap_or(pattern))
-                        }
-                        None => line.to_string(),
-                    }
-                })
-                .collect();
-            let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
-            !local_negation_exclusions(&lines).is_empty()
-        })
-    })
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for candidate in sibling_worktree_roots(folder)
+        .into_iter()
+        .chain([root.clone()])
+    {
+        let key = std::fs::canonicalize(&candidate).unwrap_or(candidate.clone());
+        if !seen.contains(&key) {
+            seen.push(key);
+            roots.push(candidate);
+        }
+    }
+    for worktree in &roots {
+        if ignore_file_has_local_exception(&worktree.join(".gitignore"), "")
+            || ignore_file_has_local_exception(&worktree.join(".chaos/.gitignore"), ".chaos")
+        {
+            return true;
+        }
+    }
+    // The triggering project folder itself, when it sits below
+    // the repo root (a subfolder project): its own ignore files
+    // apply to its `.chaos/` paths.
+    let canon_folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    if canon_folder != root
+        && let Ok(rel) = canon_folder.strip_prefix(&root)
+    {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let chaos_rel = format!("{rel}/.chaos");
+        if ignore_file_has_local_exception(&canon_folder.join(".gitignore"), &rel)
+            || ignore_file_has_local_exception(&canon_folder.join(".chaos/.gitignore"), &chaos_rel)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
@@ -1068,29 +1160,43 @@ fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
         // re-include the writer's staging files.
         std::fs::create_dir_all(&info)?;
         let mut installed = String::new();
-        installed.push_str(GIT_EXCLUDE_HEADER);
-        installed.push('\n');
-        for pattern in &GIT_EXCLUDE_PATTERNS[..GIT_EXCLUDE_CORE_PATTERNS] {
-            installed.push_str(pattern);
+        if tracked_exception {
+            // A tracked negation excepts a local path and
+            // outranks this file, so the scheme's child patterns
+            // could not keep it hidden — the previous installer
+            // protected it with the broad parent exclusion, so
+            // install that (in the exact legacy-block form the
+            // migration path recognises) until the tracked
+            // exception is removed by hand. Notes stay hidden
+            // meanwhile: the safe side.
+            installed.push_str(LEGACY_GIT_EXCLUDE_HEADER);
+            installed.push_str("\n.chaos/\n");
+            installed.push_str(&existing);
+        } else {
+            installed.push_str(GIT_EXCLUDE_HEADER);
             installed.push('\n');
-        }
-        installed.push_str(&existing);
-        // As in migration: keep local-path negations that the
-        // base broad rule nullified from exposing identity or
-        // worktree state under the scheme's child patterns.
-        for exclusion in local_negation_exclusions(&existing.lines().collect::<Vec<_>>()) {
-            if !installed.ends_with('\n') {
+            for pattern in &GIT_EXCLUDE_PATTERNS[..GIT_EXCLUDE_CORE_PATTERNS] {
+                installed.push_str(pattern);
                 installed.push('\n');
             }
-            installed.push_str(&exclusion);
-            installed.push('\n');
-        }
-        for pattern in &GIT_EXCLUDE_PATTERNS[GIT_EXCLUDE_CORE_PATTERNS..] {
-            if !installed.ends_with('\n') {
+            installed.push_str(&existing);
+            // As in migration: keep local-path negations that the
+            // base broad rule nullified from exposing identity or
+            // worktree state under the scheme's child patterns.
+            for exclusion in local_negation_exclusions(&existing.lines().collect::<Vec<_>>()) {
+                if !installed.ends_with('\n') {
+                    installed.push('\n');
+                }
+                installed.push_str(&exclusion);
                 installed.push('\n');
             }
-            installed.push_str(pattern);
-            installed.push('\n');
+            for pattern in &GIT_EXCLUDE_PATTERNS[GIT_EXCLUDE_CORE_PATTERNS..] {
+                if !installed.ends_with('\n') {
+                    installed.push('\n');
+                }
+                installed.push_str(pattern);
+                installed.push('\n');
+            }
         }
         if exclude_target(&link_path)? != path {
             continue;
@@ -2079,6 +2185,239 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.lines().any(|l| l.trim() == ".chaos/"), "{text}");
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn first_install_falls_back_to_the_broad_block_under_a_tracked_exception() {
+        // With a tracked negation for identity and no broad
+        // rule yet, installing the child-pattern scheme would
+        // report success while leaving identity stageable (the
+        // tracked rule outranks it). Instead the broad legacy
+        // block goes in — identity stays hidden, notes hidden
+        // with it — and migrates once the exception is removed.
+        let repo = temp("exclude-first-tracked");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        std::fs::write(&path, "*.log\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "!.chaos/project.toml\n").unwrap();
+        assert!(exclude_from_git(&repo).unwrap(), "broad fallback installs");
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            "stable while exception holds"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(LEGACY_GIT_EXCLUDE_HEADER), "{text}");
+        assert!(text.lines().any(|l| l.trim() == ".chaos/"), "{text}");
+        assert!(!text.contains(GIT_EXCLUDE_HEADER), "{text}");
+        for (checked, ignored) in [
+            (".chaos/project.toml", true),
+            (".chaos/knowledge/guide.md", true),
+        ] {
+            let result = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "core.excludesFile=",
+                    "check-ignore",
+                    "--quiet",
+                    "--",
+                    checked,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(if ignored { 0 } else { 1 }),
+                "{checked} under broad fallback"
+            );
+        }
+        std::fs::write(repo.join(".gitignore"), "# none\n").unwrap();
+        assert!(
+            exclude_from_git(&repo).unwrap(),
+            "migrates once exception goes"
+        );
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            "idempotent after migration"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(GIT_EXCLUDE_HEADER), "{text}");
+        assert!(!text.lines().any(|l| l.trim() == ".chaos/"), "{text}");
+        let note = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "core.excludesFile=",
+                "check-ignore",
+                "--quiet",
+                "--",
+                ".chaos/knowledge/guide.md",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(note.status.code(), Some(1), "notes visible again");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn tracked_exception_matching_respects_leading_slash_anchoring() {
+        // `!/project.toml` in the root ignore file excepts the
+        // root file only, never `.chaos/project.toml`: it must
+        // not block migration. `!/.chaos/project.toml` does.
+        let repo = temp("exclude-anchor-root");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        let legacy = "# Chaos Control project identity (local unless shared)\n.chaos/\n";
+        std::fs::write(&path, legacy).unwrap();
+        std::fs::write(repo.join(".gitignore"), "!/project.toml\n").unwrap();
+        assert!(
+            exclude_from_git(&repo).unwrap(),
+            "root-anchored file is not identity"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+
+        let repo = temp("exclude-anchor-identity");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        std::fs::write(&path, legacy).unwrap();
+        std::fs::write(repo.join(".gitignore"), "!/.chaos/project.toml\n").unwrap();
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            "anchored identity exception blocks"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        // In `.chaos/.gitignore`, `!/project.toml` anchors at
+        // `.chaos/` — that one *is* identity and also blocks.
+        std::fs::write(repo.join(".gitignore"), "# none\n").unwrap();
+        std::fs::create_dir_all(repo.join(".chaos")).unwrap();
+        std::fs::write(repo.join(".chaos/.gitignore"), "!/project.toml\n").unwrap();
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            ".chaos-anchored exception blocks"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        std::fs::write(repo.join(".chaos/.gitignore"), "# none\n").unwrap();
+        assert!(exclude_from_git(&repo).unwrap(), "migrates once clear");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_subfolder_projects_own_ignore_files_block_migration() {
+        // The shared exclude file serves the subfolder project
+        // too: negations in its own `.gitignore` (or its
+        // `.chaos/.gitignore`) count, resolved relative to it.
+        let repo = temp("exclude-subfolder-tracked");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(sub.join(".chaos")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        let legacy = "# Chaos Control project identity (local unless shared)\n.chaos/\n";
+        std::fs::write(&path, legacy).unwrap();
+        std::fs::write(sub.join(".gitignore"), "!.chaos/project.toml\n").unwrap();
+        assert!(
+            !exclude_from_git(&sub).unwrap(),
+            "subfolder exception blocks"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        std::fs::write(sub.join(".gitignore"), "# none\n").unwrap();
+        std::fs::write(sub.join(".chaos/.gitignore"), "!worktrees/**\n").unwrap();
+        assert!(
+            !exclude_from_git(&sub).unwrap(),
+            "subfolder .chaos exception blocks"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        std::fs::write(sub.join(".chaos/.gitignore"), "# none\n").unwrap();
+        assert!(exclude_from_git(&sub).unwrap(), "migrates once clear");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_sibling_worktrees_tracked_exception_blocks_migration() {
+        // Linked worktrees share the rewritten exclude file:
+        // an exception in a sibling checkout blocks migration
+        // triggered from this one.
+        let repo = temp("exclude-sibling");
+        let sibling = temp("exclude-sibling-wt");
+        let _ = std::fs::remove_dir_all(&sibling);
+        let run = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&repo, &["init", "--quiet", "--template="]);
+        std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        run(&repo, &["add", "seed.txt"]);
+        run(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--quiet",
+                "-m",
+                "seed",
+            ],
+        );
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                sibling.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        let legacy = "# Chaos Control project identity (local unless shared)\n.chaos/\n";
+        std::fs::write(&path, legacy).unwrap();
+        std::fs::write(sibling.join(".gitignore"), "!.chaos/project.toml\n").unwrap();
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            "sibling exception blocks"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        std::fs::write(sibling.join(".gitignore"), "# none\n").unwrap();
+        assert!(
+            exclude_from_git(&repo).unwrap(),
+            "migrates once sibling is clear"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&sibling);
     }
 
     #[test]
