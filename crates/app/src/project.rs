@@ -467,14 +467,39 @@ fn excludes_chaos(text: &str) -> bool {
 /// scheme when found exactly. A broad entry anywhere else is the
 /// repo owner's own choice and is never migrated away.
 fn migrated_legacy_block(text: &str) -> Option<String> {
-    let mut lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.lines().collect();
     let pos = lines
         .windows(2)
         .position(|w| w[0].trim() == LEGACY_GIT_EXCLUDE_HEADER && w[1].trim() == ".chaos/")?;
-    let replacement: Vec<&str> = std::iter::once(GIT_EXCLUDE_HEADER)
-        .chain(GIT_EXCLUDE_PATTERNS)
-        .collect();
-    lines.splice(pos..pos + 2, replacement);
+    // An operator's own exclude (not a negation or comment) naming
+    // the knowledge subtree, sitting before the legacy block,
+    // would be silently overridden by the replacement block's
+    // recursive knowledge exceptions landing after it — its
+    // effect reversed though its text survives. Move such lines
+    // to just after the replacement block so the exclusion the
+    // operator wrote stays effective.
+    let is_knowledge_exclude = |line: &str| {
+        let line = line.trim();
+        !line.is_empty()
+            && !line.starts_with('#')
+            && !line.starts_with('!')
+            && line.contains("knowledge")
+    };
+    let mut migrated_lines: Vec<&str> =
+        Vec::with_capacity(lines.len() + GIT_EXCLUDE_PATTERNS.len());
+    let mut moved: Vec<&str> = Vec::new();
+    for line in &lines[..pos] {
+        if is_knowledge_exclude(line) {
+            moved.push(*line);
+        } else {
+            migrated_lines.push(*line);
+        }
+    }
+    migrated_lines.push(GIT_EXCLUDE_HEADER);
+    migrated_lines.extend(GIT_EXCLUDE_PATTERNS.iter().copied());
+    migrated_lines.extend(moved);
+    migrated_lines.extend(&lines[pos + 2..]);
+    let lines = migrated_lines;
     let mut migrated = lines.join("\n");
     if text.ends_with('\n') || !text.is_empty() {
         migrated.push('\n');
@@ -636,19 +661,38 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
 
 /// The file setup should actually rewrite: the exclude file
 /// itself, or its target when the operator has symlinked it to a
-/// shared file (the link stays intact either way). A dangling or
-/// unresolvable link is reported rather than replaced.
+/// shared file (the link stays intact either way). A dangling
+/// link whose target directory exists resolves to that target
+/// path, so setup creates the file there as the append-based
+/// base did; only a link that cannot be resolved that far is
+/// reported rather than replaced.
 fn exclude_target(path: &Path) -> std::io::Result<PathBuf> {
+    let unresolvable = |e: &std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "info/exclude is a symlink whose target cannot be resolved ({e}); \
+                 install the Chaos Control exclude rules at its target by hand"
+            ),
+        )
+    };
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "info/exclude is a symlink whose target cannot be resolved ({e}); \
-                         install the Chaos Control exclude rules at its target by hand"
-                ),
-            )
-        }),
+        Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(target) => Ok(target),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let raw = std::fs::read_link(path).map_err(|e| unresolvable(&e))?;
+                let target = if raw.is_absolute() {
+                    raw
+                } else {
+                    path.parent().unwrap_or(Path::new(".")).join(raw)
+                };
+                match target.parent() {
+                    Some(parent) if parent.is_dir() => Ok(target),
+                    _ => Err(unresolvable(&e)),
+                }
+            }
+            Err(e) => Err(unresolvable(&e)),
+        },
         _ => Ok(path.to_path_buf()),
     }
 }
@@ -1323,6 +1367,58 @@ mod tests {
         );
         let text = std::fs::read_to_string(&target).unwrap();
         assert!(text.starts_with("*.log\n"), "{text}");
+        assert!(text.contains("!.chaos/knowledge/**"), "{text}");
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn migration_keeps_an_operators_knowledge_exclusion_effective() {
+        // The operator excluded one knowledge file before the
+        // legacy block. The replacement block's recursive
+        // exception landing after that line would silently
+        // reverse it, so migration moves the line after the
+        // block: text preserved, effect preserved.
+        let repo = temp("exclude-keep-secret");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        std::fs::write(
+            &path,
+            "*.log\n.chaos/knowledge/secret.md\n\
+             # Chaos Control project identity (local unless shared)\n.chaos/\nbuild/\n",
+        )
+        .unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let exceptions = text.rfind("!**/.chaos/knowledge/**").unwrap();
+        let secret = text.rfind(".chaos/knowledge/secret.md").unwrap();
+        assert!(
+            secret > exceptions,
+            "operator exclusion must follow the exceptions: {text}"
+        );
+        assert!(text.starts_with("*.log\n"), "{text}");
+        assert!(text.ends_with("build/\n"), "{text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_exclude_symlink_gets_its_target_created() {
+        let repo = temp("exclude-dangling");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::create_dir_all(repo.join("shared")).unwrap();
+        let target = repo.join("shared/exclude");
+        let link = repo.join(".git/info/exclude");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself is preserved"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
         assert!(text.contains("!.chaos/knowledge/**"), "{text}");
         assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
         let _ = std::fs::remove_dir_all(&repo);

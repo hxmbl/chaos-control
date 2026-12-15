@@ -474,14 +474,19 @@ fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
     }
 }
 
-/// Whether a hand-placed file's stem is addressable as a tool
-/// topic at all: it must survive the same trimming and validation
-/// a request gets (` note` can never be asked for — the request
-/// trims to `note` and would select a different note). Such
-/// files are not advertised in listings; they remain ordinary
-/// files a peer can open directly.
-fn addressable_stem(stem: &str) -> bool {
-    stem.trim() == stem && validate_stem(stem, MAX_TOPIC_CHARS, stem).is_ok()
+/// Whether a scanned entry is advertised in listings (and
+/// counted as available by hints): a regular, non-symlink,
+/// non-index file whose emitted identity could be asked for
+/// as-is — no leading/trailing space requests would trim to a
+/// different note, and the identity passes the same request
+/// validation a caller gets. Files failing this remain ordinary
+/// files a peer can open directly; they are simply not topics.
+fn listed_eligible(entry: &Scanned, identity: &str) -> bool {
+    entry.is_file
+        && !entry.is_symlink
+        && !entry.stem.eq_ignore_ascii_case("index")
+        && identity.trim() == identity
+        && topic_candidates(identity).is_ok()
 }
 
 fn ambiguous_error(topic: &str, scanned: &[Scanned], picks: &[usize]) -> KnowledgeError {
@@ -505,6 +510,43 @@ fn pick_stage(topic: &str, scanned: &[Scanned], picks: Vec<usize>) -> Result<Opt
         1 => Ok(Some(picks[0])),
         _ => Err(ambiguous_error(topic, scanned, &picks)),
     }
+}
+
+/// The entry a delete names, by *stable* filename identity.
+///
+/// Destructive resolution deliberately differs from read/write:
+/// a `.md`-suffixed request must match an exact file name, and
+/// stem/list aliases are not accepted for it. A listed topic
+/// can change when a neighbour is deleted (promotions demote),
+/// so a repeated delete of the same string would otherwise
+/// drift onto the next note; a full file name cannot drift —
+/// when it is gone, the delete fails closed. Unsuffixed stems
+/// keep the ordinary exact/case-insensitive stem matching,
+/// which is stable (a file's stem never changes).
+fn resolve_delete_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
+    let trimmed = topic.trim();
+    let exact_file = picks_of(scanned, &|s: &Scanned| s.file_name == trimmed);
+    if let Some(index) = pick_stage(trimmed, scanned, exact_file)? {
+        return Ok(Some(index));
+    }
+    if strip_md_suffix(trimmed).is_some() {
+        return Ok(None);
+    }
+    let exact_stem = picks_of(scanned, &|s: &Scanned| s.stem == trimmed);
+    if let Some(index) = pick_stage(trimmed, scanned, exact_stem)? {
+        return Ok(Some(index));
+    }
+    let ci_stem = picks_of(scanned, &|s: &Scanned| same_stem(&s.stem, trimmed));
+    pick_stage(trimmed, scanned, ci_stem)
+}
+
+fn picks_of(scanned: &[Scanned], pred: &dyn Fn(&Scanned) -> bool) -> Vec<usize> {
+    scanned
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| pred(s))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The entry a topic names, by staged filesystem identity.
@@ -901,20 +943,13 @@ fn list_in_dir(dir: &Path) -> Result<Vec<NoteMeta>> {
     let identities = listed_topics(&scanned);
     let mut notes = Vec::new();
     for (index, entry) in scanned.iter().enumerate() {
-        if !entry.is_file || entry.is_symlink {
-            continue;
-        }
-        if entry.stem.eq_ignore_ascii_case("index") {
-            continue;
-        }
         // Not advertised as a tool topic when the emitted
         // identifier could not be asked for as-is (leading
         // space — requests trim it to a different note — or a
         // form request validation rejects, like device names):
         // passing a listed topic back must select this note,
         // never a different one, and must not be refused.
-        let identity = &identities[index];
-        if identity.trim() != identity.as_str() || topic_candidates(identity).is_err() {
+        if !listed_eligible(entry, &identities[index]) {
             continue;
         }
         let Ok(path) = verified_note_path(dir, entry) else {
@@ -992,23 +1027,26 @@ pub fn snapshot(root: &Path) -> Result<Snapshot> {
 /// available as data in `INDEX.md`, `chat_context`, and the
 /// `chat_knowledge` listing (where a reader asked for them).
 pub fn hint(root: &Path) -> Option<String> {
-    // Cheap path for session guidance: count addressable notes
-    // by directory scan (names only, no index generation) and
-    // confirm at least one is readable with a bounded prefix
-    // read. The full snapshot (titles + index) stays available
-    // as data through `chat_context`/`chat_knowledge`.
+    // Cheap path for session guidance: scan names only (no
+    // index generation) and confirm at least one listed note
+    // is readable with a bounded prefix read. The full snapshot
+    // (titles + index) stays available as data through
+    // `chat_context`/`chat_knowledge`.
     let dir = existing_dir(root).ok()??;
     let scanned = scan_dir(&dir).ok()?;
     // No count: skipped entries (unreadable, malformed,
     // unaddressable) would inflate it past what the listing
     // shows. The hint only claims knowledge is available, once
     // one readable note is found.
+    let identities = listed_topics(&scanned);
     let mut any_readable = false;
-    for entry in scanned
-        .iter()
-        .filter(|e| e.is_file && !e.is_symlink && addressable_stem(&e.stem))
-        .filter(|e| !e.stem.eq_ignore_ascii_case("index"))
-    {
+    for (index, entry) in scanned.iter().enumerate() {
+        // Same eligibility predicate as listings, on the emitted
+        // identity (a 65-character identity from a 62-char stem
+        // plus `.md` is listed, so hints must see it too).
+        if !listed_eligible(entry, &identities[index]) {
+            continue;
+        }
         if !any_readable
             && let Ok(path) = verified_note_path(&dir, entry)
             && read_prefix(entry, &path, META_READ_BYTES).is_ok()
@@ -1142,7 +1180,21 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
     let scanned = scan_dir(&dir)?;
-    let Some(index) = resolve_index(&scanned, topic)? else {
+    // Destructive resolution is filename-stable (see
+    // `resolve_delete_index`): a repeated delete of the same
+    // string fails closed instead of drifting to the next note
+    // when listed topics demote after a neighbour is removed.
+    let Some(index) = resolve_delete_index(&scanned, topic)? else {
+        // Alias forms read/write accept (short stems ending in
+        // `.md`) are refused here with the stable name, rather
+        // than reported as simply missing.
+        if let Some(alias_index) = resolve_index(&scanned, topic)? {
+            return Err(KnowledgeError::AmbiguousTopic(format!(
+                "\"{}\" identifies a note by alias; delete uses its full file name \"{}\"",
+                topic.trim(),
+                scanned[alias_index].file_name
+            )));
+        }
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
     let entry = &scanned[index];
@@ -1669,6 +1721,52 @@ mod tests {
             read(&root, "guide .md.md").unwrap().body,
             "# SpaceMD\nbody\n"
         );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn a_repeated_delete_fails_closed_instead_of_drifting() {
+        let root = temp_root("deletestable");
+        write(&root, "guide", "# Guide\nshorter").unwrap();
+        write(&root, "guide.md.md", "# Guide\nlonger").unwrap();
+        // First delete by exact file name removes only that note.
+        let deleted = delete(&root, "guide.md").unwrap();
+        assert_eq!(deleted.topic, "guide");
+        assert!(!dir(&root).join("guide.md").exists());
+        // The survivor's listed topic demotes to `guide.md`, but
+        // repeating the same destructive request must not drift
+        // onto it: delete fails closed and names the stable
+        // full file name.
+        let err = delete(&root, "guide.md").unwrap_err();
+        assert!(matches!(err, KnowledgeError::AmbiguousTopic(_)), "{err}");
+        assert!(
+            err.to_string().contains("guide.md.md"),
+            "names the stable file name to use: {err}"
+        );
+        assert_eq!(
+            read(&root, "guide.md").unwrap().body,
+            "# Guide\nlonger\n",
+            "read aliases still work, and the survivor is intact"
+        );
+        // Deleting by the stable full name works.
+        delete(&root, "guide.md.md").unwrap();
+        assert!(list(&root).unwrap().is_empty());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn hint_sees_notes_whose_identity_is_over_the_stem_limit() {
+        // Stem is 62 chars + `.md` = a 65-character identity,
+        // which request validation accepts (raw fallback allows
+        // the suffix) even though the stem limit alone would
+        // not. Listings show it; guidance must see it too.
+        let root = temp_root("longident");
+        let stem62 = "a".repeat(62);
+        fs::write(dir(&root).join(format!("{stem62}.md.md")), "# Long\nbody\n").unwrap();
+        let listed = list(&root).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].topic, format!("{stem62}.md"));
+        assert!(hint(&root).is_some(), "guidance must not omit it");
         cleanup(&root);
     }
 
