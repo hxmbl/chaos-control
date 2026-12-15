@@ -19,7 +19,8 @@
 //! mechanism. Writes are atomic (temp file in the same directory,
 //! then rename), so readers never see a half-written note.
 //! `INDEX.md` regeneration is best-effort and advisory: it is
-//! attempted on each write/delete, but if that write fails the note
+//! attempted on each write/delete (and refreshed by a snapshot
+//! that finds it stale), but if that write fails the note
 //! itself has still landed, the result reports `index_written:
 //! false`, and the next successful write rebuilds the file. The
 //! tool listing (not the on-disk index) is authoritative.
@@ -1037,7 +1038,8 @@ pub fn index_text(notes: &[NoteMeta]) -> String {
          Context / Facts / Decisions / Sources as needed. This index is \
          generated — update notes with `chat_knowledge` or by editing files, \
          not this file. It is advisory: regenerated best-effort on each \
-         write/delete, so a failure there never blocks the note itself; \
+         write/delete and refreshed when a snapshot finds it stale, so a \
+         failure there never blocks the note itself; \
          the `chat_knowledge` listing is authoritative. It lists every \
          note in this folder, including any kept out of git locally — \
          committing it discloses those notes' file names and titles.\n",
@@ -1136,9 +1138,23 @@ fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::
 }
 
 /// The listing plus its generated index, for readers.
+///
+/// The generated index in the snapshot is always fresh (and
+/// git-filtered). When the on-disk `INDEX.md` is stale — an
+/// ignore rule changed since it was generated, or an earlier
+/// regeneration failed — the snapshot rewrites it best-effort,
+/// so a locally-excluded note's name/title cannot linger in a
+/// file that is about to be committed just because no tool
+/// mutation happened since the exclusion changed.
 pub fn snapshot(root: &Path) -> Result<Snapshot> {
     let notes = list(root)?;
     let index = index_text(&shareable_metas(root, &notes));
+    if let Ok(Some(dir)) = existing_dir(root) {
+        let on_disk = fs::read_to_string(dir.join(INDEX_FILE)).unwrap_or_default();
+        if on_disk != index {
+            let _ = atomic_write(&dir.join(INDEX_FILE), &index);
+        }
+    }
     Ok(Snapshot { notes, index })
 }
 
@@ -2027,6 +2043,43 @@ mod tests {
             read(&root, "secret").unwrap().body,
             "# Secret title\nlocal only\n"
         );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn a_snapshot_refreshes_a_stale_index_after_an_exclusion_changes() {
+        let root = temp_root("staleindex");
+        let git_ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !git_ok {
+            cleanup(&root);
+            return;
+        }
+        fs::write(dir(&root).join("secret.md"), "# Secret title\nlocal only\n").unwrap();
+        // Indexed while not yet excluded: the on-disk index
+        // legitimately contains it at this point.
+        write(&root, "public-note", "# Public\nbody").unwrap();
+        let before = fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap();
+        assert!(before.contains("secret"), "{before}");
+
+        // Excluding it afterwards does not by itself rewrite the
+        // index — but the next snapshot does (best effort), so
+        // the stale name/title cannot be committed by accident.
+        fs::write(
+            root.join(".git/info/exclude"),
+            ".chaos/knowledge/secret.md\n",
+        )
+        .unwrap();
+        let snap = snapshot(&root).unwrap();
+        assert!(!snap.index.contains("secret"), "{}", snap.index);
+        let after = fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap();
+        assert!(!after.contains("secret"), "{after}");
+        assert!(after.contains("public-note"), "{after}");
         cleanup(&root);
     }
 

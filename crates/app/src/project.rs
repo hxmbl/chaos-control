@@ -486,7 +486,20 @@ fn excludes_chaos(text: &str) -> bool {
 /// it hidden, as it was. Knowledge negations are exempt:
 /// exposing knowledge is the scheme's whole point.
 fn local_negation_exclusions(lines: &[&str]) -> Vec<String> {
+    // Known local-state paths whose exclusion never matches the
+    // knowledge subtree (root and any-depth forms).
+    const LOCAL_EXCLUSIONS: [&str; 4] = [
+        ".chaos/project.toml",
+        "**/.chaos/project.toml",
+        ".chaos/worktrees/**",
+        "**/.chaos/worktrees/**",
+    ];
     let mut out: Vec<String> = Vec::new();
+    let push = |exclusion: &str, out: &mut Vec<String>| {
+        if !out.iter().any(|e| e == exclusion) {
+            out.push(exclusion.to_string());
+        }
+    };
     for line in lines {
         let trimmed = line.trim();
         let Some(pattern) = trimmed.strip_prefix('!') else {
@@ -494,17 +507,66 @@ fn local_negation_exclusions(lines: &[&str]) -> Vec<String> {
         };
         let segments: Vec<&str> = pattern.split('/').collect();
         let Some(pos) = segments.windows(2).position(|w| w[0] == ".chaos") else {
+            // Generic negations (no literal `.chaos` segment)
+            // still match at any depth: `!project.toml` (or
+            // `!*.toml`) re-includes `.chaos/project.toml`,
+            // which the broad base rule kept hidden while the
+            // root file stayed visible. Re-exclude only the
+            // identity path; root files are untouched.
+            if !pattern.contains('/') && glob_matches_basename(pattern, "project.toml") {
+                push(".chaos/project.toml", &mut out);
+                push("**/.chaos/project.toml", &mut out);
+            }
             continue;
         };
-        if segments.get(pos + 1) == Some(&"knowledge") {
+        let Some(child) = segments.get(pos + 1) else {
+            continue;
+        };
+        if *child == "knowledge" {
             continue;
         }
-        let exclusion = pattern.to_string();
-        if !out.contains(&exclusion) {
-            out.push(exclusion);
+        if child.contains('*') || child.contains('?') || child.contains('[') {
+            // A wildcard child (`*`, `**`, `k*`, ...) could match
+            // the knowledge directory itself: echoing it as an
+            // exclusion would hide shared notes. Protect the
+            // known local-state paths instead, which never
+            // match the knowledge subtree.
+            for exclusion in LOCAL_EXCLUSIONS {
+                push(exclusion, &mut out);
+            }
+        } else {
+            push(pattern, &mut out);
         }
     }
     out
+}
+
+/// Minimal gitignore basename glob (`*`/`?` only; character
+/// classes are treated as matching conservatively by the
+/// caller via the `]` fallback in `glob_matches_basename`'s
+/// callers — here `[...]` patterns simply fail to match
+/// literally, which is the conservative direction for the
+/// identity-file check only when they cannot match either).
+fn glob_matches_basename(pattern: &str, name: &str) -> bool {
+    fn inner(pattern: &[u8], name: &[u8]) -> bool {
+        if pattern.is_empty() {
+            return name.is_empty();
+        }
+        match pattern[0] {
+            b'*' => (0..=name.len()).any(|n| inner(&pattern[1..], &name[n..])),
+            b'?' => !name.is_empty() && inner(&pattern[1..], &name[1..]),
+            b'[' => match pattern.iter().position(|&b| b == b']') {
+                Some(end) if end > 1 => {
+                    !name.is_empty()
+                        && pattern[1..end].contains(&name[0])
+                        && inner(&pattern[end + 1..], &name[1..])
+                }
+                _ => !name.is_empty() && pattern[0] == name[0] && inner(&pattern[1..], &name[1..]),
+            },
+            b => !name.is_empty() && name[0] == b && inner(&pattern[1..], &name[1..]),
+        }
+    }
+    inner(pattern.as_bytes(), name.as_bytes())
 }
 
 fn migrated_legacy_block(text: &str) -> Option<String> {
@@ -616,6 +678,17 @@ fn scheme_upgrade(text: &str) -> Option<String> {
     let core_pos = core_block_pos(&kept)?;
     for (offset, pattern) in staging_lines.iter().enumerate() {
         kept.insert(core_pos + GIT_EXCLUDE_CORE_PATTERNS + offset, pattern);
+    }
+    // Rollback repair gets the same local-negation protection
+    // as install/migration: a `!.chaos/project.toml` still in
+    // the file must not expose the identity file once the
+    // legacy block is gone. Append only exclusions not already
+    // present, so canonical files stay byte-identical.
+    let re_exclusions = local_negation_exclusions(&lines);
+    for exclusion in &re_exclusions {
+        if !kept.iter().any(|l| l.trim() == exclusion.as_str()) {
+            kept.push(exclusion);
+        }
     }
     let mut upgraded = kept.join("\n");
     if text.ends_with('\n') || !text.is_empty() {
@@ -1721,6 +1794,75 @@ mod tests {
             .filter(|l| l.trim() == "**/.chaos/knowledge/.staging-*.tmp")
             .count();
         assert_eq!(staging_count, 1, "{text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn generic_and_wildcard_negations_do_not_expose_local_state() {
+        // `!project.toml` (generic basename negation) would
+        // re-include `.chaos/project.toml`; `!.chaos/**` would
+        // re-include everything. Installation re-excludes the
+        // identity/worktree paths specifically — never with a
+        // pattern that also matches the knowledge subtree.
+        for (name, existing) in [
+            ("exclude-generic-neg", "*.toml\n!project.toml\n"),
+            ("exclude-wildcard-neg", "!.chaos/**\n"),
+        ] {
+            let repo = temp(name);
+            std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+            let path = repo.join(".git/info/exclude");
+            std::fs::write(&path, existing).unwrap();
+            assert!(exclude_from_git(&repo).unwrap(), "{name}");
+            assert!(!exclude_from_git(&repo).unwrap(), "{name} idempotent");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.lines().any(|l| l.trim() == ".chaos/project.toml"),
+                "{name}: identity re-excluded: {text}"
+            );
+            assert!(
+                !text.lines().any(|l| l.trim() == ".chaos/**"),
+                "{name}: no knowledge-matching exclusion generated: {text}"
+            );
+            assert!(
+                text.contains("!.chaos/knowledge/**"),
+                "{name}: knowledge stays excepted: {text}"
+            );
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    #[test]
+    fn rollback_repair_preserves_local_negation_protection() {
+        // Scheme + appended legacy block + a later identity
+        // negation: removing the legacy pair must not expose
+        // `.chaos/project.toml` (the upgrade appends the same
+        // re-exclusion installation/migration would).
+        let repo = temp("exclude-rollback-neg");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let path = repo.join(".git/info/exclude");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            write!(
+                f,
+                "# Chaos Control project identity (local unless shared)\n.chaos/\n!.chaos/project.toml\n"
+            )
+            .unwrap();
+        }
+        assert!(exclude_from_git(&repo).unwrap(), "repair lands");
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(LEGACY_GIT_EXCLUDE_HEADER), "{text}");
+        let negation = text.rfind("!.chaos/project.toml").unwrap();
+        assert!(
+            text[negation..].contains("\n.chaos/project.toml"),
+            "identity re-excluded after negation: {text}"
+        );
+        assert!(text.contains("!.chaos/knowledge/**"), "{text}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
