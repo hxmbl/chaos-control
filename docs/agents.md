@@ -384,10 +384,10 @@ down, the next finds without the human repeating it.
   reports the current version and writes nothing — the loser
   re-reads and retries instead of silently overwriting the winner.
   Notes are written atomically (temp file + rename) and `INDEX.md`
-  is regenerated from the directory listing after each write, so
-  readers never see a half-written note or a stale index. A human
-  editing files directly bypasses the actor, but the version check
-  still catches it on the next tool write.
+  is regenerated on each write, so readers never see a half-written
+  note or a stale index. A human editing files directly bypasses
+  the actor, but the version check still catches it on the next
+  tool write.
 - **Seen again.** `chat_context` carries `knowledge` (dir, the
   index, topics with titles/versions) whenever the project has a
   folder on this machine; a fresh session's orientation and the

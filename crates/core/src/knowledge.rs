@@ -18,8 +18,8 @@
 //! reporting the current version and writing nothing. Creating a
 //! note passes no base version and refuses if the topic appeared in
 //! the meantime. The note is written atomically (temp file in the
-//! same directory, then rename), and `INDEX.md` is regenerated from
-//! the directory listing after the write, so readers never see a
+//! same directory, then rename) and `INDEX.md` is regenerated on
+//! each write, so readers never see a
 //! half-written note and tool writes never leave a stale index. A
 //! human editing files directly bypasses the actor, but the next
 //! tool write still catches the change through the version check.
@@ -422,8 +422,19 @@ pub fn write(root: &Path, topic: &str, body: &str, base_version: Option<&str>) -
     if !stored.ends_with('\n') {
         stored.push('\n');
     }
+    let note = note_from(stem, stored.clone());
+    // Build the index before anything lands, from the current
+    // listing plus this note: a listing failure then refuses the
+    // write cleanly instead of reporting an error for a note that
+    // has in fact been written. (Tool calls are serialised by the
+    // core actor, so this listing cannot go stale mid-write; a
+    // direct human edit is picked up by the next write.)
+    let mut metas = list(root)?;
+    metas.retain(|meta| meta.topic != note.topic);
+    metas.push(note.meta());
+    metas.sort_by(|a, b| a.topic.cmp(&b.topic));
+    let index = index_text(&metas);
     atomic_write(&path, &stored)?;
-    let index = index_text(&list(root)?);
     // Best effort: the note above is committed and the returned
     // index text is generated in memory either way. A failed index
     // write (INDEX.md replaced by a directory, say) must not make
@@ -431,7 +442,7 @@ pub fn write(root: &Path, topic: &str, body: &str, base_version: Option<&str>) -
     // successful write regenerates the file.
     let _ = atomic_write(&dir.join(INDEX_FILE), &index);
     Ok(Written {
-        note: note_from(stem, stored),
+        note,
         created,
         index,
     })
@@ -667,6 +678,28 @@ mod tests {
             index.contains("topic-a") && index.contains("topic-b"),
             "{index}"
         );
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_failure_refuses_before_anything_lands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("listfails");
+        write(&root, "topic-a", "one", None).unwrap();
+        // An unreadable hand-placed note makes listing fail.
+        let broken = dir(&root).join("broken.md");
+        fs::write(&broken, "secret\n").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = write(&root, "topic-b", "two", None).unwrap_err();
+        assert!(matches!(err, KnowledgeError::Io(_)), "{err}");
+        // Nothing landed: no topic-b file, topic-a untouched.
+        assert!(!dir(&root).join("topic-b.md").exists());
+        assert_eq!(read(&root, "topic-a").unwrap().body, "one\n");
+
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o644)).unwrap();
         cleanup(&root);
     }
 }
