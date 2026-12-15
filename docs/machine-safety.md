@@ -16,6 +16,10 @@ and merges).
   Git config, or decide what gets staged, tracked, or shared.
 - If a feature needs a Git change, explain why, show the exact change, and let
   the user make it.
+- Chaos Control may check what Git ignores, but it must not change ignore rules.
+  If a rule is missing, show the exact rule/snippet to add and let the user
+  apply it. No auto-written `.gitignore` (nested or otherwise), no
+  `.git/info/exclude` edits.
 - If the feature cannot verify what's safe to share, **don't share it**. Fail
   closed: leave shared/repo-visible output untouched and report the problem.
 
@@ -33,7 +37,7 @@ action.
 | Git config / hooks / attributes | Read/inspect only. | Any config, hook, or attributes change. |
 | Staging / tracking / sharing | Read status only; never stage, unstage, track, or choose what becomes shared. | `git add`/commit/push and deciding what is shareable. |
 | Repo-visible generated files (e.g. shared indexes) | Generate/update only when the share-safety check proves the result is safe to publish. | Accepting the risk/policy for publishing shared artifacts. |
-| Chaos Control local state (`.chaos/` runtime DB, caches, worktrees it created) | Creating/managing its own local state inside `.chaos/` as documented, without changing Git policy. | The repo, its Git policy, and any committed/shared files. |
+| Chaos Control local state (`.chaos/` runtime DB, caches, worktrees it created) | Creating/managing its own local state inside `.chaos/` as documented; detect missing ignore coverage read-only and report the exact rule to add. | The repo, its Git policy, and any committed/shared files (including applying ignore rules). |
 
 ## When a check fails
 
@@ -69,7 +73,8 @@ what may be committed/shared.
 - [ ] Are any needed Git changes explained with the exact diff/command for the
       user to apply manually?
 - [ ] Are local `.chaos/` runtime files kept local by documented user-owned
-      policy, rather than by product auto-mutation of Git files?
+      policy? If a rule is missing, does the product show the exact rule/snippet
+      for the user to apply (no auto-written `.gitignore`, nested or otherwise)?
 - [ ] Do docs/tests describe the user-owned/manual flow, not an automatic one?
 
 ## PR #171 (STRM-674, project knowledge) — required changes
@@ -105,7 +110,10 @@ Applied against the rule above (review only; no fixes in this pass).
   that expect ignore-check failure to include/share notes must be updated to the
   manual/fail-closed contract.
 - **What is fine to keep (read-only / local).** Reading Git state via
-  `git check-ignore` to *decide not to share* is allowed; keeping knowledge
-  notes local under `.chaos/` (and refusing to follow symlinks / confining
-  paths) is consistent with the rule. The problem is the automatic Git mutation
+  `git check-ignore` to *decide not to share* is allowed. Topic files in
+  `.chaos/knowledge/` are meant to be shared through the repository; they may
+  stay local only when shareability cannot be verified, and in that case the
+  shared `INDEX.md` must remain unchanged. Other `.chaos/` runtime state
+  (DB, caches, worktrees) stays local. Refusing to follow symlinks / confining
+  paths is consistent with the rule. The problem is the automatic Git mutation
   and the fail-open sharing.
