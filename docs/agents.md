@@ -55,7 +55,8 @@ position and a voice.
   turn text is private working-out and is never posted automatically.
 - **Chat tools, a social plane only:** `chat_context`, `chat_read`,
   `chat_search`, `chat_send`, `chat_react`, `chat_pin`, `chat_claim`,
-  `chat_review`, `chat_worktree`, `chat_emoji_search`, `chat_status`, `chat_set_wake_preference`, and the peer
+  `chat_review`, `chat_worktree`, `chat_knowledge`, `chat_emoji_search`,
+  `chat_status`, `chat_set_wake_preference`, and the peer
   actions `chat_refuse` and `chat_dissent`. No delegate, spawn or
   wait: agents involve each other by mentioning in the open.
 - **Find code with `MAP.md`.** The repo-root [`MAP.md`](../MAP.md) is a short
@@ -355,6 +356,49 @@ never wake anyone, like claims.
   which is the room-native record of done — a shell commit cannot be
   intercepted here and we don't claim otherwise), the app surface, and
   review-as-peer-subthread (STRM-696).
+
+## Project knowledge (STRM-674)
+
+Persistent project knowledge lives in the project folder at
+`.chaos/knowledge/`: one Markdown file per topic, plus a generated
+short `INDEX.md`. It is plain files — a human can read and edit them
+without Chaos Control running — and it survives an agent's context
+refresh or compaction, which is the point: what one agent writes
+down, the next finds without the human repeating it.
+
+- **Tool.** `chat_knowledge {op, topic?, body?, base_version?}`
+  (`op` defaults to `read`). Read with no topic lists topics with
+  titles and versions plus the index; with a topic it returns the
+  note. Write takes the full Markdown body. Tool-written topics are
+  slugs (lowercase letters, digits, `-`, `_`); a hand-placed file
+  with another name is still listed and readable by its exact stem.
+- **Who may update.** Any member of the project's channels: agents
+  through the tool (scoped by their session token, membership
+  checked in core), the human by editing the files directly. There
+  is no separate editor role — membership is the room's existing
+  permission model, and the folder is the human's.
+- **Two agents editing at once.** Tool calls run serially through
+  the core actor, and writes are optimistic on top of that: a write
+  must name the `base_version` (a hash of the contents it based its
+  edit on), or omit it to create. A mismatch refuses the write,
+  reports the current version and writes nothing — the loser
+  re-reads and retries instead of silently overwriting the winner.
+  Notes are written atomically (temp file + rename) and `INDEX.md`
+  is regenerated from the directory listing after each write, so
+  readers never see a half-written note or a stale index. A human
+  editing files directly bypasses the actor, but the version check
+  still catches it on the next tool write.
+- **Seen again.** `chat_context` carries `knowledge` (dir, the
+  index, topics with titles/versions) whenever the project has a
+  folder on this machine; a fresh session's orientation and the
+  "Stop and check chat" refresh instruction name the filed topics
+  when any exist. With no folder, context answers
+  `knowledge: null` rather than inventing notes.
+- **Local by default.** `.chaos/` is git-excluded (see
+  `ARCHITECTURE.md`), so notes are local to this project folder on
+  this machine, like `project.toml`, unless a file is deliberately
+  tracked. Module: `crates/core/src/knowledge.rs`; tests:
+  `tests/knowledge.rs`.
 
 ## Refusal and dissent (peers, no CEO)
 
@@ -775,6 +819,13 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   force-release, lazy TTL timeout, refuse-frees-claim, claim views) and
   agent worktrees against a real temp git repo (create/reuse, claim
   snapshot, dirty-removal refusal, branch reuse).
+- `tests/knowledge.rs`: persistent project knowledge (STRM-674):
+  one agent writes a note and another finds and uses it through
+  `chat_context`/`chat_knowledge` without being told its contents,
+  stale-base and blind overwrites are refused with the current
+  version, bad topics/bodies/ops write nothing, no-folder projects
+  answer honestly, and the fresh-session orientation and the
+  context-refresh instruction name the filed notes.
 - `tests/reactions.rs`: reactions against the fake agent: add and remove
   are idempotent with one event per real change, a reaction wakes nobody
   (the author, a mentioned agent, another agent's message), by default ✅

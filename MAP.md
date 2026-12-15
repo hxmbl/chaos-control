@@ -83,7 +83,7 @@ Details: [ARCHITECTURE.md#storage-model](ARCHITECTURE.md#storage-model).
 | Fake adapter for tests | `crates/core/src/fake.rs`, `crates/core/src/bin/fake-acp-agent.rs` | Fake transports/process |
 | Chat MCP tools and HTTP bridge | `crates/core/src/mcp.rs` | `tools`, `call_tool`, `serve`, `run_bridge` |
 | Approvals and outcomes | `crates/core/src/approval.rs` | `ApprovalRequest`, `ApprovalOutcome`, `ApprovalBroker` |
-| Policy, reactions, emoji, notices, model cache, worktrees | `crates/core/src/{policy,reaction,emoji,notify,model_cache,worktree}.rs` | Room policy, reactions, ping answers, cache I/O, agent git worktrees (STRM-692) |
+| Policy, reactions, emoji, notices, model cache, worktrees, knowledge | `crates/core/src/{policy,reaction,emoji,notify,model_cache,worktree,knowledge}.rs` | Room policy, reactions, ping answers, cache I/O, agent git worktrees (STRM-692), persistent project knowledge (STRM-674) |
 
 Details: [ARCHITECTURE.md#agents](ARCHITECTURE.md#agents),
 [ARCHITECTURE.md#agent-state](ARCHITECTURE.md#agent-state),
@@ -106,7 +106,7 @@ loading), `editing.rs` (grapheme/word navigation), `glass.rs`, `pill.rs`,
 - End-to-end core scenarios: `crates/core/tests/*.rs` — `scenarios.rs`,
   `replay.rs`, `invariants.rs`, `v2.rs`, `opencode_v2_approval.rs`,
   `opencode_v2_mcp_live.rs`, `mcp.rs`, `mentions.rs`, `reactions.rs`,
-  `nicknames.rs`, `stances.rs`, `claims.rs`, `worktrees.rs`, `reviews.rs`, `cancel.rs`, `models.rs`,
+  `nicknames.rs`, `stances.rs`, `claims.rs`, `worktrees.rs`, `knowledge.rs`, `reviews.rs`, `cancel.rs`, `models.rs`,
   `approval_real_orchestrator.rs`.
 - Recorded harness transcripts: `crates/core/tests/fixtures/*.ndjson`;
   shared test setup: `crates/core/tests/common/mod.rs`.
