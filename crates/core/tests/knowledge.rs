@@ -23,6 +23,12 @@ fn temp_root(name: &str) -> PathBuf {
     let root =
         std::env::temp_dir().join(format!("cc-strm674-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    // Index publication needs a verifiable git repo (safe-or-skip).
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["init", "-q"])
+        .status();
     root
 }
 

@@ -384,11 +384,13 @@ down, the next finds without the human repeating it.
   process; across clones and branches, ordinary git history and
   merges are the record and the conflict mechanism. Notes are
   written atomically (temp file + rename), so readers never see a
-  half-written note. `INDEX.md` regeneration is best-effort and
-  advisory: attempted on each write/delete, reported as
-  `index_written` in the tool result, and rebuilt by the next
-  successful write if it fails — the note itself still lands, and
-  the tool listing is authoritative. The tool refuses symlinked
+  half-written note. `INDEX.md` regeneration is safe-or-skip
+  and advisory: attempted on each write/delete only when git
+  verifies sharing, reported as `index_written` (with
+  `index_error` when skipped) in the tool result, and rebuilt
+  by the next verified write if it fails — the note itself
+  still lands, the previous index is left untouched on
+  unverifiable sharing, and the tool listing is authoritative. The tool refuses symlinked
   knowledge directories/notes instead of following them, and one
   unreadable or non-UTF-8 hand-placed note is skipped by listings
   (it can still be repaired or deleted by topic) rather than
@@ -410,33 +412,24 @@ down, the next finds without the human repeating it.
   answers `knowledge: null` rather than inventing notes.
 - **Shared in git.** Notes are committed with the repo: the rest
   of `.chaos/` (identity, worktrees) stays local, but
-  `.chaos/knowledge/` is excepted from that exclusion (in the
-  app's `info/exclude` scheme, at any depth so subfolder
-  projects are covered), so notes show in `git status` and
-  travel with clones. Tracked `.gitignore` rules outrank
-  `info/exclude`: this repo therefore tracks no `.chaos` rules
-  (its generated index header says the same), and repos that do
-  track blanket knowledge exceptions must also record a local
-  note exclusion there for it to take effect. The generated
-  `INDEX.md` lists every note in the folder, including locally
-  excluded ones — committing it discloses their file names and
-  titles. That guarantee covers the
-  app-managed rules: when an existing exclude file contains a
-  broad `.chaos` rule of the operator's own, the app preserves
-  it and does not add the knowledge exception, so root notes
-  can stay hidden while a subfolder project's
-  `.chaos/project.toml` may appear as untracked. With custom
-  rules — or after a downgrade/mixed-version open — check
-  `git status` for both the notes and the local state before
-  committing. (The app does remove its own legacy broad block
-  again if an older build appended it after the scheme — unless
-  a tracked `.gitignore` negation excepts a local `.chaos/`
-  path, which outranks `info/exclude`, in which case migration
-  is skipped and the broad rule left in place. The knowledge
-  writer's staging files are excluded last in `info/exclude`,
-  after operator rules there, so they cannot be re-included
-  from that file; a tracked knowledge negation would still
-  outrank them.)
+  `.chaos/knowledge/` is excepted from that exclusion, so notes
+  show in `git status` and travel with clones. The product never
+  writes ignore rules itself (see `docs/machine-safety.md`): on
+  open it checks read-only whether local state is git-excluded
+  and, when it is not (or cannot be verified), logs the exact
+  recommended rules for the user to add to `.git/info/exclude`
+  or `.gitignore` — the snippet in `ARCHITECTURE.md` ("Git") and
+  `project::RECOMMENDED_EXCLUDE_RULES`, which also hides the
+  writer's staging files. Tracked `.gitignore` rules outrank
+  `info/exclude`, so custom tracked rules can hide notes or
+  reopen local paths regardless; check `git status` before
+  committing either way. The generated `INDEX.md` is
+  regenerated on write/delete only when `git check-ignore`
+  verifies shareability, and then lists only notes git does
+  not ignore — committing it must not disclose locally-excluded
+  notes' file names or titles. If sharing cannot be verified,
+  the previous index is left untouched (none is created) and
+  the result reports `index_written: false` with `index_error`.
   Recommended
   note shape: `# Title`, then Context / Facts / Decisions /
   Sources as needed. Module: `crates/core/src/knowledge.rs`;

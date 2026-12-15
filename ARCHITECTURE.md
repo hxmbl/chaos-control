@@ -216,28 +216,12 @@ Permissions are enforced in core, not by where files sit:
   keyboard and the launch project's roster members (plus any original-shape
   `agents.json` agents) the launch project.
 
-**Git.** Local `.chaos/` state is appended once to the repository's
-`.git/info/exclude` (found by walking up; a worktree's `.git` file is followed
-to the common git dir) as `**/.chaos/*` (any depth, so projects launched from
-a subfolder are covered) — except `.chaos/knowledge/`, which is
-excepted there so shared project knowledge shows in `git status` and
-travels with the repo. (This repo deliberately tracks no `.chaos` rules in
-its `.gitignore`: tracked per-directory rules outrank `info/exclude`, so
-blanket tracked exceptions would silently override an operator's local
-note exclusions recorded there. Repos that do track exceptions must record
-local note exclusions in the tracked file too.) That guarantee covers the
-app-managed rules: if the exclude file already carries a broad `.chaos` rule
-of the operator's own, it is preserved and no knowledge exception is added,
-so root notes can stay hidden from `git status` and a subfolder project's
-`.chaos/project.toml` can show as untracked — with custom rules (or after a
-downgrade / mixed-version open), check `git status` for both the notes and
-the local state before committing. Installs are staged rewrites and need
-permission to create a sibling temp file; a directory that only allows
-appending the existing file cannot be installed automatically (the failure
-is logged and the previous policy left intact), so add the core rules by hand
-before any existing operator rules (existing exclusions after them keep
-their precedence) and the two staging exclusions after them, last, in
-this order, and verify with `git status` there:
+**Git.** The product never edits the user's Git setup (see
+`docs/machine-safety.md`): no ignore rules, config, or staging are
+written automatically. Local `.chaos/` state stays out of git only
+through user-owned rules — add this snippet to `.git/info/exclude`
+(local to this clone) or to `.gitignore` (tracked repo policy),
+in this order, and verify with `git status` there:
 
 ```
 .chaos/*
@@ -250,15 +234,24 @@ this order, and verify with `git status` there:
 **/.chaos/knowledge/.staging-*.tmp
 ```
 
-(The app does remove its own legacy
-broad block again if an older build appended it after the scheme — unless
-a tracked `.gitignore` negation excepts a local `.chaos/` path, which
-outranks `info/exclude`, in which case migration is skipped and the broad
-rule left in place. The staging exclusions are placed last in
-`info/exclude` so operator rules there cannot re-include staging files; a
-tracked knowledge negation would still outrank them.) The
-generated `INDEX.md` lists every note in the folder, including locally
-excluded ones — committing it discloses their file names and titles.
+The `**/` forms cover projects launched from a subfolder, and
+`.chaos/knowledge/` is excepted so shared project knowledge shows
+in `git status` and travels with the repo; the last two patterns
+keep the knowledge writer's staging files out of git. On open the
+app checks this read-only (`git check-ignore` for the identity
+file and worktrees) and logs the exact snippet when coverage is
+missing or cannot be verified, for the user to apply themselves.
+With custom rules the result can differ (a broad operator `.chaos`
+rule also hides notes; a tracked negation can reopen local paths
+or re-include staging files) — tracked `.gitignore` rules outrank
+`info/exclude` — so check `git status` for both the notes and the
+local state before committing. The generated `INDEX.md` is
+regenerated on write/delete only when git verifies which notes
+are shareable, and then lists only notes git does not ignore; if
+sharing cannot be verified the previous index is left untouched
+(none is created) and the result reports `index_written: false`
+with the reason. Notes are meant to be shared through the repo
+and stay local only under such user-owned exclusions.
 A shared UUID
 is shared identity, not a shared chat: each install keeps its own database
 until a sync layer exists; knowledge notes are the shared files, carried by

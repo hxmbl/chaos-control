@@ -231,7 +231,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_knowledge",
-            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md (advisory: regenerated best-effort on each write/delete, and write/delete results report index_written); they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
+            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md (advisory: regenerated on each write/delete only when git sharing can be verified — otherwise the previous index is left untouched and write/delete results report index_written false with index_error saying why); they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
             schema(json!({"type": "object", "properties": {
                 "op": {"type": "string", "enum": ["read", "write", "delete"], "description": "Default read."},
                 "topic": {"type": "string", "description": "Note topic; omit to list."},
@@ -1066,6 +1066,7 @@ pub fn call_tool(
                         "title": written.note.title,
                         "index": written.index,
                         "index_written": written.index_written,
+                        "index_error": written.index_error,
                     }))
                 }
                 "delete" => {
@@ -1080,6 +1081,7 @@ pub fn call_tool(
                         "topic": deleted.topic,
                         "index": deleted.index,
                         "index_written": deleted.index_written,
+                        "index_error": deleted.index_error,
                     }))
                 }
                 other => Err(ToolError(format!(

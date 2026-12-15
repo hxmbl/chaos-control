@@ -18,12 +18,16 @@
 //! ordinary git history and merges are the record and the conflict
 //! mechanism. Writes are atomic (temp file in the same directory,
 //! then rename), so readers never see a half-written note.
-//! `INDEX.md` regeneration is best-effort and advisory: it is
-//! attempted on each write/delete (and refreshed by a snapshot
-//! that finds it stale), but if that write fails the note
-//! itself has still landed, the result reports `index_written:
-//! false`, and the next successful write rebuilds the file. The
-//! tool listing (not the on-disk index) is authoritative.
+//! `INDEX.md` regeneration is safe-or-skip and advisory: it is
+//! attempted on each write/delete only when `git check-ignore`
+//! verifies which notes are shareable. If that check fails, or
+//! the verified write fails, the note itself has still landed,
+//! the previous on-disk index is left untouched (none is
+//! created), and the result reports `index_written: false`
+//! with `index_error` saying why; the returned index text is
+//! then the header alone, naming no notes. Snapshots never
+//! write the index. The tool listing (not the on-disk index)
+//! is authoritative.
 //!
 //! Containment: the tool never follows a symlinked `.chaos/` or
 //! `knowledge/` directory, nor a symlinked note. The knowledge
@@ -44,17 +48,12 @@
 //! fd-relative syscalls, and a peer with direct filesystem
 //! access can edit files between calls exactly as with any
 //! peer file. Explicit reads also refuse bodies over
-//! [`MAX_READ_BYTES`] rather than loading them whole, and the
-//! snapshot's stale-index check reads `INDEX.md` through a
-//! nonblocking, regular-file-checked handle bounded to the
-//! generated index plus one byte (a symlinked or non-regular
-//! index counts as stale, never followed). The writer's
-//! `.staging-*.tmp` staging files (a namespace no final `.md`
-//! note can match) are git-excluded by the managed rules, last
-//! in `info/exclude` so operator rules there cannot re-include
-//! them; a tracked `.gitignore` negation for the knowledge
-//! folder would still outrank `info/exclude` (see the app's
-//! `project.rs` module docs).
+//! [`MAX_READ_BYTES`] rather than loading them whole. The
+//! writer's `.staging-*.tmp` staging files (a namespace no
+//! final `.md` note can match) are covered by the recommended
+//! user-owned exclude rules the app shows when local state is
+//! not git-excluded (see the app's `project.rs` module docs);
+//! the product itself never writes ignore rules.
 //!
 //! Topics round-trip: the topic a listing returns always selects
 //! the note it came from. Ordinarily that is the file's stem
@@ -162,6 +161,12 @@ pub struct Written {
     /// `false` means the note is written and readable through the
     /// tool, but the on-disk index is stale until the next write.
     pub index_written: bool,
+    /// Why the on-disk index was not updated, when it was not:
+    /// shareability could not be verified (git check failed, so
+    /// the previous index was left untouched and none created),
+    /// or the verified index could not be written. `None` when
+    /// `index_written` is `true`.
+    pub index_error: Option<String>,
 }
 
 /// The result of a successful delete.
@@ -172,6 +177,9 @@ pub struct Deleted {
     /// Whether the advisory `INDEX.md` regeneration also landed
     /// (see [`Written::index_written`]).
     pub index_written: bool,
+    /// Why the on-disk index was not updated, when it was not
+    /// (see [`Written::index_error`]).
+    pub index_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1034,23 +1042,29 @@ pub fn list(root: &Path) -> Result<Vec<NoteMeta>> {
     }
 }
 
+/// The generated index header: what the file is, and its
+/// advisory status. Published as the whole index text when
+/// shareability cannot be verified (fail closed: no note names
+/// or titles are emitted — see [`verified_index_text`]).
+const INDEX_HEADER: &str = "# Project knowledge\n\n\
+     Shared peer knowledge in `.chaos/knowledge/`, committed with the repo. \
+     One Markdown file per topic; recommended shape: `# Title`, then \
+     Context / Facts / Decisions / Sources as needed. This index is \
+     generated — update notes with `chat_knowledge` or by editing files, \
+     not this file. It is advisory: regenerated on each write/delete \
+     only when git confirms which notes are shareable (otherwise the \
+     previous index is left untouched and the result says so), so a \
+     failure there never blocks the note itself; \
+     the `chat_knowledge` listing is authoritative. When generated, \
+     it lists only notes git does not ignore — committing it must \
+     not disclose locally-excluded notes' file names or titles.\n";
+
 /// The generated `INDEX.md` text for a listing: one short line per
-/// topic. Regenerated (best effort) on every tool write/delete;
-/// hand edits to the file are overwritten by the next write.
+/// topic. Regenerated on every tool write/delete whose git
+/// shareability check succeeds; hand edits to the file are
+/// overwritten by the next such write.
 pub fn index_text(notes: &[NoteMeta]) -> String {
-    let mut out = String::from(
-        "# Project knowledge\n\n\
-         Shared peer knowledge in `.chaos/knowledge/`, committed with the repo. \
-         One Markdown file per topic; recommended shape: `# Title`, then \
-         Context / Facts / Decisions / Sources as needed. This index is \
-         generated — update notes with `chat_knowledge` or by editing files, \
-         not this file. It is advisory: regenerated best-effort on each \
-         write/delete and refreshed when a snapshot finds it stale, so a \
-         failure there never blocks the note itself; \
-         the `chat_knowledge` listing is authoritative. It lists every \
-         note in this folder, including any kept out of git locally — \
-         committing it discloses those notes' file names and titles.\n",
-    );
+    let mut out = String::from(INDEX_HEADER);
     if notes.is_empty() {
         out.push_str(
             "\nNo notes yet. `chat_knowledge` with `op: \"write\"` creates the first one.\n",
@@ -1072,28 +1086,83 @@ pub fn index_text(notes: &[NoteMeta]) -> String {
 /// kept out of the generated, shareable `INDEX.md`, so committing
 /// the index cannot disclose a locally-excluded note's file name
 /// or title. Tracked notes are included (git does not report
-/// tracked files as ignored). Best effort: when git is
-/// unavailable or errors, every note is included, as before.
-/// The tool listing itself is unaffected — local notes remain
-/// listed and readable through the tool.
-fn shareable_metas(root: &Path, metas: &[NoteMeta]) -> Vec<NoteMeta> {
-    let ignored = git_ignored_file_names(root, metas);
+/// tracked files as ignored). Fail closed: when git sharing
+/// cannot be verified (git unavailable or errors), this is
+/// `None` and callers must not publish an index at all — the
+/// previous on-disk index stays untouched, and no new one is
+/// created. The tool listing itself is unaffected — local notes
+/// remain listed and readable through the tool.
+fn shareable_metas(root: &Path, metas: &[NoteMeta]) -> Option<Vec<NoteMeta>> {
+    let ignored = git_ignored_file_names(root, metas)?;
     if ignored.is_empty() {
-        return metas.to_vec();
+        return Some(metas.to_vec());
     }
-    metas
-        .iter()
-        .filter(|m| !ignored.contains(&m.file_name))
-        .cloned()
-        .collect()
+    Some(
+        metas
+            .iter()
+            .filter(|m| !ignored.contains(&m.file_name))
+            .cloned()
+            .collect(),
+    )
 }
 
-fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::HashSet<String> {
+/// The index text that may be published (in a snapshot result
+/// or on disk), or `None` when shareability cannot be verified
+/// and nothing may be published.
+fn verified_index_text(root: &Path, metas: &[NoteMeta]) -> Option<String> {
+    shareable_metas(root, metas).map(|shareable| index_text(&shareable))
+}
+
+/// Publish a verified index after a note mutation landed.
+/// Returns `(returned index text, index_written, index_error)`.
+/// Unverified (`None`): nothing is written — the previous
+/// `INDEX.md` is left untouched and none is created — and the
+/// returned text is the header alone, naming no notes. A
+/// verified index that cannot be written is still returned in
+/// full, with the failure reported rather than hidden.
+fn publish_index(dir: &Path, verified: Option<String>) -> (String, bool, Option<String>) {
+    match verified {
+        Some(index) => {
+            if verify_knowledge_dir(dir).is_ok()
+                && atomic_write(&dir.join(INDEX_FILE), &index).is_ok()
+            {
+                (index, true, None)
+            } else {
+                (
+                    index,
+                    false,
+                    Some(
+                        "index was not updated: INDEX.md could not be written \
+                         (the note itself landed)"
+                            .to_string(),
+                    ),
+                )
+            }
+        }
+        None => (
+            INDEX_HEADER.to_string(),
+            false,
+            Some(
+                "index was not updated because shareability could not be verified \
+                 (git check-ignore failed); the existing INDEX.md was left untouched"
+                    .to_string(),
+            ),
+        ),
+    }
+}
+
+/// The file names git ignores, or `None` when that cannot be
+/// verified (spawn/read failure, or a git status other than
+/// 0 = some ignored / 1 = none).
+fn git_ignored_file_names(
+    root: &Path,
+    metas: &[NoteMeta],
+) -> Option<std::collections::HashSet<String>> {
     use std::io::Write as _;
     let mut ignored = std::collections::HashSet::new();
-    if metas.is_empty() {
-        return ignored;
-    }
+    // No empty-list shortcut: even with nothing to share, the
+    // check must run and pass before an (empty) index may be
+    // published — unverifiable stays unverifiable.
     let mut child = match std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -1104,15 +1173,13 @@ fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::
         .spawn()
     {
         Ok(child) => child,
-        Err(_) => return ignored,
+        Err(_) => return None,
     };
     // Write stdin from a thread while this thread drains stdout
     // via wait_with_output: with many notes the request exceeds
     // the pipe buffer in both directions, and writing it all
     // before reading would deadlock against git's output.
-    let Some(mut stdin) = child.stdin.take() else {
-        return ignored;
-    };
+    let mut stdin = child.stdin.take()?;
     let requests: Vec<String> = metas
         .iter()
         .map(|meta| format!("{KNOWLEDGE_DIR_LABEL}/{}\0", meta.file_name))
@@ -1127,12 +1194,12 @@ fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::
     let output = child.wait_with_output();
     let _ = writer.join();
     let Ok(output) = output else {
-        return ignored;
+        return None;
     };
     // Exit 0 = some paths ignored, 1 = none; anything else is an
-    // error (not a repo, no git, ...) — include everything.
+    // error (not a repo, no git, ...): shareability unverified.
     if !matches!(output.status.code(), Some(0 | 1)) {
-        return ignored;
+        return None;
     }
     for path in output.stdout.split(|b| *b == 0) {
         if let Ok(path) = std::str::from_utf8(path)
@@ -1141,84 +1208,22 @@ fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::
             ignored.insert(name.to_string());
         }
     }
-    ignored
+    Some(ignored)
 }
 
 /// The listing plus its generated index, for readers.
 ///
-/// The generated index in the snapshot is always fresh (and
-/// git-filtered). When the on-disk `INDEX.md` is stale — an
-/// ignore rule changed since it was generated, or an earlier
-/// regeneration failed — the snapshot rewrites it best-effort,
-/// so a locally-excluded note's name/title cannot linger in a
-/// file that is about to be committed just because no tool
-/// mutation happened since the exclusion changed.
+/// The snapshot is read-only: it never writes `INDEX.md`. The
+/// returned index is the verified generated text when git
+/// sharing can be confirmed, or the header alone (naming no
+/// notes) when it cannot. The on-disk index is regenerated
+/// only by an explicit write/delete whose check passes, so a
+/// read path can neither publish an unverified index nor
+/// destroy the previous one.
 pub fn snapshot(root: &Path) -> Result<Snapshot> {
     let notes = list(root)?;
-    let index = index_text(&shareable_metas(root, &notes));
-    if let Ok(Some(dir)) = existing_dir(root)
-        && !index_is_current(&dir, &index)
-    {
-        let _ = atomic_write(&dir.join(INDEX_FILE), &index);
-    }
+    let index = verified_index_text(root, &notes).unwrap_or_else(|| INDEX_HEADER.to_string());
     Ok(Snapshot { notes, index })
-}
-
-/// Whether the on-disk `INDEX.md` already equals the generated
-/// `index`, compared through a bounded, type-checked read: the
-/// entry must be a plain regular file (a symlinked index is
-/// stale, never followed outside the knowledge directory), the
-/// open is nonblocking (a FIFO swapped in cannot hang the
-/// actor), and at most `index.len() + 1` bytes are read — a
-/// longer on-disk index is stale by length alone, without
-/// loading it whole. Every failure counts as stale: the
-/// caller's rewrite is by rename (which replaces a link itself,
-/// never its target) and stays best-effort/advisory.
-fn index_is_current(dir: &Path, index: &str) -> bool {
-    let path = dir.join(INDEX_FILE);
-    let Ok(before) = fs::symlink_metadata(&path) else {
-        return false;
-    };
-    if before.file_type().is_symlink() || !before.is_file() {
-        return false;
-    }
-    let Ok(mut file) = open_note_file(&path) else {
-        return false;
-    };
-    let Ok(opened) = file.metadata() else {
-        return false;
-    };
-    if !opened.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.dev() != before.dev() || opened.ino() != before.ino() {
-            return false;
-        }
-    }
-    let expected = index.as_bytes();
-    let mut compared = 0usize;
-    let mut buf = [0u8; 8 * 1024];
-    loop {
-        // Never read past the generated length plus one byte:
-        // the extra byte is how an over-long index is proved
-        // stale without loading it.
-        let want = (expected.len() + 1 - compared).min(buf.len());
-        let Ok(n) = file.read(&mut buf[..want]) else {
-            return false;
-        };
-        if n == 0 {
-            break;
-        }
-        let read = &buf[..n];
-        if compared + n > expected.len() || read != &expected[compared..compared + n] {
-            return false;
-        }
-        compared += n;
-    }
-    compared == expected.len()
 }
 
 /// A one-block reminder for a fresh session's orientation and for
@@ -1354,7 +1359,7 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     );
     metas.push(meta);
     metas.sort_by(|a, b| a.topic.cmp(&b.topic));
-    let index = index_text(&shareable_metas(root, &metas));
+    let verified_index = verified_index_text(root, &metas);
     // Recheck the directory and any existing entry at the
     // mutation boundary, after the index build: a swap during
     // that interval is refused instead of renamed through.
@@ -1363,24 +1368,26 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
         verify_entry_unchanged(&scanned[index])?;
     }
     atomic_write(&path, &stored)?;
-    // Best effort: the note above is committed and the returned
-    // index text is generated in memory either way. A failed index
-    // write (INDEX.md replaced by a directory, say) must not make
-    // the caller retry a write that has in fact landed — the next
-    // successful write regenerates the file — but it is reported
-    // via `index_written` instead of passing silently.
-    let index_written =
-        verify_knowledge_dir(&dir).is_ok() && atomic_write(&dir.join(INDEX_FILE), &index).is_ok();
+    // Safe-or-skip: the note above is committed either way, but
+    // the shared index is only published when sharing was
+    // verified. A failed index write (INDEX.md replaced by a
+    // directory, say) must not make the caller retry a write
+    // that has in fact landed — the next verified write
+    // regenerates the file — but it is reported via
+    // `index_written`/`index_error` instead of passing silently.
+    let (index, index_written, index_error) = publish_index(&dir, verified_index);
     Ok(Written {
         note,
         created,
         index,
         index_written,
+        index_error,
     })
 }
 
-/// Delete one note and regenerate `INDEX.md` (best effort; see
-/// [`Deleted::index_written`]), like removing the file directly.
+/// Delete one note and regenerate `INDEX.md` when sharing is
+/// verified (safe-or-skip; see [`Deleted::index_written`]),
+/// like removing the file directly.
 /// A missing topic is `not_found`. Works by directory scan, so an
 /// unreadable or non-UTF-8 note can be removed through the tool;
 /// a symlinked note is refused, never followed or removed through.
@@ -1436,7 +1443,7 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     // clean-refusal reason as `write`.
     let mut metas = list_in_dir(&dir)?;
     metas.retain(|meta| meta.topic != actual_topic && meta.file_name != entry.file_name);
-    let index = index_text(&shareable_metas(root, &metas));
+    let verified_index = verified_index_text(root, &metas);
     // Recheck at the mutation boundary (after the index build),
     // as in `write`: a swapped directory or entry is refused
     // instead of removed through the pathname.
@@ -1449,14 +1456,14 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
         }
         Err(e) => return Err(io(&format!("removing {}", path.display()), e)),
     }
-    // Best effort, as in `write`: the deletion has landed and the
-    // returned index is generated in memory either way.
-    let index_written =
-        verify_knowledge_dir(&dir).is_ok() && atomic_write(&dir.join(INDEX_FILE), &index).is_ok();
+    // Safe-or-skip, as in `write`: the deletion has landed, but
+    // the shared index is only published when sharing verified.
+    let (index, index_written, index_error) = publish_index(&dir, verified_index);
     Ok(Deleted {
         topic: actual_topic,
         index,
         index_written,
+        index_error,
     })
 }
 
@@ -1514,6 +1521,15 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(dir(&root)).unwrap();
+        // Most tests exercise verified index publication, which
+        // needs a git repo for `check-ignore` to succeed; init
+        // one best-effort (tests for the unverifiable path
+        // remove or avoid it explicitly).
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status();
         root
     }
 
@@ -2110,19 +2126,8 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_refreshes_a_stale_index_after_an_exclusion_changes() {
+    fn a_snapshot_returns_a_filtered_index_without_touching_the_on_disk_one() {
         let root = temp_root("staleindex");
-        let git_ok = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args(["init", "-q"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !git_ok {
-            cleanup(&root);
-            return;
-        }
         fs::write(dir(&root).join("secret.md"), "# Secret title\nlocal only\n").unwrap();
         // Indexed while not yet excluded: the on-disk index
         // legitimately contains it at this point.
@@ -2130,9 +2135,10 @@ mod tests {
         let before = fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap();
         assert!(before.contains("secret"), "{before}");
 
-        // Excluding it afterwards does not by itself rewrite the
-        // index — but the next snapshot does (best effort), so
-        // the stale name/title cannot be committed by accident.
+        // Excluding it afterwards: the snapshot *returns* a
+        // filtered index, but snapshots never write the file —
+        // the on-disk index stays as it was until the next
+        // verified write/delete regenerates it.
         fs::write(
             root.join(".git/info/exclude"),
             ".chaos/knowledge/secret.md\n",
@@ -2140,31 +2146,31 @@ mod tests {
         .unwrap();
         let snap = snapshot(&root).unwrap();
         assert!(!snap.index.contains("secret"), "{}", snap.index);
-        let after = fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap();
-        assert!(!after.contains("secret"), "{after}");
-        assert!(after.contains("public-note"), "{after}");
+        assert_eq!(
+            fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap(),
+            before
+        );
         cleanup(&root);
     }
 
     #[test]
-    fn a_snapshot_rewrites_an_oversized_stale_index() {
+    fn a_snapshot_does_not_rewrite_an_oversized_on_disk_index() {
         let root = temp_root("oversizedindex");
         write(&root, "topic-a", "# Alpha\nbody").unwrap();
         let index_path = dir(&root).join(INDEX_FILE);
         let generated = fs::read_to_string(&index_path).unwrap();
-        // A hand-placed index far larger than the generated one
-        // is stale by length: the snapshot rewrites it from the
-        // bounded comparison instead of loading it whole.
+        // A hand-placed oversized index is left exactly as is:
+        // snapshots are read-only and never load it to compare.
         fs::write(&index_path, "x".repeat(1_000_000)).unwrap();
         let snap = snapshot(&root).unwrap();
         assert_eq!(snap.index, generated);
-        assert_eq!(fs::read_to_string(&index_path).unwrap(), generated);
+        assert_eq!(fs::read_to_string(&index_path).unwrap().len(), 1_000_000);
         cleanup(&root);
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_snapshot_replaces_a_symlinked_index_without_following_it() {
+    fn a_snapshot_leaves_a_symlinked_index_untouched() {
         let root = temp_root("indexlink");
         write(&root, "topic-a", "# Alpha\nbody").unwrap();
         let index_path = dir(&root).join(INDEX_FILE);
@@ -2175,21 +2181,18 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &index_path).unwrap();
         let snap = snapshot(&root).unwrap();
         assert_eq!(snap.index, generated);
-        // Even though the link target already held the current
-        // text, a symlinked index counts as stale: it is
-        // replaced by a regular file (rename over the link),
-        // and the target outside the knowledge dir is untouched.
+        // The snapshot neither follows nor replaces the link;
+        // the target outside the knowledge dir is untouched.
         let meta = fs::symlink_metadata(&index_path).unwrap();
-        assert!(!meta.file_type().is_symlink(), "link replaced");
-        assert!(meta.is_file());
-        assert_eq!(fs::read_to_string(&index_path).unwrap(), generated);
+        assert!(meta.file_type().is_symlink(), "link untouched");
         assert_eq!(fs::read_to_string(&outside).unwrap(), generated);
         cleanup(&root);
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_snapshot_does_not_block_on_a_fifo_index() {
+    fn a_snapshot_does_not_block_on_or_touch_a_fifo_index() {
+        use std::os::unix::fs::FileTypeExt;
         let root = temp_root("indexfifo");
         write(&root, "topic-a", "# Alpha\nbody").unwrap();
         let index_path = dir(&root).join(INDEX_FILE);
@@ -2204,14 +2207,12 @@ mod tests {
             cleanup(&root);
             return;
         }
-        // Opening a FIFO read-side would block forever without
-        // O_NONBLOCK; the snapshot must instead treat it as
-        // stale and replace it with the generated regular file.
+        // Snapshots never open the on-disk index, so a FIFO
+        // there can neither block the actor nor be replaced.
         let snap = snapshot(&root).unwrap();
         assert_eq!(snap.index, generated);
         let meta = fs::symlink_metadata(&index_path).unwrap();
-        assert!(meta.is_file(), "fifo replaced by the generated index");
-        assert_eq!(fs::read_to_string(&index_path).unwrap(), generated);
+        assert!(meta.file_type().is_fifo(), "fifo untouched");
         cleanup(&root);
     }
 
@@ -2362,6 +2363,13 @@ mod tests {
             "the failure is reported: {written:?}"
         );
         assert!(
+            written
+                .index_error
+                .as_deref()
+                .is_some_and(|e| e.contains("could not be written")),
+            "the reason is reported: {written:?}"
+        );
+        assert!(
             written.index.contains("topic-b"),
             "the returned index is still generated in memory: {}",
             written.index
@@ -2370,6 +2378,7 @@ mod tests {
 
         let deleted = delete(&root, "topic-b").unwrap();
         assert!(!deleted.index_written);
+        assert!(deleted.index_error.is_some(), "{deleted:?}");
         assert!(matches!(
             read(&root, "topic-b"),
             Err(KnowledgeError::NotFound(_))
@@ -2385,10 +2394,77 @@ mod tests {
         fs::remove_dir(&index_path).unwrap();
         let recovered = write(&root, "topic-c", "three").unwrap();
         assert!(recovered.index_written);
+        assert!(recovered.index_error.is_none());
         let rebuilt = fs::read_to_string(index_path).unwrap();
         assert!(rebuilt.contains("`topic-a.md`"));
         assert!(rebuilt.contains("`topic-c.md`"));
         assert!(!rebuilt.contains("`topic-b.md`"));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn an_unverifiable_write_leaves_no_index_and_reports_why() {
+        // No git repo: `git check-ignore` cannot verify sharing,
+        // so the write lands but no index is created or
+        // published, and the reason is reported.
+        let root = temp_root("nogitwrite");
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        let written = write(&root, "topic-a", "# Alpha\nbody").unwrap();
+        assert!(written.created);
+        assert!(!written.index_written, "{written:?}");
+        assert!(
+            written
+                .index_error
+                .as_deref()
+                .is_some_and(|e| e.contains("could not be verified")),
+            "{written:?}"
+        );
+        assert!(
+            !written.index.contains("topic-a"),
+            "returned index names no notes: {}",
+            written.index
+        );
+        assert!(!dir(&root).join(INDEX_FILE).exists(), "no index created");
+        // The note itself landed and is readable.
+        assert_eq!(read(&root, "topic-a").unwrap().body, "# Alpha\nbody\n");
+        // And a snapshot likewise publishes no note names.
+        let snap = snapshot(&root).unwrap();
+        assert!(!snap.index.contains("topic-a"), "{}", snap.index);
+        assert_eq!(snap.notes.len(), 1, "listing still authoritative");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn an_unverifiable_write_leaves_the_existing_index_untouched() {
+        let root = temp_root("nogitkeep");
+        write(&root, "topic-a", "# Alpha\nbody").unwrap();
+        let index_path = dir(&root).join(INDEX_FILE);
+        let before = fs::read_to_string(&index_path).unwrap();
+        assert!(before.contains("topic-a"), "{before}");
+        // Break verification, then write again: the note lands,
+        // the previous index is byte-identical afterwards.
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        let written = write(&root, "topic-b", "# Beta\nbody").unwrap();
+        assert!(!written.index_written, "{written:?}");
+        assert!(written.index_error.is_some(), "{written:?}");
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), before);
+        assert_eq!(read(&root, "topic-b").unwrap().body, "# Beta\nbody\n");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn an_unverifiable_delete_leaves_the_existing_index_untouched() {
+        let root = temp_root("nogitdelete");
+        write(&root, "topic-a", "# Alpha\nbody").unwrap();
+        let index_path = dir(&root).join(INDEX_FILE);
+        let before = fs::read_to_string(&index_path).unwrap();
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        let deleted = delete(&root, "topic-a").unwrap();
+        assert!(!deleted.index_written, "{deleted:?}");
+        assert!(deleted.index_error.is_some(), "{deleted:?}");
+        assert!(!deleted.index.contains("topic-a"), "{}", deleted.index);
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), before);
+        assert!(list(&root).unwrap().is_empty());
         cleanup(&root);
     }
 

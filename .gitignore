@@ -4,8 +4,3 @@
 .vscode/*
 !.vscode/extensions.json
 .idea
-# Chaos Control local-state/knowledge rules intentionally live in
-# .git/info/exclude (installed by the app when it opens a project),
-# not in this tracked file: tracked .gitignore exceptions outrank
-# info/exclude, so tracking blanket knowledge exceptions here
-# would silently override an operator's local exclusions there.
