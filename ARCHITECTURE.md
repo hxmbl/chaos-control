@@ -216,10 +216,13 @@ Permissions are enforced in core, not by where files sit:
   keyboard and the launch project's roster members (plus any original-shape
   `agents.json` agents) the launch project.
 
-**Git.** `.chaos/` is appended once to the repository's `.git/info/exclude`
-(found by walking up; a worktree's `.git` file is followed to the common git
-dir), never to `.gitignore`. A shared UUID is shared identity, not a shared
-chat: each install keeps its own database until a sync layer exists.
+**Git.** Local `.chaos/` state is appended once to the repository's
+`.git/info/exclude` (found by walking up; a worktree's `.git` file is followed
+to the common git dir) as `.chaos/*` — except `.chaos/knowledge/`, which is
+excepted (there and in this repo's `.gitignore`) so shared project knowledge
+shows in `git status` and travels with the repo. A shared UUID is shared
+identity, not a shared chat: each install keeps its own database until a sync
+layer exists; knowledge notes are the shared files, carried by git itself.
 
 Not built yet: the "Share project identity" action (committing
 `project.toml` on purpose), sync, and a permission editor.

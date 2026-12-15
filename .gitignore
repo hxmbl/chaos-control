@@ -4,3 +4,9 @@
 .vscode/*
 !.vscode/extensions.json
 .idea
+# Chaos Control: local .chaos/ state stays out of git, but shared
+# project knowledge in .chaos/knowledge/ travels with the repo.
+!.chaos/
+.chaos/*
+!/.chaos/knowledge/
+!/.chaos/knowledge/**

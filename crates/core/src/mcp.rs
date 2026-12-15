@@ -231,12 +231,11 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_knowledge",
-            "Persistent project knowledge (STRM-674): notes in .chaos/knowledge/ in the project folder, one Markdown file per topic, listed in a generated INDEX.md — they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles/versions plus the index; with topic returns that note's body and version. op \"write\": topic and body required; to overwrite pass base_version from your last read — a stale version is refused with the current one and nothing is written; omit it to create. Any project member may update; writes are serialised by core and atomic. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
+            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md; they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
             schema(json!({"type": "object", "properties": {
-                "op": {"type": "string", "enum": ["read", "write"], "description": "Default read."},
-                "topic": {"type": "string", "description": "Note topic (slug for writes); omit to list."},
-                "body": {"type": "string", "description": "Full Markdown body for op write."},
-                "base_version": {"type": "string", "description": "Version from your last read, required to overwrite; omit to create."}
+                "op": {"type": "string", "enum": ["read", "write", "delete"], "description": "Default read."},
+                "topic": {"type": "string", "description": "Note topic; omit to list."},
+                "body": {"type": "string", "description": "Full Markdown body for op write."}
             }})),
         ),
         Tool::new(
@@ -480,7 +479,7 @@ fn project_root(engine: &Engine, scope: Scope) -> Result<std::path::PathBuf, Too
 }
 
 fn knowledge_meta_view(meta: &crate::knowledge::NoteMeta) -> Value {
-    json!({"topic": meta.topic, "title": meta.title, "version": meta.version})
+    json!({"topic": meta.topic, "title": meta.title})
 }
 
 /// The `knowledge` block of `chat_context` (STRM-674): the index and
@@ -1009,10 +1008,10 @@ pub fn call_tool(
             // STRM-674: persistent project knowledge in
             // `.chaos/knowledge/`. Membership is the only gate (the
             // session token already scopes the caller to one agent x
-            // channel); the write's own race handling is the base
-            // version check in `knowledge::write`, run here on the
-            // core actor so check-and-write cannot interleave with
-            // another tool call.
+            // channel). There is no overwrite rule: writes replace
+            // the whole file and deletes remove it, like peer file
+            // edits in git. Running here on the core actor simply
+            // serialises tool calls within one live process.
             if !engine.store().is_member(scope.channel, scope.agent)? {
                 return Err(ToolError("not_found: no such channel".into()));
             }
@@ -1032,7 +1031,6 @@ pub fn call_tool(
                             "ok": true,
                             "topic": note.topic,
                             "title": note.title,
-                            "version": note.version,
                             "body": note.body,
                         }))
                     }
@@ -1059,28 +1057,31 @@ pub fn call_tool(
                         .get("body")
                         .and_then(Value::as_str)
                         .ok_or_else(|| ToolError("body is required to write".into()))?;
-                    let base_version = match args.get("base_version") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(version)) => Some(version.as_str()),
-                        Some(_) => {
-                            return Err(ToolError(
-                                "base_version must be a string when supplied".into(),
-                            ));
-                        }
-                    };
-                    let written = crate::knowledge::write(&root, topic, body, base_version)
+                    let written = crate::knowledge::write(&root, topic, body)
                         .map_err(|e| ToolError(e.to_string()))?;
                     Ok(json!({
                         "ok": true,
                         "created": written.created,
                         "topic": written.note.topic,
                         "title": written.note.title,
-                        "version": written.note.version,
                         "index": written.index,
                     }))
                 }
+                "delete" => {
+                    let topic = topic
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or_else(|| ToolError("topic is required to delete".into()))?;
+                    let deleted = crate::knowledge::delete(&root, topic)
+                        .map_err(|e| ToolError(e.to_string()))?;
+                    Ok(json!({
+                        "ok": true,
+                        "deleted": true,
+                        "topic": deleted.topic,
+                        "index": deleted.index,
+                    }))
+                }
                 other => Err(ToolError(format!(
-                    "op must be \"read\" or \"write\", not \"{other}\""
+                    "op must be \"read\", \"write\" or \"delete\", not \"{other}\""
                 ))),
             }
         }

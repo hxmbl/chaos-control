@@ -1113,7 +1113,7 @@ async fn apply_plan(
         crate::debug::log(
             crate::debug::Level::Error,
             "project",
-            format!("could not add .chaos/ to .git/info/exclude: {e}"),
+            format!("could not exclude local .chaos/ state in .git/info/exclude: {e}"),
         );
     }
     Ok(project)

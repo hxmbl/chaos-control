@@ -366,39 +366,40 @@ without Chaos Control running — and it survives an agent's context
 refresh or compaction, which is the point: what one agent writes
 down, the next finds without the human repeating it.
 
-- **Tool.** `chat_knowledge {op, topic?, body?, base_version?}`
-  (`op` defaults to `read`). Read with no topic lists topics with
-  titles and versions plus the index; with a topic it returns the
-  note. Write takes the full Markdown body. Tool-written topics are
-  slugs (lowercase letters, digits, `-`, `_`); a hand-placed file
-  with another name is still listed and readable by its exact stem.
-- **Who may update.** Any member of the project's channels: agents
-  through the tool (scoped by their session token, membership
-  checked in core), the human by editing the files directly. There
-  is no separate editor role — membership is the room's existing
-  permission model, and the folder is the human's.
-- **Two agents editing at once.** Tool calls run serially through
-  the core actor, and writes are optimistic on top of that: a write
-  must name the `base_version` (a hash of the contents it based its
-  edit on), or omit it to create. A mismatch refuses the write,
-  reports the current version and writes nothing — the loser
-  re-reads and retries instead of silently overwriting the winner.
-  Notes are written atomically (temp file + rename) and `INDEX.md`
-  is regenerated on each write, so readers never see a half-written
-  note or a stale index. A human editing files directly bypasses
-  the actor, but the version check still catches it on the next
-  tool write.
+- **Tool.** `chat_knowledge {op, topic?, body?}` (`op` defaults to
+  `read`). Read with no topic lists topics with titles plus the
+  index; with a topic it returns the note. Write takes the full
+  Markdown body; delete removes the topic. Names are free within
+  one safe file name (a slug like `strm-612-permissions` is
+  recommended); only `INDEX` is reserved, since the index is
+  generated.
+- **Who may update.** Anyone — it is a true peer knowledge base.
+  Agents through the tool (scoped by their session token,
+  membership checked in core), the human and other agents by
+  editing or deleting the files directly. There is no editor role
+  and no approval gate.
+- **Editing at once.** There is no overwrite rule: writes replace
+  the whole file, deletes remove it, exactly like peer file edits.
+  Tool calls run serially through the core actor in one live
+  process; across clones and branches, ordinary git history and
+  merges are the record and the conflict mechanism. Notes are
+  written atomically (temp file + rename) and `INDEX.md` is
+  regenerated on each write/delete, so readers never see a
+  half-written note.
 - **Seen again.** `chat_context` carries `knowledge` (dir, the
-  index, topics with titles/versions) whenever the project has a
-  folder on this machine; a fresh session's orientation and the
-  "Stop and check chat" refresh instruction name the filed topics
-  when any exist. With no folder, context answers
-  `knowledge: null` rather than inventing notes.
-- **Local by default.** `.chaos/` is git-excluded (see
-  `ARCHITECTURE.md`), so notes are local to this project folder on
-  this machine, like `project.toml`, unless a file is deliberately
-  tracked. Module: `crates/core/src/knowledge.rs`; tests:
-  `tests/knowledge.rs`.
+  index, topics with titles) whenever the project has a folder on
+  this machine; a fresh session's orientation and the "Stop and
+  check chat" refresh instruction name the filed topics when any
+  exist. With no folder, context answers `knowledge: null` rather
+  than inventing notes.
+- **Shared in git.** Notes are committed with the repo: the rest
+  of `.chaos/` (identity, worktrees) stays local, but
+  `.chaos/knowledge/` is excepted from that exclusion (in the
+  app's `info/exclude` scheme and this repo's `.gitignore`), so
+  notes show in `git status` and travel with clones. Recommended
+  note shape: `# Title`, then Context / Facts / Decisions /
+  Sources as needed. Module: `crates/core/src/knowledge.rs`;
+  tests: `tests/knowledge.rs`.
 
 ## Refusal and dissent (peers, no CEO)
 
@@ -822,9 +823,9 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
 - `tests/knowledge.rs`: persistent project knowledge (STRM-674):
   one agent writes a note and another finds and uses it through
   `chat_context`/`chat_knowledge` without being told its contents,
-  stale-base and blind overwrites are refused with the current
-  version, bad topics/bodies/ops write nothing, no-folder projects
-  answer honestly, and the fresh-session orientation and the
+  plain rewrites and deletes need no version or gate, bad
+  topics/bodies/ops write nothing, no-folder projects answer
+  honestly, and the fresh-session orientation and the
   context-refresh instruction name the filed notes.
 - `tests/reactions.rs`: reactions against the fake agent: add and remove
   are idempotent with one event per real change, a reaction wakes nobody

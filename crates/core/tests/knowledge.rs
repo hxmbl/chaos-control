@@ -1,7 +1,7 @@
 //! Persistent project knowledge (STRM-674): one agent writes a
 //! note and another finds and uses it after a context refresh
-//! without the human repeating it; two agents editing the same
-//! note at once get a refusal, not a silent overwrite.
+//! without the human repeating it; edits and deletes are plain
+//! peer file operations with no overwrite gate.
 
 mod common;
 
@@ -78,7 +78,7 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     assert_eq!(written["topic"], json!("deploy-freeze"));
     assert_eq!(written["title"], json!("Deploy freeze"));
     assert!(written["index"].as_str().unwrap().contains("deploy-freeze"));
-    let version1 = written["version"].as_str().unwrap().to_string();
+    assert!(written["version"].is_null(), "no version gate: {written}");
 
     // Agent B, who was never told the note's contents, finds it in
     // chat_context — the call an agent makes first after a refresh.
@@ -92,7 +92,6 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0]["topic"], json!("deploy-freeze"));
     assert_eq!(notes[0]["title"], json!("Deploy freeze"));
-    assert_eq!(notes[0]["version"], json!(version1));
     assert!(
         ctx["knowledge"]["index"]
             .as_str()
@@ -110,7 +109,6 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
         )
         .await
         .unwrap();
-    assert_eq!(read["version"], json!(version1));
     assert!(
         read["body"]
             .as_str()
@@ -119,39 +117,23 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
         "{read}"
     );
 
-    // B updates it against the version it read.
+    // B updates it with a plain rewrite — no version, no gate.
     let updated = h
         .core
         .tool(
             scope(&h, reader.id),
             "chat_knowledge",
             json!({"op": "write", "topic": "deploy-freeze",
-                   "body": "# Deploy freeze\nNo deploys on Fridays or Mondays.",
-                   "base_version": version1}),
+                   "body": "# Deploy freeze\nNo deploys on Fridays or Mondays."}),
         )
         .await
         .unwrap();
     assert_eq!(updated["created"], json!(false));
-    let version2 = updated["version"].as_str().unwrap().to_string();
-    assert_ne!(version2, version1);
 
-    // A writes against its stale read: refused, told the current
-    // version, and B's text survives untouched.
-    let stale = h
-        .core
-        .tool(
-            scope(&h, writer.id),
-            "chat_knowledge",
-            json!({"op": "write", "topic": "deploy-freeze",
-                   "body": "# Deploy freeze\nDeploys whenever.",
-                   "base_version": version1}),
-        )
-        .await
-        .unwrap_err();
-    assert!(stale.contains("conflict"), "{stale}");
-    assert!(stale.contains(&version2), "{stale}");
-    // Overwriting without any base version is refused too.
-    let blind = h
+    // A rewrites it again just as plainly: in one live core the
+    // serialised tool calls mean the last write is the note. (Across
+    // clones, git history/merges carry the peer record.)
+    let rewritten = h
         .core
         .tool(
             scope(&h, writer.id),
@@ -160,8 +142,8 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
                    "body": "# Deploy freeze\nDeploys whenever."}),
         )
         .await
-        .unwrap_err();
-    assert!(blind.contains("already exists"), "{blind}");
+        .unwrap();
+    assert_eq!(rewritten["created"], json!(false));
 
     let final_read = h
         .core
@@ -172,21 +154,46 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
         )
         .await
         .unwrap();
-    assert_eq!(final_read["version"], json!(version2));
     assert!(
         final_read["body"]
             .as_str()
             .unwrap()
-            .contains("Fridays or Mondays"),
+            .contains("Deploys whenever"),
         "{final_read}"
     );
 
     // And it is really filed in the project folder.
     let dir = root.join(".chaos/knowledge");
     let on_disk = std::fs::read_to_string(dir.join("deploy-freeze.md")).unwrap();
-    assert!(on_disk.contains("Fridays or Mondays"), "{on_disk}");
+    assert!(on_disk.contains("Deploys whenever"), "{on_disk}");
     let index = std::fs::read_to_string(dir.join("INDEX.md")).unwrap();
     assert!(index.contains("deploy-freeze"), "{index}");
+
+    // Delete is a plain peer operation too.
+    let deleted = h
+        .core
+        .tool(
+            scope(&h, reader.id),
+            "chat_knowledge",
+            json!({"op": "delete", "topic": "deploy-freeze"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], json!(true));
+    assert_eq!(deleted["topic"], json!("deploy-freeze"));
+    assert!(!dir.join("deploy-freeze.md").exists());
+    let index = std::fs::read_to_string(dir.join("INDEX.md")).unwrap();
+    assert!(!index.contains("deploy-freeze"), "{index}");
+    let gone = h
+        .core
+        .tool(
+            scope(&h, reader.id),
+            "chat_knowledge",
+            json!({"topic": "deploy-freeze"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(gone.contains("not_found"), "{gone}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -260,10 +267,14 @@ async fn bad_topics_bodies_and_ops_write_nothing() {
         .await
         .unwrap_err();
     assert!(err.contains("body is required"), "{err}");
-    let err = tool(json!({"op": "delete", "topic": "fine-topic"}))
+    let err = tool(json!({"op": "remove", "topic": "fine-topic"}))
         .await
         .unwrap_err();
     assert!(err.contains("op must be"), "{err}");
+    let err = tool(json!({"op": "delete", "topic": "fine-topic"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("not_found"), "{err}");
 
     let listed = tool(json!({})).await.unwrap();
     assert_eq!(listed["notes"], json!([]), "nothing was written: {listed}");

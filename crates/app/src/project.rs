@@ -17,9 +17,12 @@
 //! file and what core remembers about the folder disagree, the app keeps what
 //! it had and asks in the pane.
 //!
-//! `.chaos/` is added to the repository's `.git/info/exclude` (never
-//! `.gitignore`), so nothing shows up in `git status`. Committing the file is
-//! a later, explicit "Share project identity" action.
+//! Local `.chaos/` state is added to the repository's
+//! `.git/info/exclude` (never `.gitignore`), so identity and worktrees do
+//! not show up in `git status` — except `.chaos/knowledge/`, which is
+//! excepted so shared project knowledge travels with the repo. Committing
+//! `project.toml` itself remains a later, explicit "Share project
+//! identity" action.
 
 use std::{
     io::Write,
@@ -409,15 +412,34 @@ pub fn git_common_dir(folder: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether an exclude file already ignores `.chaos/`.
+/// The exclude block this build appends: local `.chaos/` state stays
+/// out of git, while `.chaos/knowledge/` is excepted so shared project
+/// knowledge shows in `git status` and travels with the repo.
+const GIT_EXCLUDE_HEADER: &str =
+    "# Chaos Control local state (shared knowledge travels with the repo)";
+const GIT_EXCLUDE_PATTERNS: [&str; 3] = [".chaos/*", "!.chaos/knowledge/", "!.chaos/knowledge/**"];
+/// The block older builds appended, migrated in place when found.
+const LEGACY_GIT_EXCLUDE_HEADER: &str = "# Chaos Control project identity (local unless shared)";
+
+/// Whether an exclude file already ignores all of `.chaos/`.
 fn excludes_chaos(text: &str) -> bool {
     text.lines()
         .map(str::trim)
         .any(|l| matches!(l, ".chaos" | ".chaos/" | "/.chaos" | "/.chaos/"))
 }
 
-/// Adds `.chaos/` to the repository's `info/exclude` once. Returns whether it
-/// changed the file. Never touches `.gitignore`; does nothing outside a repo.
+/// Whether the shared-knowledge scheme is already in an exclude file.
+fn has_shared_knowledge_scheme(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    GIT_EXCLUDE_PATTERNS.iter().all(|p| lines.contains(p))
+}
+
+/// Excludes local `.chaos/` state from the repository's `info/exclude`
+/// once, excepting shared knowledge. Migrates the broad block older
+/// builds appended; a broad entry from anywhere else is respected.
+/// Returns whether it changed the file. Never touches `.gitignore`
+/// (a repo may carry its same exception there for fresh clones, as
+/// this one does); does nothing outside a repo.
 pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
     let Some(git) = git_common_dir(folder) else {
         return Ok(false);
@@ -429,8 +451,29 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    if excludes_chaos(&existing) {
+    if has_shared_knowledge_scheme(&existing) {
         return Ok(false);
+    }
+    if excludes_chaos(&existing) {
+        // Only migrate the exact block older builds appended; any
+        // other broad entry is the repo owner's own choice.
+        let mut lines: Vec<&str> = existing.lines().collect();
+        let Some(pos) = lines
+            .windows(2)
+            .position(|w| w[0].trim() == LEGACY_GIT_EXCLUDE_HEADER && w[1].trim() == ".chaos/")
+        else {
+            return Ok(false);
+        };
+        let replacement: Vec<&str> = std::iter::once(GIT_EXCLUDE_HEADER)
+            .chain(GIT_EXCLUDE_PATTERNS)
+            .collect();
+        lines.splice(pos..pos + 2, replacement);
+        let mut migrated = lines.join("\n");
+        if existing.ends_with('\n') || !existing.is_empty() {
+            migrated.push('\n');
+        }
+        std::fs::write(&path, migrated)?;
+        return Ok(true);
     }
     std::fs::create_dir_all(&info)?;
     let mut f = std::fs::OpenOptions::new()
@@ -442,10 +485,10 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
     } else {
         "\n"
     };
-    write!(
-        f,
-        "{lead}# Chaos Control project identity (local unless shared)\n.chaos/\n"
-    )?;
+    writeln!(f, "{lead}{GIT_EXCLUDE_HEADER}")?;
+    for pattern in GIT_EXCLUDE_PATTERNS {
+        writeln!(f, "{pattern}")?;
+    }
     Ok(true)
 }
 
@@ -771,7 +814,9 @@ mod tests {
             "found from a subfolder too"
         );
         let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        assert_eq!(text.matches(".chaos/").count(), 1);
+        // Local state excluded, shared knowledge excepted.
+        assert_eq!(text.matches(".chaos/").count(), 3);
+        assert!(text.contains(".chaos/*\n!.chaos/knowledge/\n!.chaos/knowledge/**\n"));
         assert!(text.starts_with("# git ls-files --others\n*.log\n"));
         assert_eq!(
             std::fs::read_to_string(repo.join(".gitignore")).unwrap(),
@@ -795,6 +840,28 @@ mod tests {
         for d in [repo, other, none] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn legacy_broad_exclude_block_is_migrated_to_shared_knowledge() {
+        let repo = temp("exclude-migrate");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            "*.log\n# Chaos Control project identity (local unless shared)\n.chaos/\nbuild/\n",
+        )
+        .unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            "idempotent after migration"
+        );
+        let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(text.starts_with("*.log\n"));
+        assert!(text.contains(".chaos/*\n!.chaos/knowledge/\n!.chaos/knowledge/**\n"));
+        assert!(text.ends_with("build/\n"));
+        assert!(!text.lines().any(|l| l.trim() == ".chaos/"));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

@@ -11,23 +11,24 @@
 //! the files. Membership is checked by the caller (the tool's
 //! session scope); this module only sees a resolved project root.
 //!
-//! Two agents editing at once: chat tool calls run serially through
-//! the core actor, and on top of that every write is optimistic —
-//! the caller names the `base_version` of the contents it based its
-//! edit on (see [`version_of`]) and a mismatch refuses the write,
-//! reporting the current version and writing nothing. Creating a
-//! note passes no base version and refuses if the topic appeared in
-//! the meantime. The note is written atomically (temp file in the
-//! same directory, then rename) and `INDEX.md` is regenerated on
-//! each write, so readers never see a
-//! half-written note and tool writes never leave a stale index. A
-//! human editing files directly bypasses the actor, but the next
-//! tool write still catches the change through the version check.
+//! Peer editing: there is no overwrite gate. A tool write replaces
+//! the whole file and a delete removes it, exactly like editing the
+//! files directly; chat tool calls happen to run serially through
+//! the core actor in one live process. Across clones and branches,
+//! ordinary git history and merges are the record and the conflict
+//! mechanism. Writes are atomic (temp file in the same directory,
+//! then rename) and `INDEX.md` is regenerated on each write/delete,
+//! so readers never see a half-written note.
 //!
-//! `.chaos/` is git-excluded by default (see `ARCHITECTURE.md`), so
-//! notes are local to this project folder on this machine — the
-//! standing `project.toml` has — unless a file is deliberately
-//! tracked.
+//! Shared in git: notes live in the repository at
+//! `.chaos/knowledge/` and travel with it. The rest of `.chaos/`
+//! (project identity, worktrees) stays local; the knowledge folder
+//! is excepted from that local exclusion (see `ARCHITECTURE.md`).
+//!
+//! Recommended format (not enforced beyond one `.md` file per
+//! topic): a filename that says the topic — a slug is handy,
+//! e.g. `strm-612-permissions.md` — then `# Title`, followed by
+//! Context / Facts / Decisions / Sources sections as needed.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -53,14 +54,12 @@ pub const KNOWLEDGE_DIR_LABEL: &str = ".chaos/knowledge";
 pub struct NoteMeta {
     pub topic: String,
     pub title: String,
-    pub version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub topic: String,
     pub title: String,
-    pub version: String,
     pub body: String,
 }
 
@@ -69,7 +68,6 @@ impl Note {
         NoteMeta {
             topic: self.topic.clone(),
             title: self.title.clone(),
-            version: self.version.clone(),
         }
     }
 }
@@ -90,6 +88,13 @@ pub struct Written {
     pub index: String,
 }
 
+/// The result of a successful delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deleted {
+    pub topic: String,
+    pub index: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KnowledgeError {
     /// The message is the explanation, built where the rule broke.
@@ -99,12 +104,6 @@ pub enum KnowledgeError {
     EmptyBody,
     TooLarge {
         chars: usize,
-    },
-    /// An optimistic-concurrency refusal; nothing was written.
-    Conflict {
-        topic: String,
-        current_version: Option<String>,
-        had_base: bool,
     },
     Io(String),
 }
@@ -126,29 +125,6 @@ impl fmt::Display for KnowledgeError {
                 f,
                 "note too large: {chars} characters (max {MAX_BODY_CHARS})"
             ),
-            KnowledgeError::Conflict {
-                topic,
-                current_version: Some(version),
-                had_base: true,
-            } => write!(
-                f,
-                "conflict: \"{topic}\" changed since you read it (current version {version}); \
-                 re-read it with chat_knowledge and retry — nothing was written"
-            ),
-            KnowledgeError::Conflict {
-                topic,
-                current_version: Some(version),
-                had_base: false,
-            } => write!(
-                f,
-                "conflict: \"{topic}\" already exists (version {version}); read it first and \
-                 pass its base_version to overwrite — nothing was written"
-            ),
-            KnowledgeError::Conflict { topic, .. } => write!(
-                f,
-                "conflict: \"{topic}\" no longer exists; re-list with chat_knowledge — \
-                 nothing was written"
-            ),
             KnowledgeError::Io(message) => write!(f, "knowledge store error: {message}"),
         }
     }
@@ -160,18 +136,6 @@ pub type Result<T> = std::result::Result<T, KnowledgeError>;
 
 fn io(context: &str, e: std::io::Error) -> KnowledgeError {
     KnowledgeError::Io(format!("{context}: {e}"))
-}
-
-/// A note's version token: a hash of its exact contents, so a writer
-/// can name the text its edit was based on. FNV-1a, not a security
-/// hash — it only has to notice a change.
-pub fn version_of(body: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in body.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
 }
 
 /// The knowledge directory for a project root.
@@ -202,9 +166,9 @@ fn title_of(body: &str, topic: &str) -> String {
 }
 
 /// A topic as a single safe file stem: trimmed, one trailing `.md`
-/// dropped, no separators or control characters. Case is kept, so
-/// a hand-placed `My Note.md` is listable and readable by its exact
-/// stem.
+/// dropped, no separators or control characters. Case and spaces
+/// are kept — agents may name notes as they like (a slug is
+/// recommended); only traversal-shaped names are refused.
 fn stem_of(topic: &str) -> Result<String> {
     let trimmed = topic.trim();
     let stem = trimmed
@@ -233,27 +197,6 @@ fn stem_of(topic: &str) -> Result<String> {
     Ok(stem.to_string())
 }
 
-/// A topic a tool write may create or replace: lowercase slug only,
-/// so tool-made file names stay portable and linkable from the index.
-fn slug_stem(topic: &str) -> Result<String> {
-    let stem = stem_of(topic)?;
-    let slug = stem
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        && stem
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    if !slug {
-        return Err(KnowledgeError::InvalidTopic(format!(
-            "invalid topic \"{topic}\": tool-written topics are slugs — lowercase letters, \
-             digits, '-' and '_', starting with a letter or digit, at most {MAX_TOPIC_CHARS} \
-             characters"
-        )));
-    }
-    Ok(stem)
-}
-
 fn file_for(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!("{stem}.md"))
 }
@@ -261,7 +204,6 @@ fn file_for(dir: &Path, stem: &str) -> PathBuf {
 fn note_from(stem: String, body: String) -> Note {
     Note {
         title: title_of(&body, &stem),
-        version: version_of(&body),
         topic: stem,
         body,
     }
@@ -309,13 +251,16 @@ pub fn list(root: &Path) -> Result<Vec<NoteMeta>> {
 }
 
 /// The generated `INDEX.md` text for a listing: one short line per
-/// topic. Regenerated on every tool write; hand edits to the file
-/// are overwritten by the next write.
+/// topic. Regenerated on every tool write/delete; hand edits to
+/// the file are overwritten by the next write.
 pub fn index_text(notes: &[NoteMeta]) -> String {
     let mut out = String::from(
         "# Project knowledge\n\n\
-         One Markdown file per topic in `.chaos/knowledge/`. This index is \
-         generated — update notes with `chat_knowledge`, not this file.\n",
+         Shared peer knowledge in `.chaos/knowledge/`, committed with the repo. \
+         One Markdown file per topic; recommended shape: `# Title`, then \
+         Context / Facts / Decisions / Sources as needed. This index is \
+         generated — update notes with `chat_knowledge` or by editing files, \
+         not this file.\n",
     );
     if notes.is_empty() {
         out.push_str(
@@ -359,10 +304,10 @@ pub fn hint(root: &Path) -> Option<String> {
         String::new()
     };
     Some(format!(
-        "Project knowledge (persistent, survives context refreshes): `{KNOWLEDGE_DIR_LABEL}/` \
+        "Project knowledge (shared in git, survives context refreshes): `{KNOWLEDGE_DIR_LABEL}/` \
          holds one Markdown file per topic and its INDEX.md lists them — {} {}. \
-         Read one with `chat_knowledge` (no topic lists them) and update it the same way, \
-         passing `base_version` from your last read to overwrite. Check there before \
+         Read one with `chat_knowledge` (no topic lists them); edit or delete it \
+         the same way, or directly as a peer file. Check there before \
          re-asking the human something a previous agent may have written down.",
         listed.join(", "),
         more
@@ -371,12 +316,11 @@ pub fn hint(root: &Path) -> Option<String> {
 
 /// Write one note atomically and regenerate `INDEX.md`.
 ///
-/// `base_version` is the version of the contents the caller based
-/// its edit on: required to overwrite (pass the value `read`
-/// returned), and must be `None` to create. A mismatch is a
-/// [`KnowledgeError::Conflict`] and nothing is written.
-pub fn write(root: &Path, topic: &str, body: &str, base_version: Option<&str>) -> Result<Written> {
-    let stem = slug_stem(topic)?;
+/// There is no overwrite rule: an existing note is replaced
+/// wholesale, like editing the file directly. `created` says
+/// whether the topic was new.
+pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
+    let stem = stem_of(topic)?;
     if body.trim().is_empty() {
         return Err(KnowledgeError::EmptyBody);
     }
@@ -387,37 +331,11 @@ pub fn write(root: &Path, topic: &str, body: &str, base_version: Option<&str>) -
     let dir = dir(root);
     fs::create_dir_all(&dir).map_err(|e| io(&format!("creating {}", dir.display()), e))?;
     let path = file_for(&dir, &stem);
-    let existing = match fs::read_to_string(&path) {
-        Ok(body) => Some(body),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    let created = match fs::read_to_string(&path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => return Err(io(&format!("reading {}", path.display()), e)),
     };
-    let created = existing.is_none();
-    match (&existing, base_version) {
-        (None, None) => {}
-        (Some(current), Some(base)) if version_of(current) == base => {}
-        (Some(current), Some(_)) => {
-            return Err(KnowledgeError::Conflict {
-                topic: stem,
-                current_version: Some(version_of(current)),
-                had_base: true,
-            });
-        }
-        (Some(current), None) => {
-            return Err(KnowledgeError::Conflict {
-                topic: stem,
-                current_version: Some(version_of(current)),
-                had_base: false,
-            });
-        }
-        (None, Some(_)) => {
-            return Err(KnowledgeError::Conflict {
-                topic: stem,
-                current_version: None,
-                had_base: true,
-            });
-        }
-    }
     let mut stored = body.to_string();
     if !stored.ends_with('\n') {
         stored.push('\n');
@@ -428,7 +346,7 @@ pub fn write(root: &Path, topic: &str, body: &str, base_version: Option<&str>) -
     // write cleanly instead of reporting an error for a note that
     // has in fact been written. (Tool calls are serialised by the
     // core actor, so this listing cannot go stale mid-write; a
-    // direct human edit is picked up by the next write.)
+    // direct peer edit is picked up by the next write or in git.)
     let mut metas = list(root)?;
     metas.retain(|meta| meta.topic != note.topic);
     metas.push(note.meta());
@@ -446,6 +364,34 @@ pub fn write(root: &Path, topic: &str, body: &str, base_version: Option<&str>) -
         created,
         index,
     })
+}
+
+/// Delete one note and regenerate `INDEX.md`, like removing the
+/// file directly. A missing topic is `not_found`.
+pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
+    let stem = stem_of(topic)?;
+    let dir = dir(root);
+    let path = file_for(&dir, &stem);
+    // Build the index before anything is removed, for the same
+    // clean-refusal reason as `write`; the listing also proves the
+    // note is there to delete.
+    let mut metas = list(root)?;
+    if !metas.iter().any(|meta| meta.topic == stem) {
+        return Err(KnowledgeError::NotFound(stem));
+    }
+    metas.retain(|meta| meta.topic != stem);
+    let index = index_text(&metas);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KnowledgeError::NotFound(stem));
+        }
+        Err(e) => return Err(io(&format!("removing {}", path.display()), e)),
+    }
+    // Best effort, as in `write`: the deletion has landed and the
+    // returned index is generated in memory either way.
+    let _ = atomic_write(&dir.join(INDEX_FILE), &index);
+    Ok(Deleted { topic: stem, index })
 }
 
 /// Write `contents` to `path` by temp file in the same directory
@@ -514,7 +460,6 @@ mod tests {
             &root,
             "deploy-freeze",
             "# Deploy freeze\nNo deploys on Fridays.",
-            None,
         )
         .unwrap();
         assert!(written.created);
@@ -538,38 +483,29 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_needs_the_base_version_it_was_based_on() {
-        let root = temp_root("conflict");
-        let first = write(&root, "topic-a", "one", None).unwrap();
-        // No base version: refused, and the note is untouched.
-        let err = write(&root, "topic-a", "two", None).unwrap_err();
-        assert!(matches!(
-            err,
-            KnowledgeError::Conflict {
-                current_version: Some(_),
-                had_base: false,
-                ..
-            }
-        ));
-        assert!(err.to_string().contains("already exists"), "{err}");
-        // Stale base version: refused the same way.
-        let err = write(&root, "topic-a", "two", Some("deadbeefdeadbeef")).unwrap_err();
-        assert!(
-            err.to_string().contains("changed since you read it"),
-            "{err}"
-        );
-        assert_eq!(read(&root, "topic-a").unwrap().body, "one\n");
+    fn overwrite_is_unconditional_and_delete_removes_the_note() {
+        let root = temp_root("peeredit");
+        let first = write(&root, "topic-a", "one").unwrap();
+        assert!(first.created);
 
-        // The current base version overwrites.
-        let second = write(&root, "topic-a", "two", Some(&first.note.version)).unwrap();
+        // No gate: a plain rewrite replaces the note wholesale.
+        let second = write(&root, "topic-a", "two").unwrap();
         assert!(!second.created);
-        assert_ne!(second.note.version, first.note.version);
         assert_eq!(read(&root, "topic-a").unwrap().body, "two\n");
 
-        // A base version for a note that is not there is a conflict too.
-        let err = write(&root, "topic-b", "x", Some(&second.note.version)).unwrap_err();
-        assert!(err.to_string().contains("no longer exists"), "{err}");
-        assert!(read(&root, "topic-b").is_err());
+        // Delete removes the file and drops it from the index.
+        let deleted = delete(&root, "topic-a").unwrap();
+        assert_eq!(deleted.topic, "topic-a");
+        assert!(!deleted.index.contains("topic-a.md"), "{}", deleted.index);
+        assert!(!dir(&root).join("topic-a.md").exists());
+        assert!(matches!(
+            read(&root, "topic-a"),
+            Err(KnowledgeError::NotFound(_))
+        ));
+        assert!(matches!(
+            delete(&root, "topic-a"),
+            Err(KnowledgeError::NotFound(_))
+        ));
         cleanup(&root);
     }
 
@@ -586,15 +522,11 @@ mod tests {
             read(&root, "index"),
             Err(KnowledgeError::ReservedTopic)
         ));
-        // Tool writes take slugs only.
-        for bad in ["My Note", "Upper", "-leading-dash", "has space"] {
-            assert!(
-                matches!(
-                    write(&root, bad, "body", None),
-                    Err(KnowledgeError::InvalidTopic(_))
-                ),
-                "{bad:?} should be refused for writing"
-            );
+        // Names are free within the safe single-component rule.
+        for free in ["My Note", "Upper", "-leading-dash", "has space"] {
+            let written = write(&root, free, "body").unwrap();
+            assert_eq!(written.note.topic, free);
+            assert_eq!(read(&root, free).unwrap().body, "body\n");
         }
         // Nothing escaped the knowledge directory.
         assert!(!root.join("escape.md").exists());
@@ -621,12 +553,12 @@ mod tests {
     fn empty_and_oversized_bodies_are_refused() {
         let root = temp_root("size");
         assert!(matches!(
-            write(&root, "topic-a", "  \n ", None),
+            write(&root, "topic-a", "  \n "),
             Err(KnowledgeError::EmptyBody)
         ));
         let big = "x".repeat(MAX_BODY_CHARS + 1);
         assert!(matches!(
-            write(&root, "topic-a", &big, None),
+            write(&root, "topic-a", &big),
             Err(KnowledgeError::TooLarge { .. })
         ));
         assert!(list(&root).unwrap().is_empty());
@@ -650,7 +582,7 @@ mod tests {
     fn hint_names_topics_only_when_notes_exist() {
         let root = temp_root("hint");
         assert!(hint(&root).is_none());
-        write(&root, "topic-a", "# Alpha\nbody", None).unwrap();
+        write(&root, "topic-a", "# Alpha\nbody").unwrap();
         let hint = hint(&root).expect("a hint once a note exists");
         assert!(hint.contains("`topic-a` (Alpha)"), "{hint}");
         assert!(hint.contains("chat_knowledge"), "{hint}");
@@ -660,7 +592,7 @@ mod tests {
     #[test]
     fn writes_leave_no_temp_files_and_regenerate_the_index() {
         let root = temp_root("atomic");
-        write(&root, "topic-a", "one", None).unwrap();
+        write(&root, "topic-a", "one").unwrap();
         let leftovers: Vec<String> = fs::read_dir(dir(&root))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -672,7 +604,7 @@ mod tests {
         );
         // A stale hand-edited index is replaced by the next write.
         fs::write(dir(&root).join(INDEX_FILE), "stale\n").unwrap();
-        write(&root, "topic-b", "two", None).unwrap();
+        write(&root, "topic-b", "two").unwrap();
         let index = fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap();
         assert!(
             index.contains("topic-a") && index.contains("topic-b"),
@@ -687,13 +619,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = temp_root("listfails");
-        write(&root, "topic-a", "one", None).unwrap();
+        write(&root, "topic-a", "one").unwrap();
         // An unreadable hand-placed note makes listing fail.
         let broken = dir(&root).join("broken.md");
         fs::write(&broken, "secret\n").unwrap();
         fs::set_permissions(&broken, fs::Permissions::from_mode(0o000)).unwrap();
 
-        let err = write(&root, "topic-b", "two", None).unwrap_err();
+        let err = write(&root, "topic-b", "two").unwrap_err();
         assert!(matches!(err, KnowledgeError::Io(_)), "{err}");
         // Nothing landed: no topic-b file, topic-a untouched.
         assert!(!dir(&root).join("topic-b.md").exists());
