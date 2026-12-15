@@ -398,72 +398,112 @@ fn same_stem(a: &str, b: &str) -> bool {
     a == b || a.eq_ignore_ascii_case(b)
 }
 
-fn same_name(a: &str, b: &str) -> bool {
-    a == b || a.eq_ignore_ascii_case(b)
-}
-
-fn ambiguous_stem(scanned: &[Scanned], stem: &str) -> bool {
-    scanned.iter().filter(|s| same_stem(&s.stem, stem)).count() > 1
-}
-
-fn is_case_variant_md_extension(file_name: &str) -> bool {
-    file_name
-        .get(file_name.len().saturating_sub(3)..)
-        .is_some_and(|tail| tail.eq_ignore_ascii_case(".md") && tail != ".md")
-}
-
-/// The topic identifier for a scanned entry. When multiple files
-/// share the same case-insensitive stem (e.g. `guide.md` and
-/// `guide.MD` on a case-sensitive volume) the short stem is
-/// ambiguous, so the full filename is used for case-variant
-/// extensions to keep each note independently addressable. Normal
-/// `.md` files keep the stem identity (including round-trip
-/// `guide.md` -> `guide.md.md`).
-fn topic_identity(entry: &Scanned, scanned: &[Scanned]) -> String {
-    if ambiguous_stem(scanned, &entry.stem) && is_case_variant_md_extension(&entry.file_name) {
-        entry.file_name.clone()
-    } else if ambiguous_stem(scanned, &entry.stem) {
-        // Ambiguous but both are normal .md (shouldn't happen on same fs)
-        // fall back to full filename for safety.
-        entry.file_name.clone()
-    } else {
-        entry.stem.clone()
+/// The listing topic for every scanned entry (parallel to
+/// `scanned`): normally the stem, but the full file name when the
+/// stem would not round-trip — several files share a stem
+/// case-insensitively (`guide.md` beside `guide.MD`), or a stem
+/// equals another file's name (`guide.md.md`'s stem `guide.md`
+/// beside the file `guide.md` itself). Promoting the colliding
+/// entries to their file names keeps every listed topic unique
+/// and resolvable to its own note by [`resolve_index`].
+fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
+    let mut ids: Vec<String> = scanned.iter().map(|s| s.stem.clone()).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..scanned.len() {
+            if ids[i] == scanned[i].file_name {
+                continue;
+            }
+            // Promote this entry to its full file name when its
+            // stem identity would not select it uniquely: another
+            // file shares the stem (case-insensitively), another
+            // file's stem-id is the same string, or this stem is
+            // itself another file's name (the `guide.md` stem of
+            // `guide.md.md` beside the file `guide.md`).
+            let collides = scanned.iter().enumerate().any(|(j, s)| {
+                j != i
+                    && (same_stem(&s.stem, &scanned[i].stem)
+                        || ids[j] == ids[i]
+                        || same_stem(&s.file_name, &ids[i]))
+            });
+            if collides {
+                ids[i] = scanned[i].file_name.clone();
+                changed = true;
+            }
+        }
+        if !changed {
+            return ids;
+        }
     }
 }
 
-/// The entry a topic/stem names. An exact full-filename match wins
-/// (so an ambiguous note can be addressed by its filename), then an
-/// exact stem match when unique, then a single case-insensitive
-/// stem/file match. When several files share a stem (e.g. `guide.md`
-/// and `guide.MD`) and none is named exactly, the short name is
-/// ambiguous.
-fn find_scanned<'a>(scanned: &'a [Scanned], name: &str) -> Option<&'a Scanned> {
-    // Exact stem match first (unique) so `guide.md` resolves to the
-    // note whose stem is `guide.md` even when a file literally named
-    // `guide.md` also exists.
-    let mut exact_stem = scanned.iter().filter(|s| s.stem == name);
-    if let (Some(only), None) = (exact_stem.next(), exact_stem.next()) {
-        return Some(only);
-    }
-    // Exact full filename match (supports case-variant extension
-    // identities like `guide.MD`).
-    if let Some(exact_file) = scanned.iter().find(|s| s.file_name == name) {
-        return Some(exact_file);
-    }
-    // Case-insensitive full-filename resolution.
-    let mut insensitive_file = scanned.iter().filter(|s| same_name(&s.file_name, name));
-    if let (Some(only), None) = (insensitive_file.next(), insensitive_file.next()) {
-        return Some(only);
-    }
-    let mut insensitive = scanned.iter().filter(|s| same_stem(&s.stem, name));
-    match (insensitive.next(), insensitive.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
+fn ambiguous_error(topic: &str, scanned: &[Scanned], picks: &[usize]) -> KnowledgeError {
+    let names: Vec<&str> = picks
+        .iter()
+        .map(|&i| scanned[i].file_name.as_str())
+        .collect();
+    KnowledgeError::AmbiguousTopic(format!(
+        "\"{topic}\" matches more than one note ({}); use a full file name from the listing",
+        names.join(", ")
+    ))
+}
+
+/// What one resolution stage's picks mean: none (fall through),
+/// one (that entry), or several (an explicit ambiguous error —
+/// never silently read, overwrite, or delete a different note
+/// than the caller named).
+fn pick_stage(topic: &str, scanned: &[Scanned], picks: Vec<usize>) -> Result<Option<usize>> {
+    match picks.len() {
+        0 => Ok(None),
+        1 => Ok(Some(picks[0])),
+        _ => Err(ambiguous_error(topic, scanned, &picks)),
     }
 }
 
-fn resolve_scanned<'a>(scanned: &'a [Scanned], candidates: &[String]) -> Option<&'a Scanned> {
-    candidates.iter().find_map(|c| find_scanned(scanned, c))
+/// The entry a topic names, by staged filesystem identity.
+///
+/// Exact readings come before case-insensitive ones, and the raw
+/// topic before its `.md`-stripped reading, so a listed topic
+/// always selects its own note: `guide.md` is the file
+/// `guide.md` when that file exists (exact file name), the stem
+/// of `guide.md.md` when it doesn't (exact stem), and the
+/// stripped stem only when neither matches — while a bare
+/// `guide` matching both `guide.md` and `guide.MD` stems is an
+/// ambiguous error, not a pick. Case-insensitive stages exist
+/// for case-insensitive volumes (`alpha` finds the filed
+/// `Alpha.md`) and likewise refuse to choose among several
+/// case-only variants. Returns the index into `scanned`.
+fn resolve_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
+    let trimmed = topic.trim();
+    let stripped = strip_md_suffix(trimmed);
+    let picks = |pred: &dyn Fn(&Scanned) -> bool| -> Vec<usize> {
+        scanned
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| pred(s))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let stages: Vec<Vec<usize>> = vec![
+        picks(&|s: &Scanned| s.file_name == trimmed),
+        picks(&|s: &Scanned| s.stem == trimmed),
+        match stripped {
+            Some(stem) => picks(&|s: &Scanned| s.stem == stem),
+            None => Vec::new(),
+        },
+        picks(&|s: &Scanned| same_stem(&s.file_name, trimmed)),
+        picks(&|s: &Scanned| same_stem(&s.stem, trimmed)),
+        match stripped {
+            Some(stem) => picks(&|s: &Scanned| same_stem(&s.stem, stem)),
+            None => Vec::new(),
+        },
+    ];
+    for stage in stages {
+        if let Some(index) = pick_stage(trimmed, scanned, stage)? {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
 }
 
 /// `path` exists as a plain (non-symlink) directory?
@@ -585,8 +625,11 @@ fn verified_note_path(dir: &Path, entry: &Scanned) -> Result<PathBuf> {
 }
 
 fn note_from(topic: String, file_name: String, body: String) -> Note {
+    // The title fallback is the stem (never the promoted full
+    // file name, and never topic text beyond the file's own stem).
+    let stem = strip_md_suffix(&file_name).unwrap_or(&file_name);
     Note {
-        title: title_of(&body, &topic),
+        title: title_of(&body, stem),
         topic,
         file_name,
         body,
@@ -624,19 +667,21 @@ fn read_prefix(path: &Path, max_bytes: usize) -> std::io::Result<String> {
 const META_READ_BYTES: usize = 8 * 1024;
 
 /// Read one note by topic. Topic resolution is by directory scan
-/// (see [`topic_candidates`] and [`find_scanned`]), so a trailing
-/// `.md`, a `.md`-ending topic, and case variants all find the
-/// note that is actually filed. A symlinked note is refused, never
-/// followed.
+/// (see [`topic_candidates`] for validation and [`resolve_index`]
+/// for the staged match), so a trailing `.md`, a `.md`-ending
+/// topic, and case variants all find the note that is actually
+/// filed. A symlinked note is refused, never followed.
 pub fn read(root: &Path, topic: &str) -> Result<Note> {
     let candidates = topic_candidates(topic)?;
     let Some(dir) = existing_dir(root)? else {
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
     let scanned = scan_dir(&dir)?;
-    let Some(entry) = resolve_scanned(&scanned, &candidates) else {
+    let Some(index) = resolve_index(&scanned, topic)? else {
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
+    let entry = &scanned[index];
+    let identity = listed_topics(&scanned)[index].clone();
     let path = verified_note_path(&dir, entry)?;
     if !entry.is_file {
         return Err(KnowledgeError::Io(format!(
@@ -645,13 +690,9 @@ pub fn read(root: &Path, topic: &str) -> Result<Note> {
         )));
     }
     match fs::read_to_string(&path) {
-        Ok(body) => Ok(note_from(
-            topic_identity(entry, &scanned),
-            entry.file_name.clone(),
-            body,
-        )),
+        Ok(body) => Ok(note_from(identity, entry.file_name.clone(), body)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(KnowledgeError::NotFound(topic_identity(entry, &scanned)))
+            Err(KnowledgeError::NotFound(identity))
         }
         Err(e) => Err(io(&format!("reading {}", path.display()), e)),
     }
@@ -663,8 +704,12 @@ pub fn read(root: &Path, topic: &str) -> Result<Note> {
 /// the index build, block) the rest.
 fn list_in_dir(dir: &Path) -> Result<Vec<NoteMeta>> {
     let scanned = scan_dir(dir)?;
+    let identities = listed_topics(&scanned);
     let mut notes = Vec::new();
-    for entry in scanned.iter().filter(|e| e.is_file && !e.is_symlink) {
+    for (index, entry) in scanned.iter().enumerate() {
+        if !entry.is_file || entry.is_symlink {
+            continue;
+        }
         if entry.stem.eq_ignore_ascii_case("index") {
             continue;
         }
@@ -674,10 +719,9 @@ fn list_in_dir(dir: &Path) -> Result<Vec<NoteMeta>> {
         let Ok(prefix) = read_prefix(&path, META_READ_BYTES) else {
             continue;
         };
-        let topic = topic_identity(entry, &scanned);
         notes.push(NoteMeta {
-            title: title_of(&prefix, &topic),
-            topic,
+            title: title_of(&prefix, &entry.stem),
+            topic: identities[index].clone(),
             file_name: entry.file_name.clone(),
         });
     }
@@ -715,12 +759,10 @@ pub fn index_text(notes: &[NoteMeta]) -> String {
         );
     } else {
         for note in notes {
-            let file = if is_case_variant_md_extension(&note.topic) {
-                note.topic.clone()
-            } else {
-                format!("{}.md", note.topic)
-            };
-            out.push_str(&format!("\n- `{}` — {}", file, note.title));
+            // The actual file name, always: a promoted topic
+            // (`guide.MD`) already is one, and guessing from the
+            // topic would misprint the other member of a pair.
+            out.push_str(&format!("\n- `{}` — {}", note.file_name, note.title));
         }
         out.push('\n');
     }
@@ -780,13 +822,18 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     }
     let dir = ensure_dir(root)?;
     let scanned = scan_dir(&dir)?;
-    let resolved = resolve_scanned(&scanned, &candidates);
+    // An ambiguous topic errors here, before anything is created
+    // or overwritten: a write must never silently pick a note.
+    let resolved = resolve_index(&scanned, topic)?;
     let verified_existing = resolved
-        .map(|entry| verified_note_path(&dir, entry).map(|p| (entry, p)))
+        .map(|index| {
+            let entry = &scanned[index];
+            verified_note_path(&dir, entry).map(|p| (index, entry, p))
+        })
         .transpose()?;
     let (actual_topic, file_name, path, created) = match verified_existing {
-        Some((entry, path)) => (
-            topic_identity(entry, &scanned),
+        Some((index, entry, path)) => (
+            listed_topics(&scanned)[index].clone(),
             entry.file_name.clone(),
             path,
             !entry.is_file,
@@ -811,7 +858,7 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     // the core actor, so this listing cannot go stale mid-write; a
     // direct peer edit is picked up by the next write or in git.)
     let mut metas = list_in_dir(&dir)?;
-    metas.retain(|meta| meta.topic != actual_topic);
+    metas.retain(|meta| meta.topic != actual_topic && meta.file_name != note.file_name);
     metas.push(note.meta());
     metas.sort_by(|a, b| a.topic.cmp(&b.topic));
     let index = index_text(&metas);
@@ -842,15 +889,16 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
     let scanned = scan_dir(&dir)?;
-    let Some(entry) = resolve_scanned(&scanned, &candidates) else {
+    let Some(index) = resolve_index(&scanned, topic)? else {
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
+    let entry = &scanned[index];
     let path = verified_note_path(&dir, entry)?;
-    let actual_topic = topic_identity(entry, &scanned);
+    let actual_topic = listed_topics(&scanned)[index].clone();
     // Build the index before anything is removed, for the same
     // clean-refusal reason as `write`.
     let mut metas = list_in_dir(&dir)?;
-    metas.retain(|meta| meta.topic != actual_topic);
+    metas.retain(|meta| meta.topic != actual_topic && meta.file_name != entry.file_name);
     let index = index_text(&metas);
     match fs::remove_file(&path) {
         Ok(()) => {}
@@ -1052,12 +1100,155 @@ mod tests {
         assert_eq!(read(&root, "plain.md").unwrap(), plain.note);
 
         // The plain topic `guide` is unambiguous and creates the
-        // shorter file; once both files exist, the stripped
-        // reading wins for `guide.md` and the double-suffixed note
-        // stays reachable by its own full topic.
+        // shorter file. Once both files exist, the stem `guide.md`
+        // would collide with the shorter file's name, so the
+        // longer note's listed topic promotes to its full file
+        // name: `guide.md` is the shorter file (its filename),
+        // `guide.md.md` is the longer note, and both listed
+        // topics round-trip to their own notes.
         write(&root, "guide", "# Guide\nshorter").unwrap();
         assert_eq!(read(&root, "guide.md").unwrap().topic, "guide");
-        assert_eq!(read(&root, "guide.md.md").unwrap().topic, "guide.md");
+        let longer = read(&root, "guide.md.md").unwrap();
+        assert_eq!(longer.topic, "guide.md.md");
+        assert_eq!(longer.body, "# Guide\nbody\n");
+        let topics: Vec<String> = list(&root)
+            .unwrap()
+            .iter()
+            .map(|n| n.topic.clone())
+            .collect();
+        assert_eq!(topics, ["guide", "guide.md.md", "plain"]);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn case_variant_extensions_are_distinct_notes_and_the_bare_stem_is_ambiguous() {
+        let root = temp_root("extcase");
+        fs::write(dir(&root).join("guide.md"), "# Lower\nlower\n").unwrap();
+        fs::write(dir(&root).join("guide.MD"), "# Upper\nupper\n").unwrap();
+        // A case-insensitive volume cannot hold both files (the
+        // second write lands on the first): nothing distinct to
+        // exercise there.
+        let mut names: Vec<String> = fs::read_dir(dir(&root))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        if names != ["guide.MD", "guide.md"] {
+            cleanup(&root);
+            return;
+        }
+
+        // Both notes list under their full file names, and the
+        // generated index prints each real file name.
+        let listed = list(&root).unwrap();
+        let topics: Vec<&str> = listed.iter().map(|n| n.topic.as_str()).collect();
+        assert_eq!(topics, ["guide.MD", "guide.md"]);
+        let index = index_text(&listed);
+        assert!(index.contains("`guide.md` — Lower"), "{index}");
+        assert!(index.contains("`guide.MD` — Upper"), "{index}");
+
+        // Each full file name selects its own note...
+        assert_eq!(read(&root, "guide.md").unwrap().body, "# Lower\nlower\n");
+        assert_eq!(read(&root, "guide.MD").unwrap().body, "# Upper\nupper\n");
+        // ...while the shared bare stem is an explicit ambiguous
+        // error for reads, writes, and deletes alike — never a
+        // silent pick (a write must not overwrite either file).
+        for result in [
+            read(&root, "guide").map(|n| n.topic),
+            write(&root, "guide", "evil").map(|w| w.note.topic),
+            delete(&root, "guide").map(|d| d.topic),
+        ] {
+            assert!(
+                matches!(result, Err(KnowledgeError::AmbiguousTopic(_))),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir(&root).join("guide.md")).unwrap(),
+            "# Lower\nlower\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir(&root).join("guide.MD")).unwrap(),
+            "# Upper\nupper\n"
+        );
+
+        // Deleting one by its full name removes only that file;
+        // the survivor's listed topic demotes back to the stem.
+        let deleted = delete(&root, "guide.md").unwrap();
+        assert_eq!(deleted.topic, "guide.md");
+        assert!(!dir(&root).join("guide.md").exists());
+        assert_eq!(read(&root, "guide").unwrap().body, "# Upper\nupper\n");
+        assert_eq!(list(&root).unwrap()[0].topic, "guide");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn long_multibyte_topics_can_be_written() {
+        // 60 four-byte characters: the destination name fits the
+        // 255-byte limit, and so must the temp name (which used
+        // to embed the destination and overflow it).
+        let root = temp_root("longtopic");
+        let topic = "😀".repeat(60);
+        let written = write(&root, &topic, "# Long\nbody").unwrap();
+        assert_eq!(written.note.topic, topic);
+        assert_eq!(read(&root, &topic).unwrap(), written.note);
+        assert_eq!(list(&root).unwrap().len(), 1);
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_filenames_are_skipped_not_lossy_mapped() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = temp_root("badfilename");
+        write(&root, "topic-a", "one").unwrap();
+        let bad_name = OsStr::from_bytes(b"bad\xffname.md");
+        // Some filesystems (APFS) refuse non-UTF-8 names outright;
+        // on those, this situation cannot arise from a checkout.
+        if fs::write(dir(&root).join(bad_name), "bad bytes\n").is_err() {
+            cleanup(&root);
+            return;
+        }
+        // A file literally named with U+FFFD is valid UTF-8 and
+        // stays addressable under its real name.
+        fs::write(
+            dir(&root).join("bad\u{fffd}name.md"),
+            "# Literal\nliteral\n",
+        )
+        .unwrap();
+
+        let topics: Vec<String> = list(&root)
+            .unwrap()
+            .iter()
+            .map(|n| n.topic.clone())
+            .collect();
+        assert_eq!(topics, ["bad\u{fffd}name", "topic-a"]);
+        assert_eq!(
+            read(&root, "bad\u{fffd}name").unwrap().body,
+            "# Literal\nliteral\n"
+        );
+        // The non-UTF-8 file was never read through the lossy
+        // topic, and other writes still work.
+        assert_eq!(fs::read(dir(&root).join(bad_name)).unwrap(), b"bad bytes\n");
+        write(&root, "topic-b", "two").unwrap();
+        cleanup(&root);
+    }
+
+    #[test]
+    fn listing_titles_come_from_a_bounded_prefix() {
+        let root = temp_root("bigprefix");
+        fs::write(
+            dir(&root).join("big.md"),
+            format!("# Big title\n{}", "x".repeat(200_000)),
+        )
+        .unwrap();
+        let listed = list(&root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "Big title");
+        // The explicit single-note read still returns the body.
+        assert!(read(&root, "big").unwrap().body.len() > 200_000);
         cleanup(&root);
     }
 
