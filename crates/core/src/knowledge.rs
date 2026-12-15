@@ -44,10 +44,17 @@
 //! fd-relative syscalls, and a peer with direct filesystem
 //! access can edit files between calls exactly as with any
 //! peer file. Explicit reads also refuse bodies over
-//! [`MAX_READ_BYTES`] rather than loading them whole; the
-//! writer's `.staging-*.tmp` staging files (a namespace no
-//! final `.md` note can match) are git-excluded by the managed
-//! rules, so they can never be staged.
+//! [`MAX_READ_BYTES`] rather than loading them whole, and the
+//! snapshot's stale-index check reads `INDEX.md` through a
+//! nonblocking, regular-file-checked handle bounded to the
+//! generated index plus one byte (a symlinked or non-regular
+//! index counts as stale, never followed). The writer's
+//! `.staging-*.tmp` staging files (a namespace no final `.md`
+//! note can match) are git-excluded by the managed rules, last
+//! in `info/exclude` so operator rules there cannot re-include
+//! them; a tracked `.gitignore` negation for the knowledge
+//! folder would still outrank `info/exclude` (see the app's
+//! `project.rs` module docs).
 //!
 //! Topics round-trip: the topic a listing returns always selects
 //! the note it came from. Ordinarily that is the file's stem
@@ -1149,13 +1156,69 @@ fn git_ignored_file_names(root: &Path, metas: &[NoteMeta]) -> std::collections::
 pub fn snapshot(root: &Path) -> Result<Snapshot> {
     let notes = list(root)?;
     let index = index_text(&shareable_metas(root, &notes));
-    if let Ok(Some(dir)) = existing_dir(root) {
-        let on_disk = fs::read_to_string(dir.join(INDEX_FILE)).unwrap_or_default();
-        if on_disk != index {
-            let _ = atomic_write(&dir.join(INDEX_FILE), &index);
-        }
+    if let Ok(Some(dir)) = existing_dir(root)
+        && !index_is_current(&dir, &index)
+    {
+        let _ = atomic_write(&dir.join(INDEX_FILE), &index);
     }
     Ok(Snapshot { notes, index })
+}
+
+/// Whether the on-disk `INDEX.md` already equals the generated
+/// `index`, compared through a bounded, type-checked read: the
+/// entry must be a plain regular file (a symlinked index is
+/// stale, never followed outside the knowledge directory), the
+/// open is nonblocking (a FIFO swapped in cannot hang the
+/// actor), and at most `index.len() + 1` bytes are read — a
+/// longer on-disk index is stale by length alone, without
+/// loading it whole. Every failure counts as stale: the
+/// caller's rewrite is by rename (which replaces a link itself,
+/// never its target) and stays best-effort/advisory.
+fn index_is_current(dir: &Path, index: &str) -> bool {
+    let path = dir.join(INDEX_FILE);
+    let Ok(before) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if before.file_type().is_symlink() || !before.is_file() {
+        return false;
+    }
+    let Ok(mut file) = open_note_file(&path) else {
+        return false;
+    };
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    if !opened.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != before.dev() || opened.ino() != before.ino() {
+            return false;
+        }
+    }
+    let expected = index.as_bytes();
+    let mut compared = 0usize;
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        // Never read past the generated length plus one byte:
+        // the extra byte is how an over-long index is proved
+        // stale without loading it.
+        let want = (expected.len() + 1 - compared).min(buf.len());
+        let Ok(n) = file.read(&mut buf[..want]) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        let read = &buf[..n];
+        if compared + n > expected.len() || read != &expected[compared..compared + n] {
+            return false;
+        }
+        compared += n;
+    }
+    compared == expected.len()
 }
 
 /// A one-block reminder for a fresh session's orientation and for
@@ -2080,6 +2143,75 @@ mod tests {
         let after = fs::read_to_string(dir(&root).join(INDEX_FILE)).unwrap();
         assert!(!after.contains("secret"), "{after}");
         assert!(after.contains("public-note"), "{after}");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn a_snapshot_rewrites_an_oversized_stale_index() {
+        let root = temp_root("oversizedindex");
+        write(&root, "topic-a", "# Alpha\nbody").unwrap();
+        let index_path = dir(&root).join(INDEX_FILE);
+        let generated = fs::read_to_string(&index_path).unwrap();
+        // A hand-placed index far larger than the generated one
+        // is stale by length: the snapshot rewrites it from the
+        // bounded comparison instead of loading it whole.
+        fs::write(&index_path, "x".repeat(1_000_000)).unwrap();
+        let snap = snapshot(&root).unwrap();
+        assert_eq!(snap.index, generated);
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), generated);
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_replaces_a_symlinked_index_without_following_it() {
+        let root = temp_root("indexlink");
+        write(&root, "topic-a", "# Alpha\nbody").unwrap();
+        let index_path = dir(&root).join(INDEX_FILE);
+        let generated = fs::read_to_string(&index_path).unwrap();
+        let outside = root.join("outside-index.md");
+        fs::write(&outside, &generated).unwrap();
+        fs::remove_file(&index_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &index_path).unwrap();
+        let snap = snapshot(&root).unwrap();
+        assert_eq!(snap.index, generated);
+        // Even though the link target already held the current
+        // text, a symlinked index counts as stale: it is
+        // replaced by a regular file (rename over the link),
+        // and the target outside the knowledge dir is untouched.
+        let meta = fs::symlink_metadata(&index_path).unwrap();
+        assert!(!meta.file_type().is_symlink(), "link replaced");
+        assert!(meta.is_file());
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), generated);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), generated);
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_does_not_block_on_a_fifo_index() {
+        let root = temp_root("indexfifo");
+        write(&root, "topic-a", "# Alpha\nbody").unwrap();
+        let index_path = dir(&root).join(INDEX_FILE);
+        let generated = fs::read_to_string(&index_path).unwrap();
+        fs::remove_file(&index_path).unwrap();
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&index_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mkfifo {
+            cleanup(&root);
+            return;
+        }
+        // Opening a FIFO read-side would block forever without
+        // O_NONBLOCK; the snapshot must instead treat it as
+        // stale and replace it with the generated regular file.
+        let snap = snapshot(&root).unwrap();
+        assert_eq!(snap.index, generated);
+        let meta = fs::symlink_metadata(&index_path).unwrap();
+        assert!(meta.is_file(), "fifo replaced by the generated index");
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), generated);
         cleanup(&root);
     }
 

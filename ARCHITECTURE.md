@@ -234,9 +234,10 @@ downgrade / mixed-version open), check `git status` for both the notes and
 the local state before committing. Installs are staged rewrites and need
 permission to create a sibling temp file; a directory that only allows
 appending the existing file cannot be installed automatically (the failure
-is logged and the previous policy left intact), so add the rules by hand
+is logged and the previous policy left intact), so add the core rules by hand
 before any existing operator rules (existing exclusions after them keep
-their precedence), in this order, and verify with `git status` there:
+their precedence) and the two staging exclusions after them, last, in
+this order, and verify with `git status` there:
 
 ```
 .chaos/*
@@ -250,7 +251,12 @@ their precedence), in this order, and verify with `git status` there:
 ```
 
 (The app does remove its own legacy
-broad block again if an older build appended it after the scheme.) The
+broad block again if an older build appended it after the scheme — unless
+a tracked `.gitignore` negation excepts a local `.chaos/` path, which
+outranks `info/exclude`, in which case migration is skipped and the broad
+rule left in place. The staging exclusions are placed last in
+`info/exclude` so operator rules there cannot re-include staging files; a
+tracked knowledge negation would still outrank them.) The
 generated `INDEX.md` lists every note in the folder, including locally
 excluded ones — committing it discloses their file names and titles.
 A shared UUID

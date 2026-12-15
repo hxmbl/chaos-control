@@ -429,7 +429,14 @@ down, the next finds without the human repeating it.
   rules — or after a downgrade/mixed-version open — check
   `git status` for both the notes and the local state before
   committing. (The app does remove its own legacy broad block
-  again if an older build appended it after the scheme.)
+  again if an older build appended it after the scheme — unless
+  a tracked `.gitignore` negation excepts a local `.chaos/`
+  path, which outranks `info/exclude`, in which case migration
+  is skipped and the broad rule left in place. The knowledge
+  writer's staging files are excluded last in `info/exclude`,
+  after operator rules there, so they cannot be re-included
+  from that file; a tracked knowledge negation would still
+  outrank them.)
   Recommended
   note shape: `# Title`, then Context / Facts / Decisions /
   Sources as needed. Module: `crates/core/src/knowledge.rs`;

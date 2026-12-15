@@ -31,9 +31,17 @@
 //! creating one cannot be installed automatically (the failure
 //! is logged, the previous policy left intact) — add the rules
 //! by hand there and verify with `git status`. Tracked
-//! `.gitignore` rules outrank this file, so a repo tracking
+//! `.gitignore` rules outrank this file: a repo tracking
 //! blanket knowledge exceptions there needs local note
-//! exclusions recorded in the tracked file too.
+//! exclusions recorded in the tracked file too, and a tracked
+//! exception for a local path (identity, worktrees) blocks
+//! migration paths that would remove a broad `.chaos/` rule
+//! (the broad rule is left in place until the exception is
+//! removed by hand), because no re-exclusion in this file can
+//! override a tracked negation. The writer's staging-file
+//! exclusions sit last in this file so operator rules here
+//! cannot re-include them; a tracked knowledge negation would
+//! still outrank them — check `git status` there too.
 //! Committing `project.toml` itself remains a later, explicit
 //! "Share project identity" action.
 
@@ -432,12 +440,16 @@ pub fn git_common_dir(folder: &Path) -> Option<PathBuf> {
 /// root: a project launched from a subfolder keeps its whole local
 /// `.chaos/` (identity, worktrees) out of git too, exactly as the
 /// older anchored-or-bare `.chaos/` block did at every level. The
-/// last two patterns come after the knowledge exceptions and keep
-/// the knowledge writer's `.staging-*.tmp` staging files out of
-/// git too, so a concurrent `git add` (or a crash before the
-/// rename) can never stage one. The staging namespace cannot
-/// match a final `.md` note (valid topics may start with
-/// `.tmp-`), so notes and `INDEX.md` stay visible.
+/// last two patterns keep the knowledge writer's `.staging-*.tmp`
+/// staging files out of git too, so a concurrent `git add` (or a
+/// crash before the rename) cannot stage one — and they are
+/// placed *last* in the file (see [`scheme_upgrade`]) so an
+/// operator rule in the same file, including a knowledge
+/// negation meant for notes, cannot re-include them. (A tracked
+/// `.gitignore` negation still outranks `info/exclude` entirely;
+/// see the module docs.) The staging namespace cannot match a
+/// final `.md` note (valid topics may start with `.tmp-`), so
+/// notes and `INDEX.md` stay visible.
 const GIT_EXCLUDE_HEADER: &str =
     "# Chaos Control local state (shared knowledge travels with the repo)";
 const GIT_EXCLUDE_PATTERNS: [&str; 8] = [
@@ -548,28 +560,50 @@ fn local_negation_exclusions(lines: &[&str]) -> Vec<String> {
 /// literally, which is the conservative direction for the
 /// identity-file check only when they cannot match either).
 fn glob_matches_basename(pattern: &str, name: &str) -> bool {
-    fn inner(pattern: &[u8], name: &[u8]) -> bool {
-        if pattern.is_empty() {
-            return name.is_empty();
-        }
-        match pattern[0] {
-            b'*' => (0..=name.len()).any(|n| inner(&pattern[1..], &name[n..])),
-            b'?' => !name.is_empty() && inner(&pattern[1..], &name[1..]),
-            b'[' => match pattern.iter().position(|&b| b == b']') {
-                Some(end) if end > 1 => {
-                    !name.is_empty()
-                        && pattern[1..end].contains(&name[0])
-                        && inner(&pattern[end + 1..], &name[1..])
+    // Bounded dynamic programming over (pattern, name) offsets:
+    // `dp[pi][ni]` is "pattern[pi..] matches name[ni..]", filled
+    // from the ends backwards so each suffix pair is evaluated
+    // once — a pattern of many `*`s against a non-matching name
+    // stays linear in the suffix-pair count instead of
+    // exploring every split recursively. Semantics (including
+    // the `[...]` fallback to a literal `[`) are unchanged.
+    let pattern = pattern.as_bytes();
+    let name = name.as_bytes();
+    let mut dp = vec![vec![false; name.len() + 1]; pattern.len() + 1];
+    for pi in (0..=pattern.len()).rev() {
+        for ni in (0..=name.len()).rev() {
+            dp[pi][ni] = if pi == pattern.len() {
+                ni == name.len()
+            } else {
+                match pattern[pi] {
+                    b'*' => dp[pi + 1][ni] || (ni < name.len() && dp[pi][ni + 1]),
+                    b'?' => ni < name.len() && dp[pi + 1][ni + 1],
+                    b'[' => match pattern[pi..].iter().position(|&b| b == b']') {
+                        Some(end) if end > 1 => {
+                            ni < name.len()
+                                && pattern[pi + 1..pi + end].contains(&name[ni])
+                                && dp[pi + end + 1][ni + 1]
+                        }
+                        _ => ni < name.len() && pattern[pi] == name[ni] && dp[pi + 1][ni + 1],
+                    },
+                    b => ni < name.len() && name[ni] == b && dp[pi + 1][ni + 1],
                 }
-                _ => !name.is_empty() && pattern[0] == name[0] && inner(&pattern[1..], &name[1..]),
-            },
-            b => !name.is_empty() && name[0] == b && inner(&pattern[1..], &name[1..]),
+            };
         }
     }
-    inner(pattern.as_bytes(), name.as_bytes())
+    dp[0][0]
 }
 
-fn migrated_legacy_block(text: &str) -> Option<String> {
+/// `tracked_exception` (see [`tracked_local_exception`]): a tracked
+/// `.gitignore` negation for a local `.chaos/` path outranks
+/// `info/exclude`, so the local re-exclusions below could not
+/// keep that path hidden once the broad parent rule is gone.
+/// Migration is then skipped (`None`, broad rule preserved)
+/// until the tracked exception is removed by hand.
+fn migrated_legacy_block(text: &str, tracked_exception: bool) -> Option<String> {
+    if tracked_exception {
+        return None;
+    }
     let lines: Vec<&str> = text.lines().collect();
     let pos = lines
         .windows(2)
@@ -604,13 +638,25 @@ fn migrated_legacy_block(text: &str) -> Option<String> {
         }
     }
     migrated_lines.push(GIT_EXCLUDE_HEADER);
-    migrated_lines.extend(GIT_EXCLUDE_PATTERNS.iter().copied());
+    // The core scheme only here; the staging exclusions go last
+    // in the file (below) so operator rules that follow the
+    // migrated block cannot re-include staging files.
+    migrated_lines.extend(
+        GIT_EXCLUDE_PATTERNS[..GIT_EXCLUDE_CORE_PATTERNS]
+            .iter()
+            .copied(),
+    );
     migrated_lines.extend(moved);
     migrated_lines.extend(&lines[pos + 2..]);
     // Restore the base (hidden) effect of local-path negations
     // that the broad directory exclusion used to nullify.
     let re_exclusions = local_negation_exclusions(&lines);
     migrated_lines.extend(re_exclusions.iter().map(|s| s.as_str()));
+    migrated_lines.extend(
+        GIT_EXCLUDE_PATTERNS[GIT_EXCLUDE_CORE_PATTERNS..]
+            .iter()
+            .copied(),
+    );
     let lines = migrated_lines;
     let mut migrated = lines.join("\n");
     if text.ends_with('\n') || !text.is_empty() {
@@ -626,36 +672,59 @@ fn migrated_legacy_block(text: &str) -> Option<String> {
 /// as the last match), drops the staging-exclusion lines
 /// inside the managed block region (current or superseded
 /// namespace; identical operator lines elsewhere are preserved
-/// as theirs), and inserts the current staging patterns
-/// immediately after the contiguous core block, after the
-/// exceptions they must follow. Rules outside the managed
-/// block are preserved.
+/// as theirs), and places the current staging patterns last in
+/// the file, after every operator rule — so no operator rule
+/// in `info/exclude` (including a knowledge negation meant for
+/// notes) can re-include a staging file. Rules outside the
+/// managed block are otherwise preserved.
 /// `None` when the file is already canonical.
-fn scheme_upgrade(text: &str) -> Option<String> {
+/// `tracked_exception` (see [`tracked_local_exception`]): when a
+/// tracked `.gitignore` negation excepts a local `.chaos/` path,
+/// removing an app-managed legacy broad block could expose it
+/// (tracked rules outrank the local re-exclusions), so an
+/// upgrade that would remove such a block is skipped entirely
+/// until the tracked exception is removed by hand.
+fn scheme_upgrade(text: &str, tracked_exception: bool) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
+    if tracked_exception
+        && lines
+            .windows(2)
+            .any(|w| w[0].trim() == LEGACY_GIT_EXCLUDE_HEADER && w[1].trim() == ".chaos/")
+    {
+        return None;
+    }
     let core_pos = core_block_pos(&lines)?;
     let staging_lines: Vec<&str> = GIT_EXCLUDE_PATTERNS[GIT_EXCLUDE_CORE_PATTERNS..].to_vec();
-    let is_staging = |trimmed: &str| {
-        LEGACY_STAGING_PATTERNS.contains(&trimmed) || staging_lines.contains(&trimmed)
-    };
     // The managed staging region, located relative to the core
     // block itself (a comment between header and core must not
-    // disguise it): the staging lines in the two slots right
-    // after the core, plus any staging run immediately before
-    // the core. Only staging lines there are ours to
-    // retire/reinsert; identical lines an operator wrote
-    // elsewhere are theirs and stay untouched.
+    // disguise it): an exact staging pair (current or superseded
+    // namespace) in the two slots right after the core, or
+    // immediately before the core (or before its header line).
+    // Only an exact pair there is ours to retire/reinsert — a
+    // single staging-shaped operator line, in or out of the
+    // region, is theirs and stays untouched, and the pair
+    // re-asserted at the end below covers it either way.
+    let staging_pair_at = |start: usize| -> bool {
+        start + 1 < lines.len()
+            && ((lines[start].trim() == staging_lines[0]
+                && lines[start + 1].trim() == staging_lines[1])
+                || (lines[start].trim() == LEGACY_STAGING_PATTERNS[0]
+                    && lines[start + 1].trim() == LEGACY_STAGING_PATTERNS[1]))
+    };
     let after_core = core_pos + GIT_EXCLUDE_CORE_PATTERNS;
-    let mut forward_end = after_core;
-    while forward_end < lines.len()
-        && forward_end - after_core < staging_lines.len()
-        && is_staging(lines[forward_end].trim())
+    let forward = if staging_pair_at(after_core) {
+        after_core..after_core + 2
+    } else {
+        after_core..after_core
+    };
+    let mut backward = core_pos..core_pos;
+    if core_pos >= 2 && staging_pair_at(core_pos - 2) {
+        backward = core_pos - 2..core_pos;
+    } else if core_pos >= 3
+        && lines[core_pos - 1].trim() == GIT_EXCLUDE_HEADER
+        && staging_pair_at(core_pos - 3)
     {
-        forward_end += 1;
-    }
-    let mut backward_begin = core_pos;
-    while backward_begin > 0 && is_staging(lines[backward_begin - 1].trim()) {
-        backward_begin -= 1;
+        backward = core_pos - 3..core_pos - 1;
     }
     let mut kept: Vec<&str> = Vec::with_capacity(lines.len() + staging_lines.len());
     let mut i = 0;
@@ -665,20 +734,14 @@ fn scheme_upgrade(text: &str) -> Option<String> {
             && lines.get(i + 1).is_some_and(|l| l.trim() == ".chaos/")
         {
             i += 2;
-        } else if ((backward_begin..core_pos).contains(&i)
-            || (after_core..forward_end).contains(&i))
-            && is_staging(trimmed)
-        {
+        } else if backward.contains(&i) || forward.contains(&i) {
             i += 1;
         } else {
             kept.push(lines[i]);
             i += 1;
         }
     }
-    let core_pos = core_block_pos(&kept)?;
-    for (offset, pattern) in staging_lines.iter().enumerate() {
-        kept.insert(core_pos + GIT_EXCLUDE_CORE_PATTERNS + offset, pattern);
-    }
+    core_block_pos(&kept)?;
     // Rollback repair gets the same local-negation protection
     // as install/migration: a `!.chaos/project.toml` still in
     // the file must not expose the identity file once the
@@ -689,6 +752,21 @@ fn scheme_upgrade(text: &str) -> Option<String> {
         if !kept.iter().any(|l| l.trim() == exclusion.as_str()) {
             kept.push(exclusion);
         }
+    }
+    // Staging exclusions last: retire the managed-region pair
+    // (above) and re-assert the pair after every rule that
+    // remains, unless the file already ends with it (an
+    // operator's own identical lines elsewhere stay theirs).
+    let ends_with_staging_pair = |lines: &[&str]| {
+        let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
+            return false;
+        };
+        last >= 1
+            && lines[last - 1].trim() == staging_lines[0]
+            && lines[last].trim() == staging_lines[1]
+    };
+    if !ends_with_staging_pair(&kept) {
+        kept.extend(staging_lines.iter().copied());
     }
     let mut upgraded = kept.join("\n");
     if text.ends_with('\n') || !text.is_empty() {
@@ -866,6 +944,59 @@ fn exclude_target(path: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// The repository root holding `folder` (first ancestor with a
+/// `.git` entry), if any.
+fn repo_root(folder: &Path) -> Option<PathBuf> {
+    let start = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Whether a tracked `.gitignore` (repo root, or `.chaos/` itself)
+/// excepts a local `.chaos/` path — identity, worktrees — with a
+/// negation. Tracked per-directory rules outrank `info/exclude`,
+/// so such an exception would become effective the moment a
+/// broad parent exclusion is replaced by the scheme's child
+/// patterns, and no re-exclusion recorded in `info/exclude` can
+/// override it. Migration/upgrade paths that would remove a
+/// broad rule inspect this first and leave the file untouched
+/// while it holds (see [`migrated_legacy_block`] /
+/// [`scheme_upgrade`]). Knowledge negations don't count:
+/// exposing notes is the scheme's point.
+fn tracked_local_exception(folder: &Path) -> bool {
+    let Some(root) = repo_root(folder) else {
+        return false;
+    };
+    // Patterns in `.chaos/.gitignore` are relative to `.chaos/`,
+    // so prefix its negations before applying the root-relative
+    // local-path check.
+    [
+        (root.join(".gitignore"), ""),
+        (root.join(".chaos/.gitignore"), ".chaos/"),
+    ]
+    .iter()
+    .any(|(path, prefix)| {
+        std::fs::read_to_string(path).is_ok_and(|text| {
+            let owned: Vec<String> = text
+                .lines()
+                .map(|line| {
+                    let trimmed = line.trim();
+                    match trimmed.strip_prefix('!') {
+                        Some(pattern) => {
+                            format!("!{prefix}{}", pattern.strip_prefix('/').unwrap_or(pattern))
+                        }
+                        None => line.to_string(),
+                    }
+                })
+                .collect();
+            let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+            !local_negation_exclusions(&lines).is_empty()
+        })
+    })
+}
+
 fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
     let Some(git) = git_common_dir(folder) else {
         return Ok(false);
@@ -889,12 +1020,16 @@ fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
         };
+        // Tracked `.gitignore` exceptions for local paths
+        // outrank this file: paths that would remove a broad
+        // parent rule inspect them and skip while one holds.
+        let tracked_exception = tracked_local_exception(folder);
         if core_block_pos(&existing.lines().collect::<Vec<_>>()).is_some() {
             // Already migrated — unless the install needs its
             // upgrade: an exact legacy block (from any position,
             // e.g. appended by a rollback build) or scheme
             // patterns an older install lacks.
-            let Some(upgraded) = scheme_upgrade(&existing) else {
+            let Some(upgraded) = scheme_upgrade(&existing, tracked_exception) else {
                 return Ok(false);
             };
             if exclude_target(&link_path)? != path {
@@ -908,7 +1043,7 @@ fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
         if excludes_chaos(&existing) {
             // Only migrate the exact block older builds appended; any
             // other broad entry is the repo owner's own choice.
-            let Some(migrated) = migrated_legacy_block(&existing) else {
+            let Some(migrated) = migrated_legacy_block(&existing, tracked_exception) else {
                 return Ok(false);
             };
             if exclude_target(&link_path)? != path {
@@ -922,16 +1057,20 @@ fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
         // First install goes through the same staged replacement
         // as migration: a failed multi-line append could otherwise
         // leave the hide patterns installed without the knowledge
-        // exceptions behind them. The block is placed *before*
-        // the existing contents, so operator rules already in the
-        // file (e.g. an explicit exclusion for one knowledge
-        // note) keep their precedence over the new exceptions
-        // instead of being silently reversed by them.
+        // exceptions behind them. The core block is placed
+        // *before* the existing contents, so operator rules
+        // already in the file (e.g. an explicit exclusion for one
+        // knowledge note) keep their precedence over the new
+        // exceptions instead of being silently reversed by them.
+        // The staging exclusions are the exception: they go
+        // *after* the existing contents (last in the file), so
+        // an existing knowledge negation meant for notes cannot
+        // re-include the writer's staging files.
         std::fs::create_dir_all(&info)?;
         let mut installed = String::new();
         installed.push_str(GIT_EXCLUDE_HEADER);
         installed.push('\n');
-        for pattern in GIT_EXCLUDE_PATTERNS {
+        for pattern in &GIT_EXCLUDE_PATTERNS[..GIT_EXCLUDE_CORE_PATTERNS] {
             installed.push_str(pattern);
             installed.push('\n');
         }
@@ -944,6 +1083,13 @@ fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
                 installed.push('\n');
             }
             installed.push_str(&exclusion);
+            installed.push('\n');
+        }
+        for pattern in &GIT_EXCLUDE_PATTERNS[GIT_EXCLUDE_CORE_PATTERNS..] {
+            if !installed.ends_with('\n') {
+                installed.push('\n');
+            }
+            installed.push_str(pattern);
             installed.push('\n');
         }
         if exclude_target(&link_path)? != path {
@@ -1285,9 +1431,15 @@ mod tests {
         // Local state excluded at any depth, shared knowledge excepted.
         assert!(text.contains(
             ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
-             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n\
-             .chaos/knowledge/.staging-*.tmp\n**/.chaos/knowledge/.staging-*.tmp\n"
+             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n"
         ));
+        // The staging exclusions come after the operator's
+        // existing rules, last in the file, so no rule there can
+        // re-include a staging file.
+        assert!(
+            text.ends_with(".chaos/knowledge/.staging-*.tmp\n**/.chaos/knowledge/.staging-*.tmp\n"),
+            "staging exclusions last: {text}"
+        );
         // The managed block is installed before the operator's
         // existing rules, whose precedence it must not reverse.
         assert!(text.starts_with(GIT_EXCLUDE_HEADER), "{text}");
@@ -1348,10 +1500,14 @@ mod tests {
         assert!(text.starts_with("*.log\n"));
         assert!(text.contains(
             ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
-             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n\
-             .chaos/knowledge/.staging-*.tmp\n**/.chaos/knowledge/.staging-*.tmp\n"
+             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n"
         ));
-        assert!(text.ends_with("build/\n"));
+        // The operator's `build/` rule stays, and the staging
+        // exclusions follow it, last in the file.
+        let build = text.find("\nbuild/\n").unwrap();
+        let staging = text.rfind(".chaos/knowledge/.staging-*.tmp").unwrap();
+        assert!(staging > build, "{text}");
+        assert!(text.ends_with("**/.chaos/knowledge/.staging-*.tmp\n"));
         assert!(!text.lines().any(|l| l.trim() == ".chaos/"));
 
         // Check Git's interpretation of the rules, including parent
@@ -1459,8 +1615,11 @@ mod tests {
             writeln!(f, "/.chaos").unwrap();
         }
         // Not the app-managed legacy block, so it stays (and the
-        // docs scope the knowledge guarantee accordingly).
-        assert!(!exclude_from_git(&repo).unwrap());
+        // docs scope the knowledge guarantee accordingly). The
+        // staging pair is re-asserted after it (last in file)
+        // on the first reopen, then the file is canonical.
+        assert!(exclude_from_git(&repo).unwrap(), "staging moves last");
+        assert!(!exclude_from_git(&repo).unwrap(), "then idempotent");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().any(|l| l.trim() == "/.chaos"), "{text}");
         let _ = std::fs::remove_dir_all(&repo);
@@ -1509,7 +1668,7 @@ mod tests {
             "idempotent after upgrade"
         );
         let text = std::fs::read_to_string(&path).unwrap();
-        // Inserted right after the core block, so staging files lose.
+        // Placed last in the file, after the core block, so staging files lose.
         let exceptions = text.rfind("!**/.chaos/knowledge/**").unwrap();
         let staging = text.rfind("**/.chaos/knowledge/.staging-*.tmp").unwrap();
         assert!(staging > exceptions, "{text}");
@@ -1522,7 +1681,7 @@ mod tests {
         // Git applies the last matching pattern: staging rules
         // sitting above the knowledge exceptions lose to them.
         // The upgrade recognises the core block in order and
-        // re-inserts staging exclusions immediately after it.
+        // re-inserts staging exclusions last in the file.
         let repo = temp("exclude-staging-order");
         std::fs::create_dir_all(repo.join(".git/info")).unwrap();
         assert!(exclude_from_git(&repo).unwrap());
@@ -1762,12 +1921,163 @@ mod tests {
                 .unwrap();
             writeln!(f, ".chaos/knowledge/.tmp-*").unwrap();
         }
-        assert!(!exclude_from_git(&repo).unwrap(), "nothing to upgrade");
+        // The managed staging pair moves after the operator
+        // line (last in file); the line itself is not the
+        // managed pair and survives every later upgrade.
+        assert!(exclude_from_git(&repo).unwrap(), "staging moves last");
+        assert!(!exclude_from_git(&repo).unwrap(), "then idempotent");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             text.lines().any(|l| l.trim() == ".chaos/knowledge/.tmp-*"),
             "operator line preserved: {text}"
         );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn glob_matcher_is_bounded_and_preserves_semantics() {
+        for (pattern, name, expected) in [
+            ("project.toml", "project.toml", true),
+            ("*.toml", "project.toml", true),
+            ("p*.toml", "project.toml", true),
+            ("*.toml", "project.tom", false),
+            ("project.tom?", "project.toml", true),
+            ("project.tom?", "project.tom", false),
+            ("[p]roject.toml", "project.toml", true),
+            // Ranges are not interpreted: `[a-z]` is the
+            // literal bytes `a`, `-`, `z`, so `p` misses.
+            ("[a-z]roject.toml", "project.toml", false),
+            ("[q]roject.toml", "project.toml", false),
+            // `[]` has no valid class (the `]` is the first char
+            // after `[`), so both brackets match literally.
+            ("[]", "[]", true),
+            ("[", "[", true),
+            ("*", "project.toml", true),
+            ("", "", true),
+            ("", "x", false),
+            // Twenty stars against a non-match explored
+            // hundreds of millions of recursive splits before
+            // the bounded DP; it must simply answer.
+            ("********************x", "project.toml", false),
+            ("********************x", "x", true),
+            ("********************x", "abcx", true),
+        ] {
+            assert_eq!(
+                glob_matches_basename(pattern, name),
+                expected,
+                "{pattern:?} vs {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_exclusions_win_over_an_existing_knowledge_negation() {
+        // An operator negation for the knowledge subtree in the
+        // pre-existing exclude file is meant for notes, but it
+        // sits before the staging exclusions (installed last),
+        // so it cannot re-include a staging file.
+        let repo = temp("exclude-staging-last");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        std::fs::write(&path, "!.chaos/knowledge/**\n").unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        for (checked, ignored) in [
+            (".chaos/knowledge/.staging-note.tmp", true),
+            (".chaos/knowledge/guide.md", false),
+            (".chaos/project.toml", true),
+        ] {
+            let result = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "core.excludesFile=",
+                    "check-ignore",
+                    "--quiet",
+                    "--",
+                    checked,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(if ignored { 0 } else { 1 }),
+                "{checked}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_tracked_local_exception_blocks_legacy_migration() {
+        // A tracked `.gitignore` negation for the identity file
+        // outranks `info/exclude`: migrating the broad legacy
+        // block away would expose it, so migration is skipped
+        // (broad rule preserved) until the exception goes.
+        let repo = temp("exclude-tracked-migrate");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let path = repo.join(".git/info/exclude");
+        let legacy = "*.log\n# Chaos Control project identity (local unless shared)\n.chaos/\n";
+        std::fs::write(&path, legacy).unwrap();
+        std::fs::write(repo.join(".gitignore"), "!.chaos/project.toml\n").unwrap();
+        assert!(!exclude_from_git(&repo).unwrap(), "migration skipped");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        // Removing the tracked exception unblocks migration.
+        std::fs::write(repo.join(".gitignore"), "# none\n").unwrap();
+        assert!(exclude_from_git(&repo).unwrap(), "migration lands");
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(GIT_EXCLUDE_HEADER), "{text}");
+        assert!(!text.lines().any(|l| l.trim() == ".chaos/"), "{text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_tracked_local_exception_blocks_legacy_removal_in_scheme_upgrade() {
+        // Same guard on the rollback-repair path: a legacy
+        // block appended after the scheme is left in place
+        // while a tracked negation excepts a local path.
+        let repo = temp("exclude-tracked-upgrade");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let path = repo.join(".git/info/exclude");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            write!(
+                f,
+                "# Chaos Control project identity (local unless shared)\n.chaos/\n"
+            )
+            .unwrap();
+        }
+        std::fs::write(repo.join(".gitignore"), "!.chaos/project.toml\n").unwrap();
+        assert!(!exclude_from_git(&repo).unwrap(), "upgrade skipped");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.lines().any(|l| l.trim() == ".chaos/"),
+            "legacy broad rule preserved: {text}"
+        );
+        std::fs::write(repo.join(".gitignore"), "# none\n").unwrap();
+        assert!(exclude_from_git(&repo).unwrap(), "repair lands");
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.lines().any(|l| l.trim() == ".chaos/"), "{text}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
