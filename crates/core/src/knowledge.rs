@@ -44,8 +44,9 @@
 //! access can edit files between calls exactly as with any
 //! peer file. Explicit reads also refuse bodies over
 //! [`MAX_READ_BYTES`] rather than loading them whole; the
-//! writer's `.tmp-*` staging files are git-excluded by the
-//! managed rules, so they can never be staged.
+//! writer's `.staging-*.tmp` staging files (a namespace no
+//! final `.md` note can match) are git-excluded by the managed
+//! rules, so they can never be staged.
 //!
 //! Topics round-trip: the topic a listing returns always selects
 //! the note it came from. Ordinarily that is the file's stem
@@ -454,7 +455,14 @@ fn listed_topics(scanned: &[Scanned]) -> Vec<String> {
                 .is_some_and(|&n| n > 1)
                 || id_counts.get(&ids[i]).is_some_and(|&n| n > 1)
                 || file_names_lower.contains(&ids[i].to_ascii_lowercase())
-                || strip_md_suffix(&ids[i]).is_some_and(|s| s.eq_ignore_ascii_case("index"));
+                || strip_md_suffix(&ids[i]).is_some_and(|s| s.eq_ignore_ascii_case("index"))
+                // The stem as a request fails validation (its
+                // stripped form ends in a space, it is `.md`,
+                // a device name, ...): the full file name is
+                // the identifier that can be asked for, when
+                // it validates. `.md` stems are the lone
+                // `guide.md` short ID case — that validates.
+                || topic_candidates(&ids[i]).is_err();
             if collides {
                 ids[i] = scanned[i].file_name.clone();
                 changed = true;
@@ -501,19 +509,29 @@ fn pick_stage(topic: &str, scanned: &[Scanned], picks: Vec<usize>) -> Result<Opt
 
 /// The entry a topic names, by staged filesystem identity.
 ///
-/// Exact readings come before case-insensitive ones, and the raw
-/// topic before its `.md`-stripped reading, so a listed topic
-/// always selects its own note: `guide.md` is the file
-/// `guide.md` when that file exists (exact file name), the stem
-/// of `guide.md.md` when it doesn't (exact stem), and the
-/// stripped stem only when neither matches — while a bare
-/// `guide` matching both `guide.md` and `guide.MD` stems is an
-/// ambiguous error, not a pick. Case-insensitive stages exist
+/// An exact listed-topic match wins first. Exact readings then
+/// come before case-insensitive ones, and the raw topic before
+/// its `.md`-stripped reading, so a listed topic always selects
+/// its own note: `guide.md` is the file `guide.md` when that
+/// file exists (exact file name), the stem of `guide.md.md`
+/// when it doesn't (exact stem), and the stripped stem only
+/// when neither matches — while a bare `guide` matching both
+/// `guide.md` and `guide.MD` stems is an ambiguous error, not
+/// a pick. The exact-stem stages additionally fail closed: a
+/// `.md`-suffixed request whose stem match is listed under a
+/// different topic is refused as ambiguous, so a repeated
+/// request cannot drift onto a different note after its first
+/// target was deleted (e.g. `guide.md` must not silently become
+/// the stem of `guide.md.md`). Case-insensitive stages exist
 /// for case-insensitive volumes (`alpha` finds the filed
 /// `Alpha.md`) and likewise refuse to choose among several
 /// case-only variants. Returns the index into `scanned`.
 fn resolve_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
     let trimmed = topic.trim();
+    let identities = listed_topics(scanned);
+    if let Some(position) = identities.iter().position(|id| id == trimmed) {
+        return Ok(Some(position));
+    }
     let stripped = strip_md_suffix(trimmed);
     let picks = |pred: &dyn Fn(&Scanned) -> bool| -> Vec<usize> {
         scanned
@@ -537,8 +555,20 @@ fn resolve_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
             None => Vec::new(),
         },
     ];
-    for stage in stages {
+    for (stage_no, stage) in stages.into_iter().enumerate() {
         if let Some(index) = pick_stage(trimmed, scanned, stage)? {
+            // Fail closed on the exact-stem stages (1 and 2): a
+            // `.md`-suffixed request that only matches by stem,
+            // under a different listed topic, may be a retry
+            // whose original target is gone — refuse it and
+            // name the listed topic instead of drifting onto
+            // another note.
+            if matches!(stage_no, 1 | 2) && stripped.is_some() && identities[index] != trimmed {
+                return Err(KnowledgeError::AmbiguousTopic(format!(
+                    "\"{trimmed}\" matches no note under that name now (listed as \"{}\"); use the listed topic",
+                    identities[index]
+                )));
+            }
             return Ok(Some(index));
         }
     }
@@ -735,12 +765,16 @@ fn note_from(topic: String, file_name: String, body: String) -> Note {
 /// `valid_up_to()` only when the cut split a codepoint at the
 /// limit, and `None` for genuinely malformed UTF-8 anywhere in
 /// the prefix (validated once — no trimming-until-valid loop).
-fn decode_prefix(bytes: &[u8]) -> Option<String> {
+fn decode_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
     match std::str::from_utf8(bytes) {
         Ok(s) => Some(s.to_string()),
-        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])
-            .ok()
-            .map(|s| s.to_string()),
+        // Clip only an incomplete codepoint at a truncation
+        // boundary; the same bytes at EOF are malformed input.
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()])
+                .ok()
+                .map(|s| s.to_string())
+        }
         Err(_) => None,
     }
 }
@@ -750,7 +784,7 @@ fn decode_prefix(bytes: &[u8]) -> Option<String> {
 /// (an explicit read still returns the full body and its title).
 fn bounded_title(body: &str, stem: &str) -> String {
     let limit = body.len().min(META_READ_BYTES);
-    match decode_prefix(&body.as_bytes()[..limit]) {
+    match decode_prefix(&body.as_bytes()[..limit], body.len() > limit) {
         Some(prefix) => title_of(&prefix, stem),
         None => stem.to_string(),
     }
@@ -776,7 +810,15 @@ fn read_prefix(entry: &Scanned, path: &Path, max_bytes: usize) -> std::io::Resul
         read += n;
     }
     buf.truncate(read);
-    decode_prefix(&buf)
+    // Truncated only if more bytes follow the filled buffer; a
+    // buffer that merely filled exactly at EOF is not a cut.
+    let truncated = if read == max_bytes {
+        let mut probe = [0u8; 1];
+        file.read(&mut probe)? > 0
+    } else {
+        false
+    };
+    decode_prefix(&buf, truncated)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not utf-8"))
 }
 
@@ -810,7 +852,7 @@ pub fn read(root: &Path, topic: &str) -> Result<Note> {
     // loaded whole onto the core actor. Tool-written notes are
     // at most MAX_BODY_CHARS, far below this bound; anything
     // larger can be opened as a file directly.
-    let mut file = match fs::File::open(&path) {
+    let file = match fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(KnowledgeError::NotFound(identity));
@@ -828,8 +870,14 @@ pub fn read(root: &Path, topic: &str) -> Result<Note> {
             path.display()
         )));
     }
-    let mut bytes = Vec::with_capacity(len as usize);
-    match file.read_to_end(&mut bytes) {
+    let mut bytes = Vec::with_capacity(len.min(MAX_READ_BYTES) as usize);
+    // Bound the read itself, not just the pre-check: the file
+    // may grow after the metadata check above.
+    match file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() as u64 > MAX_READ_BYTES => Err(KnowledgeError::Io(format!(
+            "reading {}: note is over {MAX_READ_BYTES} bytes; open the file directly to read it",
+            path.display()
+        ))),
         Ok(_) => match String::from_utf8(bytes) {
             Ok(body) => Ok(note_from(identity, entry.file_name.clone(), body)),
             Err(e) => Err(io(
@@ -859,11 +907,14 @@ fn list_in_dir(dir: &Path) -> Result<Vec<NoteMeta>> {
         if entry.stem.eq_ignore_ascii_case("index") {
             continue;
         }
-        // Not advertised as a tool topic when the stem could not
-        // be asked for as-is (leading/trailing space, device
-        // names, overlong): passing a listed topic back must
-        // select this note, never a different one.
-        if !addressable_stem(&entry.stem) {
+        // Not advertised as a tool topic when the emitted
+        // identifier could not be asked for as-is (leading
+        // space — requests trim it to a different note — or a
+        // form request validation rejects, like device names):
+        // passing a listed topic back must select this note,
+        // never a different one, and must not be refused.
+        let identity = &identities[index];
+        if identity.trim() != identity.as_str() || topic_candidates(identity).is_err() {
             continue;
         }
         let Ok(path) = verified_note_path(dir, entry) else {
@@ -948,28 +999,30 @@ pub fn hint(root: &Path) -> Option<String> {
     // as data through `chat_context`/`chat_knowledge`.
     let dir = existing_dir(root).ok()??;
     let scanned = scan_dir(&dir).ok()?;
-    let mut count = 0usize;
+    // No count: skipped entries (unreadable, malformed,
+    // unaddressable) would inflate it past what the listing
+    // shows. The hint only claims knowledge is available, once
+    // one readable note is found.
     let mut any_readable = false;
     for entry in scanned
         .iter()
         .filter(|e| e.is_file && !e.is_symlink && addressable_stem(&e.stem))
         .filter(|e| !e.stem.eq_ignore_ascii_case("index"))
     {
-        count += 1;
         if !any_readable
             && let Ok(path) = verified_note_path(&dir, entry)
             && read_prefix(entry, &path, META_READ_BYTES).is_ok()
         {
             any_readable = true;
+            break;
         }
     }
     if !any_readable {
         return None;
     }
-    let noun = if count == 1 { "note" } else { "notes" };
     Some(format!(
         "Project knowledge (shared in git, survives context refreshes): `{KNOWLEDGE_DIR_LABEL}/` \
-         holds {count} {noun} (one Markdown file per topic) and an INDEX.md. \
+         holds notes (one Markdown file per topic) and an INDEX.md. \
          List or read them with `chat_knowledge` (no topic lists them); edit or delete a note \
          the same way, or directly as a peer file. Check there before \
          re-asking the human something a previous agent may have written down."
@@ -1015,14 +1068,16 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
             let stem = candidates[0].clone();
             let file_name = format!("{stem}.md");
             let path = dir.join(&file_name);
-            // A stem that is itself the reserved index name
-            // (`index.md`, filed as `index.md.md`) cannot be the
-            // returned topic — asking for it is reserved — so
-            // return the full file name, which round-trips.
-            let topic = if strip_md_suffix(&stem).is_some_and(|s| s.eq_ignore_ascii_case("index")) {
-                file_name.clone()
-            } else {
+            // The same ID rule as listings: when the stem itself
+            // is not a usable topic (the reserved `index.md`, or
+            // `.md` whose stripped stem is empty), return the
+            // full file name, which round-trips through read,
+            // write, and delete. A lone `guide.md` stem from
+            // `guide.md.md` stays the short ID.
+            let topic = if stem.trim() == stem.as_str() && topic_candidates(&stem).is_ok() {
                 stem.clone()
+            } else {
+                file_name.clone()
             };
             (topic, file_name, path, true)
         }
@@ -1129,8 +1184,12 @@ fn atomic_write(path: &Path, contents: &str) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     loop {
+        // Staging namespace that can never match a final `.md`
+        // note (valid topics may start with `.tmp-`): the git
+        // exclusion for this exact shape keeps in-flight staging
+        // files out of staging while notes stay visible.
         let tmp = dir.join(format!(
-            ".tmp-{}-{}",
+            ".staging-{}-{}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1381,6 +1440,17 @@ mod tests {
         let deleted = delete(&root, "guide.md").unwrap();
         assert_eq!(deleted.topic, "guide.md");
         assert!(!dir(&root).join("guide.md").exists());
+        // A retry of the same request fails closed instead of
+        // drifting onto the survivor via its stem.
+        assert!(
+            matches!(
+                delete(&root, "guide.md"),
+                Err(KnowledgeError::AmbiguousTopic(_))
+            ),
+            "retry must not delete the other note: {:?}",
+            read(&root, "guide")
+        );
+        assert!(dir(&root).join("guide.MD").is_file());
         assert_eq!(read(&root, "guide").unwrap().body, "# Upper\nupper\n");
         assert_eq!(list(&root).unwrap()[0].topic, "guide");
         cleanup(&root);
@@ -1524,12 +1594,23 @@ mod tests {
         assert!(read(&root, "badfull").is_err());
         fs::remove_file(dir(&root).join("badfull.md")).unwrap();
 
+        // An incomplete codepoint at EOF (no truncation) is
+        // malformed like any other invalid byte: skipped, and
+        // an explicit read fails the same way.
+        let eof = [b"# Title\n".as_slice(), &[0xc3]].concat();
+        fs::write(dir(&root).join("eof.md"), &eof).unwrap();
+        assert!(list(&root).unwrap().is_empty());
+        assert!(read(&root, "eof").is_err());
+        fs::remove_file(dir(&root).join("eof.md")).unwrap();
+
         // A valid multibyte codepoint split by the limit is a
         // truncation artifact, not malformed content: listed.
+        // The continuation byte sits beyond the limit.
         let mut split = b"# Title\n".to_vec();
         split.resize(META_READ_BYTES - 1, b'x');
-        split.push(0xc3); // first byte of `é`, cut by the limit
-        assert_eq!(split.len(), META_READ_BYTES);
+        split.push(0xc3); // first byte of `é`, at the limit
+        split.push(0xa9); // its continuation, beyond the limit
+        split.resize(META_READ_BYTES + 16, b'x');
         fs::write(dir(&root).join("split.md"), &split).unwrap();
         let listed = list(&root).unwrap();
         assert_eq!(listed.len(), 1, "{listed:?}");
@@ -1557,6 +1638,36 @@ mod tests {
             snapshot(&root).unwrap().index,
             written.index,
             "index generation and snapshot agree"
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn dot_md_md_write_returns_a_usable_topic() {
+        let root = temp_root("dotmdmd");
+        let written = write(&root, ".md.md", "# Dot\nbody").unwrap();
+        assert_eq!(written.note.topic, ".md.md");
+        assert_eq!(read(&root, ".md.md").unwrap(), written.note);
+        assert_eq!(list(&root).unwrap()[0].topic, ".md.md");
+        let deleted = delete(&root, ".md.md").unwrap();
+        assert_eq!(deleted.topic, ".md.md");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn stems_failing_request_validation_list_under_their_file_name() {
+        let root = temp_root("spaceext");
+        // Stem `guide .md` fails request validation as a topic
+        // (its stripped form ends in a space), so the listing
+        // advertises the full file name, which does validate
+        // and resolves back to this note.
+        fs::write(dir(&root).join("guide .md.md"), "# SpaceMD\nbody\n").unwrap();
+        let listed = list(&root).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].topic, "guide .md.md");
+        assert_eq!(
+            read(&root, "guide .md.md").unwrap().body,
+            "# SpaceMD\nbody\n"
         );
         cleanup(&root);
     }
@@ -1639,6 +1750,8 @@ mod tests {
         // session guidance (prompt-injection surface).
         assert!(!hint.contains("`topic-a`"), "{hint}");
         assert!(!hint.contains("Alpha"), "{hint}");
+        // No count either: skipped notes would inflate it.
+        assert!(!hint.contains("1 note"), "{hint}");
         cleanup(&root);
     }
 
@@ -1649,7 +1762,7 @@ mod tests {
         let leftovers: Vec<String> = fs::read_dir(dir(&root))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".tmp-"))
+            .filter(|name| name.starts_with(".staging-"))
             .collect();
         assert!(
             leftovers.is_empty(),

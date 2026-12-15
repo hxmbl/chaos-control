@@ -14,5 +14,5 @@
 !**/.chaos/knowledge/
 !/.chaos/knowledge/**
 !**/.chaos/knowledge/**
-.chaos/knowledge/.tmp-*
-**/.chaos/knowledge/.tmp-*
+.chaos/knowledge/.staging-*.tmp
+**/.chaos/knowledge/.staging-*.tmp

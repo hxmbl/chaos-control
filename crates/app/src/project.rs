@@ -425,9 +425,11 @@ pub fn git_common_dir(folder: &Path) -> Option<PathBuf> {
 /// `.chaos/` (identity, worktrees) out of git too, exactly as the
 /// older anchored-or-bare `.chaos/` block did at every level. The
 /// last two patterns come after the knowledge exceptions and keep
-/// the knowledge writer's `.tmp-*` staging files out of git too,
-/// so a concurrent `git add` (or a crash before the rename) can
-/// never stage one; final notes and `INDEX.md` stay visible.
+/// the knowledge writer's `.staging-*.tmp` staging files out of
+/// git too, so a concurrent `git add` (or a crash before the
+/// rename) can never stage one. The staging namespace cannot
+/// match a final `.md` note (valid topics may start with
+/// `.tmp-`), so notes and `INDEX.md` stay visible.
 const GIT_EXCLUDE_HEADER: &str =
     "# Chaos Control local state (shared knowledge travels with the repo)";
 const GIT_EXCLUDE_PATTERNS: [&str; 8] = [
@@ -437,12 +439,17 @@ const GIT_EXCLUDE_PATTERNS: [&str; 8] = [
     "!**/.chaos/knowledge/",
     "!.chaos/knowledge/**",
     "!**/.chaos/knowledge/**",
-    ".chaos/knowledge/.tmp-*",
-    "**/.chaos/knowledge/.tmp-*",
+    ".chaos/knowledge/.staging-*.tmp",
+    "**/.chaos/knowledge/.staging-*.tmp",
 ];
 /// How many leading patterns form the core scheme (everything but
 /// the staging-file exclusions, which older installs may lack).
 const GIT_EXCLUDE_CORE_PATTERNS: usize = 6;
+/// The staging exclusions older builds installed before the
+/// staging namespace moved out of the `.tmp-*` space final notes
+/// can occupy. Recognised only so upgrades can retire them.
+const LEGACY_STAGING_PATTERNS: [&str; 2] =
+    [".chaos/knowledge/.tmp-*", "**/.chaos/knowledge/.tmp-*"];
 /// The block older builds appended, migrated in place when found.
 const LEGACY_GIT_EXCLUDE_HEADER: &str = "# Chaos Control project identity (local unless shared)";
 
@@ -475,57 +482,61 @@ fn migrated_legacy_block(text: &str) -> Option<String> {
     Some(migrated)
 }
 
-/// Brings an installed core scheme up to date: removes exact
-/// app-managed legacy blocks wherever they occur (above the
-/// scheme they exclude the `.chaos/` directory itself, which no
-/// child exception can undo; below it they win as the last match)
-/// and appends any missing scheme patterns (the staging-file
-/// exclusions older installs lack) at the end, after the
-/// exceptions they must follow. Standalone broad rules the
-/// operator wrote themselves are left alone, as everywhere here.
-/// `None` when the file is already current.
+/// Brings an installed core scheme up to date, canonically:
+/// removes exact app-managed legacy blocks wherever they occur
+/// (above the scheme they exclude the `.chaos/` directory
+/// itself, which no child exception can undo; below it they win
+/// as the last match), drops every staging-exclusion line —
+/// current or superseded namespace — wherever it sits, and
+/// inserts the current staging patterns immediately after the
+/// contiguous core block, after the exceptions they must
+/// follow. Rules outside the managed block are preserved.
+/// `None` when the file is already canonical.
 fn scheme_upgrade(text: &str) -> Option<String> {
-    if !has_core_scheme(text) {
-        return None;
-    }
     let lines: Vec<&str> = text.lines().collect();
-    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
-    let mut removed_legacy = false;
+    core_block_pos(&lines)?;
+    let staging_lines: Vec<&str> = GIT_EXCLUDE_PATTERNS[GIT_EXCLUDE_CORE_PATTERNS..].to_vec();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len() + staging_lines.len());
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].trim() == LEGACY_GIT_EXCLUDE_HEADER
+        let trimmed = lines[i].trim();
+        if trimmed == LEGACY_GIT_EXCLUDE_HEADER
             && lines.get(i + 1).is_some_and(|l| l.trim() == ".chaos/")
         {
-            removed_legacy = true;
             i += 2;
+        } else if LEGACY_STAGING_PATTERNS.contains(&trimmed) || staging_lines.contains(&trimmed) {
+            i += 1;
         } else {
             kept.push(lines[i]);
             i += 1;
         }
     }
-    let missing: Vec<&str> = GIT_EXCLUDE_PATTERNS
-        .iter()
-        .copied()
-        .filter(|p| !kept.iter().any(|l| l.trim() == *p))
-        .collect();
-    if !removed_legacy && missing.is_empty() {
-        return None;
+    let core_pos = core_block_pos(&kept)?;
+    for (offset, pattern) in staging_lines.iter().enumerate() {
+        kept.insert(core_pos + GIT_EXCLUDE_CORE_PATTERNS + offset, pattern);
     }
-    kept.extend(missing);
     let mut upgraded = kept.join("\n");
     if text.ends_with('\n') || !text.is_empty() {
         upgraded.push('\n');
     }
-    Some(upgraded)
+    let normalized = if text.ends_with('\n') || text.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}\n")
+    };
+    (upgraded != normalized).then_some(upgraded)
 }
 
-/// Whether an exclude file carries the core shared-knowledge
-/// scheme (hide local state, except knowledge).
-fn has_core_scheme(text: &str) -> bool {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    GIT_EXCLUDE_PATTERNS[..GIT_EXCLUDE_CORE_PATTERNS]
-        .iter()
-        .all(|p| lines.contains(p))
+/// The position of the contiguous, in-order core scheme block
+/// (hide patterns then knowledge exceptions) in `lines`, if the
+/// file carries one. Presence alone is not enough: git applies
+/// the last matching pattern, so scattered rules in the wrong
+/// order do not form the scheme.
+fn core_block_pos(lines: &[&str]) -> Option<usize> {
+    let core = &GIT_EXCLUDE_PATTERNS[..GIT_EXCLUDE_CORE_PATTERNS];
+    lines
+        .windows(core.len())
+        .position(|w| w.iter().map(|l| l.trim()).eq(core.iter().copied()))
 }
 
 /// Rewrites `path` by temp file in the same directory plus rename,
@@ -623,12 +634,35 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
     exclude_from_git_inner(folder)
 }
 
+/// The file setup should actually rewrite: the exclude file
+/// itself, or its target when the operator has symlinked it to a
+/// shared file (the link stays intact either way). A dangling or
+/// unresolvable link is reported rather than replaced.
+fn exclude_target(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "info/exclude is a symlink whose target cannot be resolved ({e}); \
+                         install the Chaos Control exclude rules at its target by hand"
+                ),
+            )
+        }),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
 fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
     let Some(git) = git_common_dir(folder) else {
         return Ok(false);
     };
     let info = git.join("info");
     let path = info.join("exclude");
+    // A symlinked exclude file is the operator's own arrangement:
+    // update its target atomically and leave the link itself
+    // intact, rather than replacing the link with a regular file.
+    let path = exclude_target(&path)?;
     // The rewrite cases re-read and recompute if the file changed
     // under them (see `atomic_rewrite`'s expected-contents check),
     // so an operator's concurrent save is merged into the
@@ -639,7 +673,7 @@ fn exclude_from_git_inner(folder: &Path) -> std::io::Result<bool> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
         };
-        if has_core_scheme(&existing) {
+        if core_block_pos(&existing.lines().collect::<Vec<_>>()).is_some() {
             // Already migrated — unless the install needs its
             // upgrade: an exact legacy block (from any position,
             // e.g. appended by a rollback build) or scheme
@@ -1015,7 +1049,7 @@ mod tests {
         assert!(text.contains(
             ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
              !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n\
-             .chaos/knowledge/.tmp-*\n**/.chaos/knowledge/.tmp-*\n"
+             .chaos/knowledge/.staging-*.tmp\n**/.chaos/knowledge/.staging-*.tmp\n"
         ));
         assert!(text.starts_with("# git ls-files --others\n*.log\n"));
         assert_eq!(
@@ -1061,7 +1095,7 @@ mod tests {
         assert!(text.contains(
             ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
              !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n\
-             .chaos/knowledge/.tmp-*\n**/.chaos/knowledge/.tmp-*\n"
+             .chaos/knowledge/.staging-*.tmp\n**/.chaos/knowledge/.staging-*.tmp\n"
         ));
         assert!(text.ends_with("build/\n"));
         assert!(!text.lines().any(|l| l.trim() == ".chaos/"));
@@ -1194,11 +1228,66 @@ mod tests {
             "idempotent after upgrade"
         );
         let text = std::fs::read_to_string(&path).unwrap();
-        // Appended after the exceptions, so staging files lose.
+        // Inserted right after the core block, so staging files lose.
         let exceptions = text.rfind("!**/.chaos/knowledge/**").unwrap();
-        let staging = text.rfind("**/.chaos/knowledge/.tmp-*").unwrap();
+        let staging = text.rfind("**/.chaos/knowledge/.staging-*.tmp").unwrap();
         assert!(staging > exceptions, "{text}");
-        assert!(text.contains(".chaos/knowledge/.tmp-*\n"), "{text}");
+        assert!(text.contains(".chaos/knowledge/.staging-*.tmp\n"), "{text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn staging_exclusions_above_the_core_block_are_moved_after_it() {
+        // Git applies the last matching pattern: staging rules
+        // sitting above the knowledge exceptions lose to them.
+        // The upgrade recognises the core block in order and
+        // re-inserts staging exclusions immediately after it.
+        let repo = temp("exclude-staging-order");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        let path = repo.join(".git/info/exclude");
+        let scheme = std::fs::read_to_string(&path).unwrap();
+        let staging: Vec<&str> = scheme.lines().filter(|l| l.contains(".staging-")).collect();
+        let rest: Vec<&str> = scheme
+            .lines()
+            .filter(|l| !l.contains(".staging-"))
+            .collect();
+        let mut shuffled = staging;
+        shuffled.extend(rest);
+        std::fs::write(&path, format!("{}\n", shuffled.join("\n"))).unwrap();
+        assert!(exclude_from_git(&repo).unwrap(), "the reorder lands");
+        assert!(
+            !exclude_from_git(&repo).unwrap(),
+            "idempotent once canonical"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let exceptions = text.rfind("!**/.chaos/knowledge/**").unwrap();
+        let staging_pos = text.rfind("**/.chaos/knowledge/.staging-*.tmp").unwrap();
+        assert!(staging_pos > exceptions, "{text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_exclude_file_keeps_its_link_and_updates_the_target() {
+        let repo = temp("exclude-symlink");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let target = repo.join("shared-exclude");
+        std::fs::write(&target, "*.log\n").unwrap();
+        let link = repo.join(".git/info/exclude");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(exclude_from_git(&repo).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the operator's symlink is not replaced"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.starts_with("*.log\n"), "{text}");
+        assert!(text.contains("!.chaos/knowledge/**"), "{text}");
+        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
