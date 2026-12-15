@@ -2637,8 +2637,9 @@ impl Core {
                         .map_err(|e| e.to_string())?;
                     let head = e.store().head_seq(channel).map_err(|e| e.to_string())?;
                     // STRM-674: this instruction is a context refresh;
-                    // name any filed project knowledge in it, so the
-                    // agent checks the notes without being re-told.
+                    // point at any filed project knowledge in it, so
+                    // the agent checks the notes without being
+                    // re-told. The hint names no topics (peer text).
                     // A knowledge hiccup never blocks the refresh.
                     let knowledge_hint = (|| -> Option<String> {
                         let root = e.store().project(&project).ok().flatten()?.root_path?;

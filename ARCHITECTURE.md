@@ -221,9 +221,17 @@ Permissions are enforced in core, not by where files sit:
 to the common git dir) as `**/.chaos/*` (any depth, so projects launched from
 a subfolder are covered) — except `.chaos/knowledge/`, which is
 excepted (there and in this repo's `.gitignore`) so shared project knowledge
-shows in `git status` and travels with the repo. A shared UUID is shared
-identity, not a shared chat: each install keeps its own database until a sync
-layer exists; knowledge notes are the shared files, carried by git itself.
+shows in `git status` and travels with the repo. That guarantee covers the
+app-managed rules: if the exclude file already carries a broad `.chaos` rule
+of the operator's own, it is preserved and no knowledge exception is added,
+so root notes can stay hidden from `git status` and a subfolder project's
+`.chaos/project.toml` can show as untracked — with custom rules (or after a
+downgrade / mixed-version open), check `git status` for both the notes and
+the local state before committing. (The app does remove its own legacy broad
+block again if an older build appended it after the scheme.) A shared UUID
+is shared identity, not a shared chat: each install keeps its own database
+until a sync layer exists; knowledge notes are the shared files, carried by
+git itself.
 
 Not built yet: the "Share project identity" action (committing
 `project.toml` on purpose), sync, and a permission editor.

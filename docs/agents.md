@@ -392,20 +392,38 @@ down, the next finds without the human repeating it.
   knowledge directories/notes instead of following them, and one
   unreadable or non-UTF-8 hand-placed note is skipped by listings
   (it can still be repaired or deleted by topic) rather than
-  blocking the rest.
+  blocking the rest. Listing topics round-trip: when files
+  would collide (`guide.md` beside `guide.MD`, or beside
+  `guide.md.md`), the listing uses full file names, and a
+  request naming several notes at once is an explicit
+  ambiguous error rather than a silent pick. Listings read only
+  a bounded prefix of each note for its title, and a note whose
+  file name is not valid UTF-8 gets no (lossy) topic at all.
 - **Seen again.** `chat_context` carries `knowledge` (dir, the
   index, topics with titles) whenever the project has a folder on
   this machine; a fresh session's orientation and the "Stop and
-  check chat" refresh instruction name the filed topics (topics
-  only — peer-supplied titles stay out of session guidance) when
-  any exist. With no folder, context answers `knowledge: null`
-  rather than inventing notes.
+  check chat" refresh instruction say that notes exist and how
+  to list them, without naming topics or titles — both are
+  peer-supplied text, and session guidance stays fixed text
+  (topics and titles remain available as data in
+  `chat_context`/`chat_knowledge`). With no folder, context
+  answers `knowledge: null` rather than inventing notes.
 - **Shared in git.** Notes are committed with the repo: the rest
   of `.chaos/` (identity, worktrees) stays local, but
   `.chaos/knowledge/` is excepted from that exclusion (in the
   app's `info/exclude` scheme and this repo's `.gitignore`, at any
   depth so subfolder projects are covered), so notes show in
-  `git status` and travel with clones. Recommended
+  `git status` and travel with clones. That guarantee covers the
+  app-managed rules: when an existing exclude file contains a
+  broad `.chaos` rule of the operator's own, the app preserves
+  it and does not add the knowledge exception, so root notes
+  can stay hidden while a subfolder project's
+  `.chaos/project.toml` may appear as untracked. With custom
+  rules — or after a downgrade/mixed-version open — check
+  `git status` for both the notes and the local state before
+  committing. (The app does remove its own legacy broad block
+  again if an older build appended it after the scheme.)
+  Recommended
   note shape: `# Title`, then Context / Facts / Decisions /
   Sources as needed. Module: `crates/core/src/knowledge.rs`;
   tests: `tests/knowledge.rs`.

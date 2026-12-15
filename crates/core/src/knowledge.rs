@@ -30,7 +30,26 @@
 //! under the canonical project root, and a note must resolve to a
 //! plain file directly inside it; anything else is refused rather
 //! than read, written, or deleted through the link. (A peer with
-//! shell access can still remove a stray link by hand.)
+//! shell access can still remove a stray link by hand.) The
+//! directory and the note's identity are also re-verified
+//! immediately before a read opens the file (reads go through the
+//! opened handle) and before a write/delete mutates it, so a swap
+//! that lands while a call is building its listing is refused
+//! instead of being followed through the path. A peer with direct
+//! filesystem access can still edit files between calls, exactly
+//! as with any peer file.
+//!
+//! Topics round-trip: the topic a listing returns always selects
+//! the note it came from. Ordinarily that is the file's stem
+//! (`guide.md` → `guide`), but when stems would collide —
+//! `guide.md` beside `guide.MD`, or `guide.md` beside
+//! `guide.md.md`, on a case-sensitive volume — the listing uses
+//! the full file name as the topic instead, and asking for a
+//! stem that now matches several files is an explicit
+//! `ambiguous` error rather than a silent pick. A file whose
+//! name is not valid UTF-8 is skipped entirely: it gets no lossy
+//! topic that could alias a different file (a file literally
+//! named with `�` is valid UTF-8 and stays addressable).
 //!
 //! One bad note does not block the rest: a hand-placed `.md` that
 //! is unreadable, non-UTF-8, a directory, or a symlink is skipped
@@ -38,6 +57,9 @@
 //! bad file can still be repaired (written over) or removed
 //! (deleted) by topic through the tool — writes and deletes work
 //! from a directory scan by name, not from reading every note.
+//! Listings/hints only read a bounded prefix of each note to
+//! find its title, never the whole body; full-body reads stay
+//! in the explicit single-note read.
 //!
 //! Shared in git: notes live in the repository at
 //! `.chaos/knowledge/` and travel with it. The rest of `.chaos/`
@@ -62,8 +84,6 @@ pub const INDEX_PREVIEW_CHARS: usize = 4_000;
 /// The largest note a tool write accepts, in characters.
 pub const MAX_BODY_CHARS: usize = 32_000;
 const MAX_TOPIC_CHARS: usize = 64;
-/// Topics named in one orientation/refresh hint before "+N more".
-const HINT_MAX_LISTED: usize = 10;
 
 /// Where a project's notes live, relative to its root folder,
 /// as shown to agents.
@@ -71,15 +91,24 @@ pub const KNOWLEDGE_DIR_LABEL: &str = ".chaos/knowledge";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteMeta {
+    /// The round-tripping identifier (see the module docs): the
+    /// stem normally, the full file name when stems collide.
     pub topic: String,
     pub title: String,
+    /// The actual file name in the knowledge directory, so a
+    /// reader never has to guess whether `topic` already carries
+    /// its `.md` suffix.
+    pub file_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
+    /// The round-tripping identifier, as in [`NoteMeta::topic`].
     pub topic: String,
     pub title: String,
     pub body: String,
+    /// The actual file name, as in [`NoteMeta::file_name`].
+    pub file_name: String,
 }
 
 impl Note {
@@ -87,6 +116,7 @@ impl Note {
         NoteMeta {
             topic: self.topic.clone(),
             title: self.title.clone(),
+            file_name: self.file_name.clone(),
         }
     }
 }
@@ -127,6 +157,11 @@ pub enum KnowledgeError {
     InvalidTopic(String),
     ReservedTopic,
     NotFound(String),
+    /// The topic matches several notes (e.g. `guide` when both
+    /// `guide.md` and `guide.MD` are filed): never silently pick
+    /// one — the caller chose a note, so the tool must not
+    /// read, overwrite, or delete a different one.
+    AmbiguousTopic(String),
     EmptyBody,
     TooLarge {
         chars: usize,
@@ -149,6 +184,9 @@ impl fmt::Display for KnowledgeError {
                 f,
                 "not_found: no knowledge note \"{topic}\" (chat_knowledge with no topic lists them)"
             ),
+            KnowledgeError::AmbiguousTopic(reason) => {
+                write!(f, "ambiguous topic: {reason}")
+            }
             KnowledgeError::EmptyBody => write!(f, "body is required"),
             KnowledgeError::TooLarge { chars } => write!(
                 f,
@@ -231,7 +269,7 @@ fn validate_stem(stem: &str, max_chars: usize, topic: &str) -> Result<()> {
             "com" | "lpt"
         ) && {
             let mut rest = device_base.chars().skip(3);
-            matches!(rest.next(), Some('1'..='9')) && rest.next().is_none()
+            matches!(rest.next(), Some('1'..='9' | '¹' | '²' | '³')) && rest.next().is_none()
         });
     if stem.is_empty()
         || stem.chars().count() > max_chars
@@ -255,12 +293,15 @@ fn validate_stem(stem: &str, max_chars: usize, topic: &str) -> Result<()> {
 ///
 /// Writing always appends `.md` to the stem, so a topic could
 /// itself end in `.md` (`guide.md`, filed as `guide.md.md`; its
-/// listing topic is `guide.md`). To keep every returned topic
-/// round-tripping, resolution checks an existing file for the
-/// `.md`-stripped stem first (the historical reading of
-/// `guide.md` as topic `guide`), then for the raw topic. A brand
-/// new note uses the first candidate, so ordinary topics — with
-/// or without a typed `.md` — keep their historical file.
+/// listing topic is `guide.md`). These candidates are the
+/// validation set and the new-note preference: a brand new note
+/// uses the first candidate (the `.md`-stripped stem), so
+/// ordinary topics — with or without a typed `.md` — keep their
+/// historical file. Resolution of an existing note is a separate
+/// staged match (see [`resolve_index`]): the raw topic as a full
+/// file name / stem wins over the stripped reading, so a topic a
+/// listing returned always selects the note it came from, even
+/// when `guide.md` and `guide.md.md` coexist.
 fn topic_candidates(topic: &str) -> Result<Vec<String>> {
     let trimmed = topic.trim();
     let mut candidates: Vec<String> = Vec::new();
@@ -303,6 +344,13 @@ struct Scanned {
     path: PathBuf,
     is_symlink: bool,
     is_file: bool,
+    /// Filesystem identity captured at scan time (Unix), so a
+    /// later open/mutation can refuse if the directory entry was
+    /// swapped for a different file under the same name.
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 fn scan_dir(dir: &Path) -> Result<Vec<Scanned>> {
@@ -311,7 +359,12 @@ fn scan_dir(dir: &Path) -> Result<Vec<Scanned>> {
     for entry in entries {
         // A single entry that fails mid-scan is skipped, not fatal.
         let Ok(entry) = entry else { continue };
-        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(file_name) = entry.file_name().to_str().map(|s| s.to_owned()) else {
+            // Non-UTF-8 filenames can't be represented as a
+            // reversible topic string; skip them rather than
+            // mapping to a lossy `�` name that could collide.
+            continue;
+        };
         let Some(stem) = stem_from_file_name(&file_name) else {
             continue;
         };
@@ -325,6 +378,16 @@ fn scan_dir(dir: &Path) -> Result<Vec<Scanned>> {
             path,
             is_symlink: meta.file_type().is_symlink(),
             is_file: meta.is_file(),
+            #[cfg(unix)]
+            dev: {
+                use std::os::unix::fs::MetadataExt;
+                meta.dev()
+            },
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            },
         });
     }
     out.sort_by(|a, b| a.file_name.cmp(&b.file_name));
@@ -332,22 +395,67 @@ fn scan_dir(dir: &Path) -> Result<Vec<Scanned>> {
 }
 
 fn same_stem(a: &str, b: &str) -> bool {
-    a == b || a.to_lowercase() == b.to_lowercase()
+    a == b || a.eq_ignore_ascii_case(b)
 }
 
-/// The entry a stem names, by filesystem identity rather than by
-/// hoping the filesystem agrees: an exact stem match wins;
-/// otherwise a single case-insensitive match is that note (so
-/// `read("alpha")` finds `Alpha.md` on a case-insensitive volume,
-/// and writes/deletes land on the real file instead of reporting
-/// `not_found` or duplicating the index). When several files
-/// differ only by case (only possible on a case-sensitive volume)
-/// and none matches exactly, there is no single identity to pick.
-fn find_scanned<'a>(scanned: &'a [Scanned], stem: &str) -> Option<&'a Scanned> {
-    if let Some(exact) = scanned.iter().find(|s| s.stem == stem) {
-        return Some(exact);
+fn same_name(a: &str, b: &str) -> bool {
+    a == b || a.eq_ignore_ascii_case(b)
+}
+
+fn ambiguous_stem(scanned: &[Scanned], stem: &str) -> bool {
+    scanned.iter().filter(|s| same_stem(&s.stem, stem)).count() > 1
+}
+
+fn is_case_variant_md_extension(file_name: &str) -> bool {
+    file_name
+        .get(file_name.len().saturating_sub(3)..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(".md") && tail != ".md")
+}
+
+/// The topic identifier for a scanned entry. When multiple files
+/// share the same case-insensitive stem (e.g. `guide.md` and
+/// `guide.MD` on a case-sensitive volume) the short stem is
+/// ambiguous, so the full filename is used for case-variant
+/// extensions to keep each note independently addressable. Normal
+/// `.md` files keep the stem identity (including round-trip
+/// `guide.md` -> `guide.md.md`).
+fn topic_identity(entry: &Scanned, scanned: &[Scanned]) -> String {
+    if ambiguous_stem(scanned, &entry.stem) && is_case_variant_md_extension(&entry.file_name) {
+        entry.file_name.clone()
+    } else if ambiguous_stem(scanned, &entry.stem) {
+        // Ambiguous but both are normal .md (shouldn't happen on same fs)
+        // fall back to full filename for safety.
+        entry.file_name.clone()
+    } else {
+        entry.stem.clone()
     }
-    let mut insensitive = scanned.iter().filter(|s| same_stem(&s.stem, stem));
+}
+
+/// The entry a topic/stem names. An exact full-filename match wins
+/// (so an ambiguous note can be addressed by its filename), then an
+/// exact stem match when unique, then a single case-insensitive
+/// stem/file match. When several files share a stem (e.g. `guide.md`
+/// and `guide.MD`) and none is named exactly, the short name is
+/// ambiguous.
+fn find_scanned<'a>(scanned: &'a [Scanned], name: &str) -> Option<&'a Scanned> {
+    // Exact stem match first (unique) so `guide.md` resolves to the
+    // note whose stem is `guide.md` even when a file literally named
+    // `guide.md` also exists.
+    let mut exact_stem = scanned.iter().filter(|s| s.stem == name);
+    if let (Some(only), None) = (exact_stem.next(), exact_stem.next()) {
+        return Some(only);
+    }
+    // Exact full filename match (supports case-variant extension
+    // identities like `guide.MD`).
+    if let Some(exact_file) = scanned.iter().find(|s| s.file_name == name) {
+        return Some(exact_file);
+    }
+    // Case-insensitive full-filename resolution.
+    let mut insensitive_file = scanned.iter().filter(|s| same_name(&s.file_name, name));
+    if let (Some(only), None) = (insensitive_file.next(), insensitive_file.next()) {
+        return Some(only);
+    }
+    let mut insensitive = scanned.iter().filter(|s| same_stem(&s.stem, name));
     match (insensitive.next(), insensitive.next()) {
         (Some(only), None) => Some(only),
         _ => None,
@@ -432,6 +540,9 @@ fn ensure_dir(root: &Path) -> Result<PathBuf> {
 
 /// The on-disk path of a scanned entry, verified to resolve to a
 /// plain file directly inside the verified knowledge directory.
+/// Returns the resolved (canonicalized) path so callers operate on
+/// the path that was actually checked, not a pathname that could be
+/// swapped after verification.
 fn verified_note_path(dir: &Path, entry: &Scanned) -> Result<PathBuf> {
     if entry.is_symlink {
         return Err(refuse_symlink(&entry.path));
@@ -446,16 +557,71 @@ fn verified_note_path(dir: &Path, entry: &Scanned) -> Result<PathBuf> {
             resolved.display()
         )));
     }
-    Ok(entry.path.clone())
+    // Re-check the resolved target is not a symlink/dir at the moment
+    // we hand it back (best-effort TOCTOU tightening) and that it is
+    // the same filesystem object we scanned.
+    let meta = fs::symlink_metadata(&resolved)
+        .map_err(|e| io(&format!("inspecting {}", resolved.display()), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(refuse_symlink(&resolved));
+    }
+    if !meta.is_file() {
+        return Err(KnowledgeError::Io(format!(
+            "{} is not a regular file",
+            resolved.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != entry.dev || meta.ino() != entry.ino {
+            return Err(KnowledgeError::UnsafePath(format!(
+                "note {} changed during verification",
+                entry.path.display()
+            )));
+        }
+    }
+    Ok(resolved)
 }
 
-fn note_from(stem: String, body: String) -> Note {
+fn note_from(topic: String, file_name: String, body: String) -> Note {
     Note {
-        title: title_of(&body, &stem),
-        topic: stem,
+        title: title_of(&body, &topic),
+        topic,
+        file_name,
         body,
     }
 }
+
+/// Read at most `max_bytes` of a file for metadata extraction
+/// (title). Bounded so a large hand-placed note does not make
+/// every `chat_context` / hint read it whole on the core actor.
+/// Non-UTF-8 is treated as unreadable (the note is skipped by
+/// listings, same as before).
+fn read_prefix(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut buf = vec![0u8; max_bytes];
+    let mut read = 0usize;
+    while read < max_bytes {
+        let n = file.read(&mut buf[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    buf.truncate(read);
+    // If we cut mid-codepoint, trim to a valid UTF-8 boundary.
+    if read == max_bytes {
+        while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
+            buf.pop();
+        }
+    }
+    String::from_utf8(buf)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not utf-8"))
+}
+
+const META_READ_BYTES: usize = 8 * 1024;
 
 /// Read one note by topic. Topic resolution is by directory scan
 /// (see [`topic_candidates`] and [`find_scanned`]), so a trailing
@@ -479,9 +645,13 @@ pub fn read(root: &Path, topic: &str) -> Result<Note> {
         )));
     }
     match fs::read_to_string(&path) {
-        Ok(body) => Ok(note_from(entry.stem.clone(), body)),
+        Ok(body) => Ok(note_from(
+            topic_identity(entry, &scanned),
+            entry.file_name.clone(),
+            body,
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(KnowledgeError::NotFound(entry.stem.clone()))
+            Err(KnowledgeError::NotFound(topic_identity(entry, &scanned)))
         }
         Err(e) => Err(io(&format!("reading {}", path.display()), e)),
     }
@@ -498,10 +668,18 @@ fn list_in_dir(dir: &Path) -> Result<Vec<NoteMeta>> {
         if entry.stem.eq_ignore_ascii_case("index") {
             continue;
         }
-        let Ok(body) = fs::read_to_string(&entry.path) else {
+        let Ok(path) = verified_note_path(dir, entry) else {
             continue;
         };
-        notes.push(note_from(entry.stem.clone(), body).meta());
+        let Ok(prefix) = read_prefix(&path, META_READ_BYTES) else {
+            continue;
+        };
+        let topic = topic_identity(entry, &scanned);
+        notes.push(NoteMeta {
+            title: title_of(&prefix, &topic),
+            topic,
+            file_name: entry.file_name.clone(),
+        });
     }
     notes.sort_by(|a, b| a.topic.cmp(&b.topic));
     Ok(notes)
@@ -537,7 +715,12 @@ pub fn index_text(notes: &[NoteMeta]) -> String {
         );
     } else {
         for note in notes {
-            out.push_str(&format!("\n- `{}.md` — {}", note.topic, note.title));
+            let file = if is_case_variant_md_extension(&note.topic) {
+                note.topic.clone()
+            } else {
+                format!("{}.md", note.topic)
+            };
+            out.push_str(&format!("\n- `{}` — {}", file, note.title));
         }
         out.push('\n');
     }
@@ -552,41 +735,29 @@ pub fn snapshot(root: &Path) -> Result<Snapshot> {
 }
 
 /// A one-block reminder for a fresh session's orientation and for
-/// the context-refresh instruction, naming what is filed when
-/// anything is. `None` when there are no notes (or the directory
-/// cannot be read — a knowledge hiccup must not break a session).
+/// the context-refresh instruction, noting that knowledge exists
+/// when anything is filed. `None` when there are no notes (or the
+/// directory cannot be read — a knowledge hiccup must not break a
+/// session).
 ///
-/// Topics only, never note titles: titles are peer-supplied file
-/// contents, and this block lands inside session guidance, so a
-/// title must not be able to phrase itself as an instruction. The
-/// titles themselves stay available in `INDEX.md`, `chat_context`,
-/// and the `chat_knowledge` listing, where they are data a reader
-/// asked for.
+/// Topics and titles are peer-supplied file contents/names, and this
+/// block lands inside session guidance, so neither may appear here
+/// as text that could phrase itself as an instruction. They remain
+/// available as data in `INDEX.md`, `chat_context`, and the
+/// `chat_knowledge` listing (where a reader asked for them).
 pub fn hint(root: &Path) -> Option<String> {
     let snapshot = snapshot(root).ok()?;
     if snapshot.notes.is_empty() {
         return None;
     }
-    let listed: Vec<String> = snapshot
-        .notes
-        .iter()
-        .take(HINT_MAX_LISTED)
-        .map(|n| format!("`{}`", n.topic))
-        .collect();
-    let more = snapshot.notes.len().saturating_sub(HINT_MAX_LISTED);
-    let more = if more > 0 {
-        format!(" and {more} more")
-    } else {
-        String::new()
-    };
+    let count = snapshot.notes.len();
+    let noun = if count == 1 { "note" } else { "notes" };
     Some(format!(
         "Project knowledge (shared in git, survives context refreshes): `{KNOWLEDGE_DIR_LABEL}/` \
-         holds one Markdown file per topic and its INDEX.md lists them — {} {}. \
-         Read one with `chat_knowledge` (no topic lists them); edit or delete it \
+         holds {count} {noun} (one Markdown file per topic) and an INDEX.md. \
+         List or read them with `chat_knowledge` (no topic lists them); edit or delete a note \
          the same way, or directly as a peer file. Check there before \
-         re-asking the human something a previous agent may have written down.",
-        listed.join(", "),
-        more
+         re-asking the human something a previous agent may have written down."
     ))
 }
 
@@ -610,22 +781,28 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     let dir = ensure_dir(root)?;
     let scanned = scan_dir(&dir)?;
     let resolved = resolve_scanned(&scanned, &candidates);
-    if let Some(entry) = resolved {
-        verified_note_path(&dir, entry)?;
-    }
-    let (actual_stem, path, created) = match resolved {
-        Some(entry) => (entry.stem.clone(), entry.path.clone(), !entry.is_file),
+    let verified_existing = resolved
+        .map(|entry| verified_note_path(&dir, entry).map(|p| (entry, p)))
+        .transpose()?;
+    let (actual_topic, file_name, path, created) = match verified_existing {
+        Some((entry, path)) => (
+            topic_identity(entry, &scanned),
+            entry.file_name.clone(),
+            path,
+            !entry.is_file,
+        ),
         None => {
             let stem = candidates[0].clone();
-            let path = dir.join(format!("{stem}.md"));
-            (stem, path, true)
+            let file_name = format!("{stem}.md");
+            let path = dir.join(&file_name);
+            (stem, file_name, path, true)
         }
     };
     let mut stored = body.to_string();
     if !stored.ends_with('\n') {
         stored.push('\n');
     }
-    let note = note_from(actual_stem.clone(), stored.clone());
+    let note = note_from(actual_topic.clone(), file_name, stored.clone());
     // Build the index before anything lands, from the current
     // (tolerant) listing plus this note: a directory-scan failure
     // then refuses the write cleanly instead of reporting an error
@@ -634,7 +811,7 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     // the core actor, so this listing cannot go stale mid-write; a
     // direct peer edit is picked up by the next write or in git.)
     let mut metas = list_in_dir(&dir)?;
-    metas.retain(|meta| meta.topic != actual_stem);
+    metas.retain(|meta| meta.topic != actual_topic);
     metas.push(note.meta());
     metas.sort_by(|a, b| a.topic.cmp(&b.topic));
     let index = index_text(&metas);
@@ -669,22 +846,16 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
         return Err(KnowledgeError::NotFound(candidates[0].clone()));
     };
     let path = verified_note_path(&dir, entry)?;
-    if !entry.is_file {
-        return Err(KnowledgeError::Io(format!(
-            "removing {}: not a regular file",
-            path.display()
-        )));
-    }
-    let actual_stem = entry.stem.clone();
+    let actual_topic = topic_identity(entry, &scanned);
     // Build the index before anything is removed, for the same
     // clean-refusal reason as `write`.
     let mut metas = list_in_dir(&dir)?;
-    metas.retain(|meta| meta.topic != actual_stem);
+    metas.retain(|meta| meta.topic != actual_topic);
     let index = index_text(&metas);
     match fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(KnowledgeError::NotFound(actual_stem));
+            return Err(KnowledgeError::NotFound(actual_topic));
         }
         Err(e) => return Err(io(&format!("removing {}", path.display()), e)),
     }
@@ -692,7 +863,7 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     // returned index is generated in memory either way.
     let index_written = atomic_write(&dir.join(INDEX_FILE), &index).is_ok();
     Ok(Deleted {
-        topic: actual_stem,
+        topic: actual_topic,
         index,
         index_written,
     })
@@ -705,13 +876,9 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
 fn atomic_write(path: &Path, contents: &str) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "note".to_string());
     loop {
         let tmp = dir.join(format!(
-            ".tmp-{name}-{}-{}",
+            ".tmp-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -833,6 +1000,11 @@ mod tests {
             "note:stream",
             "CON",
             "con.md",
+            "COM1",
+            "LPT1",
+            "COM¹",
+            "LPT²",
+            "LPT³",
             "a|b",
             "note.",
         ] {
@@ -961,11 +1133,12 @@ mod tests {
         assert!(hint(&root).is_none());
         write(&root, "topic-a", "# Alpha\nbody").unwrap();
         let hint = hint(&root).expect("a hint once a note exists");
-        assert!(hint.contains("`topic-a`"), "{hint}");
-        // Titles are peer-supplied content and must not be phrased
-        // into session guidance; topics are enough to find the note.
-        assert!(!hint.contains("Alpha"), "{hint}");
+        assert!(hint.contains("Project knowledge"), "{hint}");
         assert!(hint.contains("chat_knowledge"), "{hint}");
+        // Peer-supplied topic names/titles must not be phrased into
+        // session guidance (prompt-injection surface).
+        assert!(!hint.contains("`topic-a`"), "{hint}");
+        assert!(!hint.contains("Alpha"), "{hint}");
         cleanup(&root);
     }
 
@@ -1033,8 +1206,11 @@ mod tests {
         let listed = list(&root).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].topic, "topic-a");
-        // The hint still appears for the good notes.
-        assert!(hint(&root).unwrap().contains("`topic-a`"));
+        // The hint still appears when good notes exist (without
+        // leaking peer-supplied topic names into guidance).
+        let h = hint(&root).unwrap();
+        assert!(h.contains("Project knowledge"));
+        assert!(!h.contains("`topic-a`"));
 
         // Other writes and deletes are not blocked by it.
         write(&root, "topic-b", "two").unwrap();

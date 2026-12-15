@@ -311,18 +311,24 @@ async fn fresh_session_and_context_refresh_name_the_notes() {
     h.say("@bot based on our notes, what holds?").await;
     let first = h.wait_prompts("bot", 1).await.remove(0);
     assert!(first.contains("Project knowledge"), "prompt: {first}");
-    assert!(first.contains("strm-612-permissions"), "prompt: {first}");
+    assert!(first.contains("chat_knowledge"), "prompt: {first}");
+    // Peer-supplied topic names must not be injected into guidance.
+    assert!(
+        !first.contains("strm-612-permissions"),
+        "topic name should not leak into prompt: {first}"
+    );
 
-    // The literal context-refresh instruction names them too.
+    // The literal context-refresh instruction carries the same generic hint.
     h.core
         .stop_and_check_chat(bot.id, LifecycleScope::Global)
         .await
         .unwrap();
     let refresh = wait_prompt_containing(&h, "bot", "runtime instruction").await;
     assert!(refresh.contains("Project knowledge"), "prompt: {refresh}");
+    assert!(refresh.contains("chat_knowledge"), "prompt: {refresh}");
     assert!(
-        refresh.contains("strm-612-permissions"),
-        "prompt: {refresh}"
+        !refresh.contains("strm-612-permissions"),
+        "topic name should not leak into refresh prompt: {refresh}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
