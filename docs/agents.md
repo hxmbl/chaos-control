@@ -383,20 +383,29 @@ down, the next finds without the human repeating it.
   Tool calls run serially through the core actor in one live
   process; across clones and branches, ordinary git history and
   merges are the record and the conflict mechanism. Notes are
-  written atomically (temp file + rename) and `INDEX.md` is
-  regenerated on each write/delete, so readers never see a
-  half-written note.
+  written atomically (temp file + rename), so readers never see a
+  half-written note. `INDEX.md` regeneration is best-effort and
+  advisory: attempted on each write/delete, reported as
+  `index_written` in the tool result, and rebuilt by the next
+  successful write if it fails — the note itself still lands, and
+  the tool listing is authoritative. The tool refuses symlinked
+  knowledge directories/notes instead of following them, and one
+  unreadable or non-UTF-8 hand-placed note is skipped by listings
+  (it can still be repaired or deleted by topic) rather than
+  blocking the rest.
 - **Seen again.** `chat_context` carries `knowledge` (dir, the
   index, topics with titles) whenever the project has a folder on
   this machine; a fresh session's orientation and the "Stop and
-  check chat" refresh instruction name the filed topics when any
-  exist. With no folder, context answers `knowledge: null` rather
-  than inventing notes.
+  check chat" refresh instruction name the filed topics (topics
+  only — peer-supplied titles stay out of session guidance) when
+  any exist. With no folder, context answers `knowledge: null`
+  rather than inventing notes.
 - **Shared in git.** Notes are committed with the repo: the rest
   of `.chaos/` (identity, worktrees) stays local, but
   `.chaos/knowledge/` is excepted from that exclusion (in the
-  app's `info/exclude` scheme and this repo's `.gitignore`), so
-  notes show in `git status` and travel with clones. Recommended
+  app's `info/exclude` scheme and this repo's `.gitignore`, at any
+  depth so subfolder projects are covered), so notes show in
+  `git status` and travel with clones. Recommended
   note shape: `# Title`, then Context / Facts / Decisions /
   Sources as needed. Module: `crates/core/src/knowledge.rs`;
   tests: `tests/knowledge.rs`.

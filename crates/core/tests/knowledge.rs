@@ -76,6 +76,7 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     assert_eq!(written["ok"], json!(true));
     assert_eq!(written["created"], json!(true));
     assert_eq!(written["topic"], json!("deploy-freeze"));
+    assert_eq!(written["index_written"], json!(true));
     assert_eq!(written["title"], json!("Deploy freeze"));
     assert!(written["index"].as_str().unwrap().contains("deploy-freeze"));
     assert!(written["version"].is_null(), "no version gate: {written}");
@@ -180,6 +181,7 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
         .await
         .unwrap();
     assert_eq!(deleted["deleted"], json!(true));
+    assert_eq!(deleted["index_written"], json!(true));
     assert_eq!(deleted["topic"], json!("deploy-freeze"));
     assert!(!dir.join("deploy-freeze.md").exists());
     let index = std::fs::read_to_string(dir.join("INDEX.md")).unwrap();

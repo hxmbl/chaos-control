@@ -18,9 +18,9 @@ the short version agents find after a refresh; `docs/agents.md`
   it is denied/dismissed immediately, and a session that cannot dismiss it
   is retired (STRM-796, STRM-855).
 - ACP v1/v2: only `Read`/`Search`/`Think` tool kinds are auto-allowed
-  (allow-once, else the first option) — the predicate is kind-based and
-  does not check MCP origin. Everything else goes to the broker or is
-  cancelled fail-closed.
+  (allow-once, else allow-always, else the first option) — the
+  predicate is kind-based and does not check MCP origin. Everything
+  else goes to the broker or is cancelled fail-closed.
 - Chat MCP tools (`chat_*`) are deliberately not gated: one bearer token
   per agent×channel session, author taken from the token. Product decision
   (2026-11-20), not a gap.

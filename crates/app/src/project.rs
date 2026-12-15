@@ -414,10 +414,21 @@ pub fn git_common_dir(folder: &Path) -> Option<PathBuf> {
 
 /// The exclude block this build appends: local `.chaos/` state stays
 /// out of git, while `.chaos/knowledge/` is excepted so shared project
-/// knowledge shows in `git status` and travels with the repo.
+/// knowledge shows in `git status` and travels with the repo. The
+/// `**/` forms match `.chaos/` at any depth, not only at the repo
+/// root: a project launched from a subfolder keeps its whole local
+/// `.chaos/` (identity, worktrees) out of git too, exactly as the
+/// older anchored-or-bare `.chaos/` block did at every level.
 const GIT_EXCLUDE_HEADER: &str =
     "# Chaos Control local state (shared knowledge travels with the repo)";
-const GIT_EXCLUDE_PATTERNS: [&str; 3] = [".chaos/*", "!.chaos/knowledge/", "!.chaos/knowledge/**"];
+const GIT_EXCLUDE_PATTERNS: [&str; 6] = [
+    ".chaos/*",
+    "**/.chaos/*",
+    "!.chaos/knowledge/",
+    "!**/.chaos/knowledge/",
+    "!.chaos/knowledge/**",
+    "!**/.chaos/knowledge/**",
+];
 /// The block older builds appended, migrated in place when found.
 const LEGACY_GIT_EXCLUDE_HEADER: &str = "# Chaos Control project identity (local unless shared)";
 
@@ -432,6 +443,52 @@ fn excludes_chaos(text: &str) -> bool {
 fn has_shared_knowledge_scheme(text: &str) -> bool {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     GIT_EXCLUDE_PATTERNS.iter().all(|p| lines.contains(p))
+}
+
+/// Rewrites `path` by temp file in the same directory plus rename,
+/// preserving the file's permissions when it has any. The migration
+/// below replaces an operator's `info/exclude` wholesale (other
+/// entries included), so it must never truncate in place: a failed
+/// or interrupted `fs::write` would lose those entries too, while a
+/// rename either lands the whole new file or leaves the old one.
+fn atomic_rewrite(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
+    loop {
+        let tmp = dir.join(format!(
+            ".tmp-exclude-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Some(permissions) = &permissions {
+            let _ = std::fs::set_permissions(&tmp, permissions.clone());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return Ok(());
+    }
 }
 
 /// Excludes local `.chaos/` state from the repository's `info/exclude`
@@ -472,7 +529,7 @@ pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
         if existing.ends_with('\n') || !existing.is_empty() {
             migrated.push('\n');
         }
-        std::fs::write(&path, migrated)?;
+        atomic_rewrite(&path, &migrated)?;
         return Ok(true);
     }
     std::fs::create_dir_all(&info)?;
@@ -814,9 +871,11 @@ mod tests {
             "found from a subfolder too"
         );
         let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        // Local state excluded, shared knowledge excepted.
-        assert_eq!(text.matches(".chaos/").count(), 3);
-        assert!(text.contains(".chaos/*\n!.chaos/knowledge/\n!.chaos/knowledge/**\n"));
+        // Local state excluded at any depth, shared knowledge excepted.
+        assert!(text.contains(
+            ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
+             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n"
+        ));
         assert!(text.starts_with("# git ls-files --others\n*.log\n"));
         assert_eq!(
             std::fs::read_to_string(repo.join(".gitignore")).unwrap(),
@@ -858,9 +917,22 @@ mod tests {
         );
         let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert!(text.starts_with("*.log\n"));
-        assert!(text.contains(".chaos/*\n!.chaos/knowledge/\n!.chaos/knowledge/**\n"));
+        assert!(text.contains(
+            ".chaos/*\n**/.chaos/*\n!.chaos/knowledge/\n!**/.chaos/knowledge/\n\
+             !.chaos/knowledge/**\n!**/.chaos/knowledge/**\n"
+        ));
         assert!(text.ends_with("build/\n"));
         assert!(!text.lines().any(|l| l.trim() == ".chaos/"));
+        // The migration rewrote the file atomically: no temp left behind.
+        let leftovers: Vec<String> = std::fs::read_dir(repo.join(".git/info"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp-exclude-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 

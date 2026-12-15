@@ -218,7 +218,8 @@ Permissions are enforced in core, not by where files sit:
 
 **Git.** Local `.chaos/` state is appended once to the repository's
 `.git/info/exclude` (found by walking up; a worktree's `.git` file is followed
-to the common git dir) as `.chaos/*` — except `.chaos/knowledge/`, which is
+to the common git dir) as `**/.chaos/*` (any depth, so projects launched from
+a subfolder are covered) — except `.chaos/knowledge/`, which is
 excepted (there and in this repo's `.gitignore`) so shared project knowledge
 shows in `git status` and travels with the repo. A shared UUID is shared
 identity, not a shared chat: each install keeps its own database until a sync
