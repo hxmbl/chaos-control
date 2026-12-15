@@ -1079,6 +1079,16 @@ mod tests {
     #[test]
     fn legacy_broad_exclude_block_is_migrated_to_shared_knowledge() {
         let repo = temp("exclude-migrate");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "git init: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
         std::fs::create_dir_all(repo.join(".git/info")).unwrap();
         std::fs::write(
             repo.join(".git/info/exclude"),
@@ -1099,6 +1109,33 @@ mod tests {
         ));
         assert!(text.ends_with("build/\n"));
         assert!(!text.lines().any(|l| l.trim() == ".chaos/"));
+
+        // Check Git's interpretation of the rules, including parent
+        // directories and the later exclusion of temporary staging files.
+        for prefix in ["", "subproject/"] {
+            for (path, ignored) in [
+                (".chaos/project.toml", true),
+                (".chaos/worktrees/agent/work.md", true),
+                (".chaos/knowledge/INDEX.md", false),
+                (".chaos/knowledge/guide.md", false),
+                (".chaos/knowledge/.staging-note.tmp", true),
+            ] {
+                let path = format!("{prefix}{path}");
+                let result = std::process::Command::new("git")
+                    .current_dir(&repo)
+                    .args(["-c", "core.excludesFile=", "check-ignore", "--quiet", "--"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    result.status.code(),
+                    Some(if ignored { 0 } else { 1 }),
+                    "{path}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+        }
+
         // The migration rewrote the file atomically: no temp left behind.
         let leftovers: Vec<String> = std::fs::read_dir(repo.join(".git/info"))
             .unwrap()

@@ -1726,6 +1726,23 @@ mod tests {
     }
 
     #[test]
+    fn body_limit_counts_characters_and_a_rejected_overwrite_keeps_the_note() {
+        let root = temp_root("body-boundary");
+        let body = "界".repeat(MAX_BODY_CHARS - 1) + "\n";
+        write(&root, "guide", &body).unwrap();
+
+        let oversized = body.clone() + "界";
+        assert_eq!(
+            write(&root, "guide", &oversized).unwrap_err(),
+            KnowledgeError::TooLarge {
+                chars: MAX_BODY_CHARS + 1
+            }
+        );
+        assert_eq!(read(&root, "guide").unwrap().body, body);
+        cleanup(&root);
+    }
+
+    #[test]
     fn missing_directory_is_an_empty_base_not_an_error() {
         let root = std::env::temp_dir().join(format!("cc-strm674-absent-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1806,6 +1823,21 @@ mod tests {
             read(&root, "topic-b"),
             Err(KnowledgeError::NotFound(_))
         ));
+
+        // The live listing remains authoritative while INDEX.md is unavailable.
+        let live = snapshot(&root).unwrap();
+        assert!(live.index.contains("`topic-a.md`"));
+        assert!(!live.index.contains("`topic-b.md`"));
+        assert_eq!(deleted.index, live.index);
+
+        let index_path = dir(&root).join(INDEX_FILE);
+        fs::remove_dir(&index_path).unwrap();
+        let recovered = write(&root, "topic-c", "three").unwrap();
+        assert!(recovered.index_written);
+        let rebuilt = fs::read_to_string(index_path).unwrap();
+        assert!(rebuilt.contains("`topic-a.md`"));
+        assert!(rebuilt.contains("`topic-c.md`"));
+        assert!(!rebuilt.contains("`topic-b.md`"));
         cleanup(&root);
     }
 

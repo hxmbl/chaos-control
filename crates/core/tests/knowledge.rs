@@ -8,6 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use chaos_core::knowledge::INDEX_PREVIEW_CHARS;
 use chaos_core::lifecycle::LifecycleScope;
 use chaos_core::mcp::Scope;
 use chaos_core::types::MemberId;
@@ -281,6 +282,87 @@ async fn bad_topics_bodies_and_ops_write_nothing() {
     let listed = tool(json!({})).await.unwrap();
     assert_eq!(listed["notes"], json!([]), "nothing was written: {listed}");
     assert!(!root.join("escape.md").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_limits_the_index_preview_but_keeps_every_note() {
+    let mut h = Harness::new().await;
+    let root = temp_root("index-preview");
+    give_project_a_folder(&h, &root).await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let dir = root.join(".chaos/knowledge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let title = "界".repeat(300);
+    for number in 0..20 {
+        std::fs::write(
+            dir.join(format!("note-{number:02}.md")),
+            format!("# {title}\n"),
+        )
+        .unwrap();
+    }
+    // A hand-edited index cannot hide notes added directly by peers.
+    std::fs::write(dir.join("INDEX.md"), "# Stale index\n").unwrap();
+
+    let scope = scope(&h, bot.id);
+    let context = h.core.tool(scope, "chat_context", json!({})).await.unwrap();
+    let listing = h
+        .core
+        .tool(scope, "chat_knowledge", json!({}))
+        .await
+        .unwrap();
+    let preview = context["knowledge"]["index"].as_str().unwrap();
+    let full = listing["index"].as_str().unwrap();
+    let prefix = preview.strip_suffix('…').expect("truncation marker");
+    assert_eq!(prefix.chars().count(), INDEX_PREVIEW_CHARS);
+    assert!(full.starts_with(prefix));
+    assert!(!preview.contains("`note-19.md`"));
+    assert!(full.contains("`note-19.md`"));
+    assert!(!full.contains("Stale index"));
+    let notes = listing["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 20);
+    assert_eq!(notes[19], json!({"topic": "note-19", "title": title}));
+    assert_eq!(context["knowledge"]["notes"], listing["notes"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn knowledge_requires_channel_membership_for_every_operation() {
+    let mut h = Harness::new().await;
+    let root = temp_root("non-member");
+    give_project_a_folder(&h, &root).await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let member_scope = scope(&h, bot.id);
+    let outsider_scope = scope(&h, MemberId(-1));
+    let original = "# Existing note\nOriginal text\n";
+    h.core
+        .tool(
+            member_scope,
+            "chat_knowledge",
+            json!({"op": "write", "topic": "guide", "body": original}),
+        )
+        .await
+        .unwrap();
+
+    for args in [
+        json!({}),
+        json!({"topic": "guide"}),
+        json!({"op": "write", "topic": "guide", "body": "Changed"}),
+        json!({"op": "delete", "topic": "guide"}),
+    ] {
+        let error = h
+            .core
+            .tool(outsider_scope, "chat_knowledge", args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error, "not_found: no such channel", "{args}");
+    }
+    let note = h
+        .core
+        .tool(member_scope, "chat_knowledge", json!({"topic": "guide"}))
+        .await
+        .unwrap();
+    assert_eq!(note["body"], json!(original));
     let _ = std::fs::remove_dir_all(&root);
 }
 
