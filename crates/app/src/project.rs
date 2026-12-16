@@ -18,7 +18,7 @@
 //! it had and asks in the pane.
 //!
 //! The product never edits the user's Git setup (ignore rules,
-//! config, staging): see `docs/machine-safety.md`. For local
+//! config, staging): see `ARCHITECTURE.md` (Git). For local
 //! `.chaos/` state it only *checks*, read-only via
 //! `git check-ignore`, whether identity/worktrees are already
 //! excluded, and logs the exact recommended rules
@@ -400,7 +400,7 @@ pub fn write(folder: &Path, target: &Target) -> std::io::Result<()> {
 /// clone) or to a tracked `.gitignore` (repo policy) so local
 /// `.chaos/` state stays out of git while shared knowledge
 /// notes travel with the repo. The product never writes these
-/// rules itself (see `docs/machine-safety.md`): it only checks,
+/// rules itself (see `ARCHITECTURE.md`, Git): it only checks,
 /// read-only, whether they are already in effect and shows
 /// this exact snippet when they are missing.
 pub const RECOMMENDED_EXCLUDE_RULES: &str = "\
@@ -422,6 +422,8 @@ fn git_ignores(folder: &Path, path: &str) -> bool {
         .arg("-C")
         .arg(folder)
         .args(["check-ignore", "-q", "--", path])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -745,11 +747,22 @@ mod tests {
         let repo = temp("exclude-detect");
         let init = std::process::Command::new("git")
             .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
             .args(["init", "--quiet", "--template="])
             .output()
             .unwrap();
         assert!(init.status.success(), "git init");
         std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        // Isolate from developer-wide ignores (core.excludesFile).
+        let cfg = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["config", "core.excludesFile", ""])
+            .output()
+            .unwrap();
+        assert!(cfg.status.success(), "git config core.excludesFile");
         // No rules yet: local state would show in git status.
         assert!(!local_state_is_excluded(&repo));
         // The user applies the recommended rules (here in
@@ -780,11 +793,21 @@ mod tests {
         let repo = temp("exclude-recommended");
         let init = std::process::Command::new("git")
             .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
             .args(["init", "--quiet", "--template="])
             .output()
             .unwrap();
         assert!(init.status.success(), "git init");
         std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let cfg = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["config", "core.excludesFile", ""])
+            .output()
+            .unwrap();
+        assert!(cfg.status.success(), "git config core.excludesFile");
         std::fs::write(
             repo.join(".git/info/exclude"),
             format!("{RECOMMENDED_EXCLUDE_RULES}\n"),
@@ -801,6 +824,8 @@ mod tests {
                 let path = format!("{prefix}{path}");
                 let result = std::process::Command::new("git")
                     .current_dir(&repo)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
                     .args(["-c", "core.excludesFile=", "check-ignore", "--quiet", "--"])
                     .arg(&path)
                     .output()

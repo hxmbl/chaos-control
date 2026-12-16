@@ -216,8 +216,7 @@ Permissions are enforced in core, not by where files sit:
   keyboard and the launch project's roster members (plus any original-shape
   `agents.json` agents) the launch project.
 
-**Git.** The product never edits the user's Git setup (see
-`docs/machine-safety.md`): no ignore rules, config, or staging are
+**Git.** The product never edits the user's Git setup: no ignore rules, config, or staging are
 written automatically. Local `.chaos/` state stays out of git only
 through user-owned rules — add this snippet to `.git/info/exclude`
 (local to this clone) or to `.gitignore` (tracked repo policy),

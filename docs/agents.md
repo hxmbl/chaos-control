@@ -414,7 +414,7 @@ down, the next finds without the human repeating it.
   of `.chaos/` (identity, worktrees) stays local, but
   `.chaos/knowledge/` is excepted from that exclusion, so notes
   show in `git status` and travel with clones. The product never
-  writes ignore rules itself (see `docs/machine-safety.md`): on
+  writes ignore rules itself (see `ARCHITECTURE.md`, Git): on
   open it checks read-only whether local state is git-excluded
   and, when it is not (or cannot be verified), logs the exact
   recommended rules for the user to add to `.git/info/exclude`
