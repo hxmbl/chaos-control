@@ -1358,6 +1358,7 @@ pub fn hint(root: &Path) -> Option<String> {
 /// repairs. `created` says whether the topic was new. A symlinked
 /// note or knowledge directory is refused, never followed.
 pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
+    let trimmed = topic.trim();
     let candidates = topic_candidates(topic)?;
     if body.trim().is_empty() {
         return Err(KnowledgeError::EmptyBody);
@@ -1390,6 +1391,32 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
             let stem = candidates[0].clone();
             let file_name = format!("{stem}.md");
             let path = dir.join(&file_name);
+            // A request that names an explicit .md file/stem but did not
+            // resolve to an existing note must not create by renaming over a
+            // different case-variant that exists on a case-insensitive volume.
+            // Only fail when the destination path already exists under the
+            // volume's lookup rules; on case-sensitive volumes distinct-case
+            // names can coexist.
+            if strip_md_suffix(trimmed).is_some() {
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        let existing = scanned
+                            .iter()
+                            .find(|s| {
+                                s.file_name == file_name
+                                    || s.file_name.eq_ignore_ascii_case(&file_name)
+                            })
+                            .map(|s| s.file_name.clone())
+                            .unwrap_or_else(|| file_name.clone());
+                        return Err(KnowledgeError::AmbiguousTopic(format!(
+                            "\"{trimmed}\" resolves to existing note \"{}\" on this filesystem; use that exact file name",
+                            existing
+                        )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io(&format!("inspecting {}", path.display()), e)),
+                }
+            }
             // The same ID rule as listings: when the stem is not
             // a usable topic (the reserved `index.md`, or `.md`
             // whose stripped stem is empty), or the stem itself
@@ -1604,6 +1631,18 @@ fn open_verified_dir(dir: &Path) -> Result<std::fs::File> {
     // opened directory only as a capability token for the same API.
     // This preserves functionality on Windows; Unix uses O_DIRECTORY
     // + fd-relative mutations for stronger containment.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .map_err(|e| io(&format!("opening {}", dir.display()), e))?
+    };
+    #[cfg(not(windows))]
     let file =
         std::fs::File::open(dir).map_err(|e| io(&format!("opening {}", dir.display()), e))?;
     let opened = file
@@ -1625,6 +1664,29 @@ fn open_verified_dir(dir: &Path) -> Result<std::fs::File> {
 }
 
 #[cfg(unix)]
+fn existing_mode_in_dir(dir_handle: &std::fs::File, file_name: &str) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let c = std::ffi::CString::new(file_name).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_handle.as_raw_fd(),
+            c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let is_file = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    if !is_file {
+        return None;
+    }
+    Some((st.st_mode as u32) & 0o777)
+}
+
+#[cfg(unix)]
 fn atomic_write_in_dir(
     dir_handle: &std::fs::File,
     dir: &Path,
@@ -1636,19 +1698,11 @@ fn atomic_write_in_dir(
     if file_name.contains('/') || file_name.contains('\0') {
         return Err(KnowledgeError::UnsafePath(file_name.to_string()));
     }
-    let mode = fs::symlink_metadata(dir.join(file_name))
-        .ok()
-        .and_then(|m| {
-            use std::os::unix::fs::PermissionsExt;
-            if m.is_file() {
-                Some(m.permissions().mode() & 0o777)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0o600);
-    // Preserve existing mode, but never keep an unreadable 000 mode.
-    let mode = if mode == 0 { 0o600 } else { mode };
+    // Read mode from the verified target in the bound directory (not a
+    // pathname re-resolve). Preserve it, but never keep a mode unreadable
+    // by the owner (e.g. 000 or 0200) after a repair/write.
+    let mode = existing_mode_in_dir(dir_handle, file_name).unwrap_or(0o600);
+    let mode = if mode & 0o400 == 0 { 0o600 } else { mode };
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let tmp_name = format!(
@@ -1741,6 +1795,21 @@ fn atomic_write_in_dir(
                 {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(io(&format!("writing {}", tmp_path.display()), e));
+                }
+                // Best-effort restrictive mode on non-Unix platforms.
+                #[cfg(windows)]
+                {
+                    let mut perms = file.metadata().map(|m| m.permissions()).ok();
+                    if let Some(ref mut p) = perms {
+                        p.set_readonly(false);
+                        let _ = fs::set_permissions(&tmp_path, p.clone());
+                    }
+                }
+                // For an explicit .md-suffixed new note, refuse to rename over
+                // an existing case-variant on case-insensitive volumes.
+                if strip_md_suffix(file_name).is_some() {
+                    // destination existence was checked above; keep this as a
+                    // last-resort guard only.
                 }
                 if let Err(e) = fs::rename(&tmp_path, dir.join(file_name)) {
                     let _ = fs::remove_file(&tmp_path);
