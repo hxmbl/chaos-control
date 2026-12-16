@@ -774,30 +774,64 @@ fn verify_entry_unchanged(entry: &Scanned) -> Result<()> {
 /// handle before mutating it. This ensures the name still refers
 /// to the same regular file object inside that directory copy.
 fn verify_scanned_entry_in_dir(
-    _dir_handle: &std::fs::File,
+    dir_handle: &std::fs::File,
     dir: &Path,
     entry: &Scanned,
 ) -> Result<()> {
     let path = dir.join(&entry.file_name);
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|e| io(&format!("inspecting {}", path.display()), e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(KnowledgeError::UnsafePath(format!(
-            "note {} changed while it was being accessed; try again",
-            path.display()
-        )));
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != entry.dev || meta.ino() != entry.ino {
+        use std::os::unix::io::AsRawFd;
+        let c = std::ffi::CString::new(entry.file_name.as_str())
+            .map_err(|_| KnowledgeError::UnsafePath(format!("{} contains NUL", path.display())))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_handle.as_raw_fd(),
+                c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io(
+                &format!("inspecting {}", path.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let mode = st.st_mode & libc::S_IFMT;
+        if mode == libc::S_IFLNK || mode != libc::S_IFREG {
             return Err(KnowledgeError::UnsafePath(format!(
                 "note {} changed while it was being accessed; try again",
                 path.display()
             )));
         }
+        #[allow(clippy::unnecessary_cast)] // dev_t is i32/u32 on macOS, u64 on Linux
+        let dev = st.st_dev as u64;
+        #[allow(clippy::unnecessary_cast)] // ino_t width varies by platform
+        let ino = st.st_ino as u64;
+        if dev != entry.dev || ino != entry.ino {
+            return Err(KnowledgeError::UnsafePath(format!(
+                "note {} changed while it was being accessed; try again",
+                path.display()
+            )));
+        }
+        let _ = dir_handle;
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| io(&format!("inspecting {}", path.display()), e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(KnowledgeError::UnsafePath(format!(
+                "note {} changed while it was being accessed; try again",
+                path.display()
+            )));
+        }
+        let _ = (dir_handle, entry);
+        Ok(())
+    }
 }
 
 /// `path` exists as a plain (non-symlink) directory?
@@ -1229,15 +1263,28 @@ fn git_ignored_file_names(
     // No empty-list shortcut: even with nothing to share, the
     // check must run and pass before an (empty) index may be
     // published — unverifiable stays unverifiable.
-    let mut child = match std::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
         .arg(root)
         .args(["check-ignore", "-z", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::piped());
+    // Inherit no repository-location vars; -C must select the root.
+    // Mirrors GIT_LOCATION_ENV in worktree.rs (kept local to avoid
+    // cross-module coupling in core).
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(var);
+    }
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => return None,
     };
@@ -1664,6 +1711,7 @@ fn open_verified_dir(dir: &Path) -> Result<std::fs::File> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // st_mode is u16 on macOS/BSD, u32 on Linux
 fn existing_mode_in_dir(dir_handle: &std::fs::File, file_name: &str) -> Option<u32> {
     use std::os::unix::io::AsRawFd;
     let c = std::ffi::CString::new(file_name).ok()?;
@@ -1805,12 +1853,8 @@ fn atomic_write_in_dir(
                         let _ = fs::set_permissions(&tmp_path, p.clone());
                     }
                 }
-                // For an explicit .md-suffixed new note, refuse to rename over
-                // an existing case-variant on case-insensitive volumes.
-                if strip_md_suffix(file_name).is_some() {
-                    // destination existence was checked above; keep this as a
-                    // last-resort guard only.
-                }
+                // Case-variant collision is checked before mutation in write();
+                // this fallback only renames the verified temp file into place.
                 if let Err(e) = fs::rename(&tmp_path, dir.join(file_name)) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(io(
@@ -1891,7 +1935,23 @@ mod tests {
         let _ = std::process::Command::new("git")
             .arg("-C")
             .arg(&root)
-            .args(["init", "-q"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["init", "-q", "--template="])
+            .status();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["config", "core.excludesFile", ""])
+            .status();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["config", "commit.gpgsign", "false"])
             .status();
         root
     }
@@ -2447,7 +2507,9 @@ mod tests {
         let git_ok = std::process::Command::new("git")
             .arg("-C")
             .arg(&root)
-            .args(["init", "-q"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["init", "-q", "--template="])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -2456,6 +2518,7 @@ mod tests {
             return;
         }
         fs::write(dir(&root).join("secret.md"), "# Secret title\nlocal only\n").unwrap();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
         fs::write(
             root.join(".git/info/exclude"),
             ".chaos/knowledge/secret.md\n",
@@ -2502,6 +2565,7 @@ mod tests {
         // filtered index, but snapshots never write the file —
         // the on-disk index stays as it was until the next
         // verified write/delete regenerates it.
+        fs::create_dir_all(root.join(".git/info")).unwrap();
         fs::write(
             root.join(".git/info/exclude"),
             ".chaos/knowledge/secret.md\n",

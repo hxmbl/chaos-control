@@ -336,12 +336,35 @@ pub fn file_path(folder: &Path) -> PathBuf {
 
 /// Reads `.chaos/project.toml`. `valid_id` is core's UUID check.
 pub fn read(folder: &Path, valid_id: impl Fn(&str) -> Option<String>) -> FileState {
+    use std::io::Read as _;
     let path = file_path(folder);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileState::Missing,
         Err(e) => return FileState::Unusable(format!("{}: {e}", path.display())),
     };
+    if !meta.is_file() {
+        return FileState::Unusable(format!("{}: not a regular file", path.display()));
+    }
+    const MAX_BYTES: u64 = 64 * 1024;
+    if meta.len() > MAX_BYTES {
+        return FileState::Unusable(format!(
+            "{}: too large ({} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file = match std::fs::OpenOptions::new().read(true).open(&path) {
+        Ok(f) => f,
+        Err(e) => return FileState::Unusable(format!("{}: {e}", path.display())),
+    };
+    let mut text = String::new();
+    if let Err(e) = file.take(MAX_BYTES + 1).read_to_string(&mut text) {
+        return FileState::Unusable(format!("{}: {e}", path.display()));
+    }
+    if text.len() as u64 > MAX_BYTES {
+        return FileState::Unusable(format!("{}: too large", path.display()));
+    }
     parse(&text, valid_id)
 }
 
