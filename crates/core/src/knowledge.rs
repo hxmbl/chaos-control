@@ -1123,9 +1123,10 @@ fn verified_index_text(root: &Path, metas: &[NoteMeta]) -> Option<String> {
 fn publish_index(dir: &Path, verified: Option<String>) -> (String, bool, Option<String>) {
     match verified {
         Some(index) => {
-            if verify_knowledge_dir(dir).is_ok()
-                && atomic_write(&dir.join(INDEX_FILE), &index).is_ok()
-            {
+            let written = open_verified_dir(dir)
+                .and_then(|dir_handle| atomic_write_in_dir(&dir_handle, dir, INDEX_FILE, &index))
+                .is_ok();
+            if written {
                 (index, true, None)
             } else {
                 (
@@ -1306,7 +1307,7 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
             verified_note_path(&dir, entry).map(|p| (index, entry, p))
         })
         .transpose()?;
-    let (actual_topic, file_name, path, created) = match verified_existing {
+    let (actual_topic, file_name, _path, created) = match verified_existing {
         Some((index, entry, path)) => (
             listed_topics(&scanned)[index].clone(),
             entry.file_name.clone(),
@@ -1363,11 +1364,11 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     // Recheck the directory and any existing entry at the
     // mutation boundary, after the index build: a swap during
     // that interval is refused instead of renamed through.
-    verify_knowledge_dir(&dir)?;
+    let dir_handle = open_verified_dir(&dir)?;
     if let Some(index) = resolved {
         verify_entry_unchanged(&scanned[index])?;
     }
-    atomic_write(&path, &stored)?;
+    atomic_write_in_dir(&dir_handle, &dir, &note.file_name, &stored)?;
     // Safe-or-skip: the note above is committed either way, but
     // the shared index is only published when sharing was
     // verified. A failed index write (INDEX.md replaced by a
@@ -1437,7 +1438,7 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
         return Err(KnowledgeError::NotFound(trimmed.to_string()));
     };
     let entry = &scanned[index];
-    let path = verified_note_path(&dir, entry)?;
+    let _path = verified_note_path(&dir, entry)?;
     let actual_topic = listed_topics(&scanned)[index].clone();
     // Build the index before anything is removed, for the same
     // clean-refusal reason as `write`.
@@ -1447,14 +1448,19 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     // Recheck at the mutation boundary (after the index build),
     // as in `write`: a swapped directory or entry is refused
     // instead of removed through the pathname.
-    verify_knowledge_dir(&dir)?;
+    let dir_handle = open_verified_dir(&dir)?;
     verify_entry_unchanged(entry)?;
-    match fs::remove_file(&path) {
+    match remove_file_in_dir(&dir_handle, &dir, &entry.file_name) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(KnowledgeError::NotFound(actual_topic));
         }
-        Err(e) => return Err(io(&format!("removing {}", path.display()), e)),
+        Err(e) => {
+            return Err(io(
+                &format!("removing {}/{}", dir.display(), entry.file_name),
+                e,
+            ));
+        }
     }
     // Safe-or-skip, as in `write`: the deletion has landed, but
     // the shared index is only published when sharing verified.
@@ -1467,42 +1473,180 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     })
 }
 
-/// Write `contents` to `path` by temp file in the same directory
-/// plus rename, so a reader only ever sees the old or the new file.
-/// Renaming over a symlink replaces the link itself, never its
-/// target; callers additionally refuse symlinked notes up front.
-fn atomic_write(path: &Path, contents: &str) -> Result<()> {
+#[cfg(unix)]
+fn open_verified_dir(dir: &Path) -> Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| KnowledgeError::UnsafePath(format!("{} contains NUL", dir.display())))?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io(
+            &format!("opening {}", dir.display()),
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let opened = file
+        .metadata()
+        .map_err(|e| io(&format!("inspecting {}", dir.display()), e))?;
+    if !opened.is_dir() {
+        return Err(KnowledgeError::Io(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    let path_meta =
+        fs::symlink_metadata(dir).map_err(|e| io(&format!("inspecting {}", dir.display()), e))?;
+    if path_meta.file_type().is_symlink() || !path_meta.is_dir() {
+        return Err(refuse_symlink(dir));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != path_meta.dev() || opened.ino() != path_meta.ino() {
+            return Err(KnowledgeError::UnsafePath(format!(
+                "knowledge directory {} changed during verification",
+                dir.display()
+            )));
+        }
+    }
+    // Also ensure the canonical target is still the expected knowledge dir.
+    verify_knowledge_dir(dir)?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_verified_dir(_dir: &Path) -> Result<std::fs::File> {
+    Err(KnowledgeError::Io(
+        "verified directory handles are unsupported on this platform".to_string(),
+    ))
+}
+
+#[cfg(unix)]
+fn atomic_write_in_dir(
+    dir_handle: &std::fs::File,
+    dir: &Path,
+    file_name: &str,
+    contents: &str,
+) -> Result<()> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if file_name.contains('/') || file_name.contains('\0') {
+        return Err(KnowledgeError::UnsafePath(file_name.to_string()));
+    }
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
     loop {
-        // Staging namespace that can never match a final `.md`
-        // note (valid topics may start with `.tmp-`): the git
-        // exclusion for this exact shape keeps in-flight staging
-        // files out of staging while notes stay visible.
-        let tmp = dir.join(format!(
+        let tmp_name = format!(
             ".staging-{}-{}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io(&format!("creating {}", tmp.display()), e)),
+        );
+        let tmp_c = std::ffi::CString::new(tmp_name.as_str())
+            .map_err(|_| KnowledgeError::UnsafePath(tmp_name.clone()))?;
+        let fd = unsafe {
+            libc::openat(
+                dir_handle.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o644 as libc::c_uint,
+            )
         };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(io(&format!("creating {}/{}", dir.display(), tmp_name), err));
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         let written = file
             .write_all(contents.as_bytes())
             .and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(io(&format!("writing {}", tmp.display()), e));
+            let _ = unlink_name(dir_handle, &tmp_name);
+            return Err(io(&format!("writing {}/{}", dir.display(), tmp_name), e));
         }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io(&format!("renaming {} into place", tmp.display()), e));
+        let dst_c = std::ffi::CString::new(file_name)
+            .map_err(|_| KnowledgeError::UnsafePath(file_name.to_string()))?;
+        let rc = unsafe {
+            libc::renameat(
+                dir_handle.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir_handle.as_raw_fd(),
+                dst_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = unlink_name(dir_handle, &tmp_name);
+            return Err(io(
+                &format!("renaming {}/{} into place", dir.display(), tmp_name),
+                err,
+            ));
         }
         return Ok(());
     }
+}
+
+#[cfg(not(unix))]
+fn atomic_write_in_dir(
+    _dir_handle: &std::fs::File,
+    dir: &Path,
+    file_name: &str,
+    _contents: &str,
+) -> Result<()> {
+    let _ = (dir, file_name);
+    Err(KnowledgeError::Io(
+        "verified directory handles are unsupported on this platform".to_string(),
+    ))
+}
+
+#[cfg(unix)]
+fn unlink_name(dir_handle: &std::fs::File, file_name: &str) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let c = std::ffi::CString::new(file_name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "name contains NUL"))?;
+    let rc = unsafe { libc::unlinkat(dir_handle.as_raw_fd(), c.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_file_in_dir(
+    dir_handle: &std::fs::File,
+    _dir: &Path,
+    file_name: &str,
+) -> std::io::Result<()> {
+    if file_name.contains('/') || file_name.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe file name",
+        ));
+    }
+    unlink_name(dir_handle, file_name)
+}
+
+#[cfg(not(unix))]
+fn remove_file_in_dir(
+    _dir_handle: &std::fs::File,
+    _dir: &Path,
+    file_name: &str,
+) -> std::io::Result<()> {
+    let _ = file_name;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "verified directory handles are unsupported on this platform",
+    ))
 }
 
 #[cfg(test)]

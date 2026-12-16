@@ -980,6 +980,7 @@ dependencies = [
  "chaos-log",
  "emojis",
  "futures",
+ "libc",
  "reqwest",
  "rmcp",
  "rusqlite",
