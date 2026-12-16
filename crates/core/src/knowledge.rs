@@ -612,6 +612,23 @@ fn picks_of(scanned: &[Scanned], pred: &dyn Fn(&Scanned) -> bool) -> Vec<usize> 
 /// `Alpha.md`) and likewise refuse to choose among several
 /// case-only variants. Returns the index into `scanned`.
 fn resolve_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
+    resolve_index_inner(scanned, topic, true)
+}
+
+/// Mutation resolution: same as [`resolve_index`] for exact
+/// matches, but refuses case-insensitive fallback for a request
+/// that names an exact file/stem form. This prevents a retried
+/// overwrite/delete-alias path from drifting onto a different
+/// case-variant note after the originally named note was removed.
+fn resolve_index_for_mutation(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
+    resolve_index_inner(scanned, topic, false)
+}
+
+fn resolve_index_inner(
+    scanned: &[Scanned],
+    topic: &str,
+    allow_case_insensitive: bool,
+) -> Result<Option<usize>> {
     let trimmed = topic.trim();
     let identities = listed_topics(scanned);
     if let Some(position) = identities.iter().position(|id| id == trimmed) {
@@ -626,21 +643,37 @@ fn resolve_index(scanned: &[Scanned], topic: &str) -> Result<Option<usize>> {
             .map(|(i, _)| i)
             .collect()
     };
-    let stages: Vec<Vec<usize>> = vec![
-        picks(&|s: &Scanned| s.file_name == trimmed),
-        picks(&|s: &Scanned| s.stem == trimmed),
-        match stripped {
-            Some(stem) => picks(&|s: &Scanned| s.stem == stem),
-            None => Vec::new(),
-        },
-        picks(&|s: &Scanned| same_stem(&s.file_name, trimmed)),
-        picks(&|s: &Scanned| same_stem(&s.stem, trimmed)),
-        match stripped {
-            Some(stem) => picks(&|s: &Scanned| same_stem(&s.stem, stem)),
-            None => Vec::new(),
-        },
+    let stages: Vec<(usize, Vec<usize>)> = vec![
+        (0, picks(&|s: &Scanned| s.file_name == trimmed)),
+        (1, picks(&|s: &Scanned| s.stem == trimmed)),
+        (
+            2,
+            match stripped {
+                Some(stem) => picks(&|s: &Scanned| s.stem == stem),
+                None => Vec::new(),
+            },
+        ),
+        (3, picks(&|s: &Scanned| same_stem(&s.file_name, trimmed))),
+        (4, picks(&|s: &Scanned| same_stem(&s.stem, trimmed))),
+        (
+            5,
+            match stripped {
+                Some(stem) => picks(&|s: &Scanned| same_stem(&s.stem, stem)),
+                None => Vec::new(),
+            },
+        ),
     ];
-    for (stage_no, stage) in stages.into_iter().enumerate() {
+    for (stage_no, stage) in stages.into_iter() {
+        if !allow_case_insensitive && stage_no >= 3 {
+            // For mutations, only allow case-insensitive fallback
+            // for plain stem requests (e.g. "alpha" -> "Alpha.md").
+            // A request that names an explicit .md filename/stem
+            // form must not drift to a different case-variant note
+            // after the original target is gone.
+            if stripped.is_some() {
+                break;
+            }
+        }
         if let Some(index) = pick_stage(trimmed, scanned, stage)? {
             // Fail closed on the exact-stem stages (1 and 2): a
             // `.md`-suffixed request that only matches by stem,
@@ -731,6 +764,36 @@ fn verify_entry_unchanged(entry: &Scanned) -> Result<()> {
             return Err(KnowledgeError::UnsafePath(format!(
                 "note {} changed while it was being accessed; try again",
                 entry.path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Re-verify a scanned note relative to the verified directory
+/// handle before mutating it. This ensures the name still refers
+/// to the same regular file object inside that directory copy.
+fn verify_scanned_entry_in_dir(
+    _dir_handle: &std::fs::File,
+    dir: &Path,
+    entry: &Scanned,
+) -> Result<()> {
+    let path = dir.join(&entry.file_name);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|e| io(&format!("inspecting {}", path.display()), e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(KnowledgeError::UnsafePath(format!(
+            "note {} changed while it was being accessed; try again",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != entry.dev || meta.ino() != entry.ino {
+            return Err(KnowledgeError::UnsafePath(format!(
+                "note {} changed while it was being accessed; try again",
+                path.display()
             )));
         }
     }
@@ -1120,12 +1183,14 @@ fn verified_index_text(root: &Path, metas: &[NoteMeta]) -> Option<String> {
 /// returned text is the header alone, naming no notes. A
 /// verified index that cannot be written is still returned in
 /// full, with the failure reported rather than hidden.
-fn publish_index(dir: &Path, verified: Option<String>) -> (String, bool, Option<String>) {
+fn publish_index(
+    dir_handle: &std::fs::File,
+    dir: &Path,
+    verified: Option<String>,
+) -> (String, bool, Option<String>) {
     match verified {
         Some(index) => {
-            let written = open_verified_dir(dir)
-                .and_then(|dir_handle| atomic_write_in_dir(&dir_handle, dir, INDEX_FILE, &index))
-                .is_ok();
+            let written = atomic_write_in_dir(dir_handle, dir, INDEX_FILE, &index).is_ok();
             if written {
                 (index, true, None)
             } else {
@@ -1170,7 +1235,7 @@ fn git_ignored_file_names(
         .args(["check-ignore", "-z", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
     {
         Ok(child) => child,
@@ -1197,6 +1262,11 @@ fn git_ignored_file_names(
     let Ok(output) = output else {
         return None;
     };
+    // Any warning/error output means the ignore result is not
+    // trustworthy enough to publish shareable metadata.
+    if !output.stderr.is_empty() {
+        return None;
+    }
     // Exit 0 = some paths ignored, 1 = none; anything else is an
     // error (not a repo, no git, ...): shareability unverified.
     if !matches!(output.status.code(), Some(0 | 1)) {
@@ -1300,7 +1370,9 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     let scanned = scan_dir(&dir)?;
     // An ambiguous topic errors here, before anything is created
     // or overwritten: a write must never silently pick a note.
-    let resolved = resolve_index(&scanned, topic)?;
+    // Mutation resolution refuses case-insensitive fallback for an
+    // exact name so a retry cannot retarget a different case-variant.
+    let resolved = resolve_index_for_mutation(&scanned, topic)?;
     let verified_existing = resolved
         .map(|index| {
             let entry = &scanned[index];
@@ -1366,7 +1438,9 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     // that interval is refused instead of renamed through.
     let dir_handle = open_verified_dir(&dir)?;
     if let Some(index) = resolved {
-        verify_entry_unchanged(&scanned[index])?;
+        let entry = &scanned[index];
+        verify_entry_unchanged(entry)?;
+        verify_scanned_entry_in_dir(&dir_handle, &dir, entry)?;
     }
     atomic_write_in_dir(&dir_handle, &dir, &note.file_name, &stored)?;
     // Safe-or-skip: the note above is committed either way, but
@@ -1376,7 +1450,7 @@ pub fn write(root: &Path, topic: &str, body: &str) -> Result<Written> {
     // that has in fact landed — the next verified write
     // regenerates the file — but it is reported via
     // `index_written`/`index_error` instead of passing silently.
-    let (index, index_written, index_error) = publish_index(&dir, verified_index);
+    let (index, index_written, index_error) = publish_index(&dir_handle, &dir, verified_index);
     Ok(Written {
         note,
         created,
@@ -1420,10 +1494,11 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
         match resolve_delete_index(&scanned, topic)? {
             Some(index) => Some(index),
             None => {
-                // Alias forms read/write accept (short stems
-                // ending in `.md`, case variants) are refused
-                // here with the stable name, rather than
-                // reported as simply missing.
+                // Alias forms read accepts (case variants) are
+                // refused here with the stable name, rather than
+                // reported as simply missing. Mutation resolution
+                // does not use case-insensitive fallback, so a
+                // retry cannot drift to a different case-variant.
                 if let Some(alias_index) = resolve_index(&scanned, topic)? {
                     return Err(KnowledgeError::AmbiguousTopic(format!(
                         "\"{}\" identifies a note by alias; delete uses its full file name \"{}\"",
@@ -1450,6 +1525,7 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     // instead of removed through the pathname.
     let dir_handle = open_verified_dir(&dir)?;
     verify_entry_unchanged(entry)?;
+    verify_scanned_entry_in_dir(&dir_handle, &dir, entry)?;
     match remove_file_in_dir(&dir_handle, &dir, &entry.file_name) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1464,7 +1540,7 @@ pub fn delete(root: &Path, topic: &str) -> Result<Deleted> {
     }
     // Safe-or-skip, as in `write`: the deletion has landed, but
     // the shared index is only published when sharing verified.
-    let (index, index_written, index_error) = publish_index(&dir, verified_index);
+    let (index, index_written, index_error) = publish_index(&dir_handle, &dir, verified_index);
     Ok(Deleted {
         topic: actual_topic,
         index,
@@ -1523,10 +1599,29 @@ fn open_verified_dir(dir: &Path) -> Result<std::fs::File> {
 }
 
 #[cfg(not(unix))]
-fn open_verified_dir(_dir: &Path) -> Result<std::fs::File> {
-    Err(KnowledgeError::Io(
-        "verified directory handles are unsupported on this platform".to_string(),
-    ))
+fn open_verified_dir(dir: &Path) -> Result<std::fs::File> {
+    // Non-Unix fallback: keep path-level verification and use the
+    // opened directory only as a capability token for the same API.
+    // This preserves functionality on Windows; Unix uses O_DIRECTORY
+    // + fd-relative mutations for stronger containment.
+    let file =
+        std::fs::File::open(dir).map_err(|e| io(&format!("opening {}", dir.display()), e))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| io(&format!("inspecting {}", dir.display()), e))?;
+    if !opened.is_dir() {
+        return Err(KnowledgeError::Io(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    let path_meta =
+        fs::symlink_metadata(dir).map_err(|e| io(&format!("inspecting {}", dir.display()), e))?;
+    if path_meta.file_type().is_symlink() || !path_meta.is_dir() {
+        return Err(refuse_symlink(dir));
+    }
+    verify_knowledge_dir(dir)?;
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -1541,6 +1636,19 @@ fn atomic_write_in_dir(
     if file_name.contains('/') || file_name.contains('\0') {
         return Err(KnowledgeError::UnsafePath(file_name.to_string()));
     }
+    let mode = fs::symlink_metadata(dir.join(file_name))
+        .ok()
+        .and_then(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            if m.is_file() {
+                Some(m.permissions().mode() & 0o777)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0o600);
+    // Preserve existing mode, but never keep an unreadable 000 mode.
+    let mode = if mode == 0 { 0o600 } else { mode };
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let tmp_name = format!(
@@ -1555,7 +1663,7 @@ fn atomic_write_in_dir(
                 dir_handle.as_raw_fd(),
                 tmp_c.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o644 as libc::c_uint,
+                0o600 as libc::c_uint,
             )
         };
         if fd < 0 {
@@ -1566,9 +1674,15 @@ fn atomic_write_in_dir(
             return Err(io(&format!("creating {}/{}", dir.display(), tmp_name), err));
         }
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let written = file
-            .write_all(contents.as_bytes())
-            .and_then(|()| file.sync_all());
+        let written = (|| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
         drop(file);
         if let Err(e) = written {
             let _ = unlink_name(dir_handle, &tmp_name);
@@ -1601,12 +1715,46 @@ fn atomic_write_in_dir(
     _dir_handle: &std::fs::File,
     dir: &Path,
     file_name: &str,
-    _contents: &str,
+    contents: &str,
 ) -> Result<()> {
-    let _ = (dir, file_name);
-    Err(KnowledgeError::Io(
-        "verified directory handles are unsupported on this platform".to_string(),
-    ))
+    // Path-verified fallback for non-Unix platforms.
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains('\0') {
+        return Err(KnowledgeError::UnsafePath(file_name.to_string()));
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let tmp_name = format!(
+            ".staging-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = dir.join(&tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file
+                    .write_all(contents.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(io(&format!("writing {}", tmp_path.display()), e));
+                }
+                if let Err(e) = fs::rename(&tmp_path, dir.join(file_name)) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(io(
+                        &format!("renaming {} into place", tmp_path.display()),
+                        e,
+                    ));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(&format!("creating {}", tmp_path.display()), e)),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1639,14 +1787,16 @@ fn remove_file_in_dir(
 #[cfg(not(unix))]
 fn remove_file_in_dir(
     _dir_handle: &std::fs::File,
-    _dir: &Path,
+    dir: &Path,
     file_name: &str,
 ) -> std::io::Result<()> {
-    let _ = file_name;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "verified directory handles are unsupported on this platform",
-    ))
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe file name",
+        ));
+    }
+    fs::remove_file(dir.join(file_name))
 }
 
 #[cfg(test)]
