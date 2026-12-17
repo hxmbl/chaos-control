@@ -2476,14 +2476,29 @@ impl ChatStore {
         let path = attached.link.agents_path.clone();
         let entry = agents_file::Entry::new(harness, model.as_deref(), &name);
         cx.spawn(async move |this, cx| {
+            // Persist before committing to core so a failed/interrupted file
+            // write can't leave core enrolled while agents.json still omits the
+            // member (startup would reconcile by removing it).
+            if let Err(e) = agents_file::add_member(&path, &entry) {
+                this.update(cx, |store, cx| {
+                    store.system_note(
+                        &format!("Could not save that model to agents.json: {e}"),
+                        cx,
+                    )
+                })
+                .ok();
+                return;
+            }
             let added = agents::add_member(core, h, model, name, main).await;
             this.update(cx, |store, cx| match added {
-                Ok(linked) => {
-                    // The roster is agents.json's `members` (see agents_file).
-                    agents_file::in_background(path, move |p| agents_file::add_member(p, &entry));
-                    store.linked(linked, cx)
+                Ok(linked) => store.linked(linked, cx),
+                Err(e) => {
+                    let rollback = entry.clone();
+                    agents_file::in_background(path, move |p| {
+                        agents_file::remove_member(p, &rollback.harness, rollback.model.as_deref())
+                    });
+                    store.system_note(&format!("Could not add that model: {e}"), cx)
                 }
-                Err(e) => store.system_note(&format!("Could not add that model: {e}"), cx),
             })
             .ok();
         })
