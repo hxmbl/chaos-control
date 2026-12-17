@@ -358,6 +358,11 @@ struct Attached {
     /// When a harness's last probe failed, so a signed-out harness isn't
     /// started again every time the picker opens.
     failed_at: HashMap<&'static str, Instant>,
+    /// Members (harness, model) whose add is in flight: saving to
+    /// agents.json, enrolling in core, or rolling the file back. A second
+    /// add of the same member waits until this one has fully settled, so a
+    /// late rollback can't delete a retry's entry.
+    adding: HashSet<(Arc<str>, Option<Arc<str>>)>,
     /// Every agent member core knows, current or removed: their messages
     /// read as an agent's ("Previous agent" once they're gone).
     agent_ids: HashSet<ct::MemberId>,
@@ -2264,6 +2269,7 @@ impl ChatStore {
             discovering: HashSet::new(),
             stale,
             failed_at: HashMap::new(),
+            adding: HashSet::new(),
             agent_ids: HashSet::new(),
             former_tokens: Vec::new(),
             human_former_names: Vec::new(),
@@ -2460,10 +2466,14 @@ impl ChatStore {
         name: Arc<str>,
         cx: &mut Context<Self>,
     ) {
-        let Some(attached) = &self.core else {
+        if self.has_member(harness, model.as_deref()) {
+            return;
+        }
+        let Some(attached) = self.core.as_mut() else {
             return;
         };
-        if self.has_member(harness, model.as_deref()) {
+        let key: (Arc<str>, Option<Arc<str>>) = (Arc::from(harness), model.clone());
+        if attached.adding.contains(&key) {
             return;
         }
         let Some(h) = attached.link.harness(harness).cloned() else {
@@ -2475,12 +2485,23 @@ impl ChatStore {
         };
         let path = attached.link.agents_path.clone();
         let entry = agents_file::Entry::new(harness, model.as_deref(), &name);
+        attached.adding.insert(key.clone());
         cx.spawn(async move |this, cx| {
             // Persist before committing to core so a failed/interrupted file
             // write can't leave core enrolled while agents.json still omits the
-            // member (startup would reconcile by removing it).
-            if let Err(e) = agents_file::add_member(&path, &entry) {
+            // member (startup would reconcile by removing it). The write runs
+            // on the background executor: it takes a lock and does blocking
+            // file I/O, which must not stall the UI thread.
+            let saved = {
+                let path = path.clone();
+                let entry = entry.clone();
+                cx.background_executor()
+                    .spawn(async move { agents_file::add_member(&path, &entry) })
+                    .await
+            };
+            if let Err(e) = saved {
                 this.update(cx, |store, cx| {
+                    store.done_adding(&key);
                     store.system_note(
                         &format!("Could not save that model to agents.json: {e}"),
                         cx,
@@ -2490,19 +2511,50 @@ impl ChatStore {
                 return;
             }
             let added = agents::add_member(core, h, model, name, main).await;
-            this.update(cx, |store, cx| match added {
-                Ok(linked) => store.linked(linked, cx),
+            let added = match added {
+                Ok(linked) => Ok(linked),
                 Err(e) => {
-                    let rollback = entry.clone();
-                    agents_file::in_background(path, move |p| {
-                        agents_file::remove_member(p, &rollback.harness, rollback.model.as_deref())
-                    });
-                    store.system_note(&format!("Could not add that model: {e}"), cx)
+                    // Finish the rollback before the member can be added again.
+                    let rolled_back = {
+                        let path = path.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                agents_file::remove_member(
+                                    &path,
+                                    &entry.harness,
+                                    entry.model.as_deref(),
+                                )
+                            })
+                            .await
+                    };
+                    if let Err(re) = rolled_back {
+                        crate::debug::log(
+                            crate::debug::Level::Error,
+                            "config",
+                            format!("could not update the members in {}: {re}", path.display()),
+                        );
+                    }
+                    Err(e)
+                }
+            };
+            this.update(cx, |store, cx| {
+                store.done_adding(&key);
+                match added {
+                    Ok(linked) => store.linked(linked, cx),
+                    Err(e) => store.system_note(&format!("Could not add that model: {e}"), cx),
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// The add of `key` has settled (saved and linked, or failed and rolled
+    /// back), so the same member can be added again.
+    fn done_adding(&mut self, key: &(Arc<str>, Option<Arc<str>>)) {
+        if let Some(attached) = self.core.as_mut() {
+            attached.adding.remove(key);
+        }
     }
 
     /// Which reactions answer a ping in the open project, for Settings.
@@ -6610,6 +6662,7 @@ mod apply_core_event_tests {
             discovering: HashSet::new(),
             stale: HashSet::new(),
             failed_at: HashMap::new(),
+            adding: HashSet::new(),
             agent_ids: HashSet::new(),
             former_tokens: Vec::new(),
             human_former_names: Vec::new(),
