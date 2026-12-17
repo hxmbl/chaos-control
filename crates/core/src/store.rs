@@ -440,8 +440,9 @@ CREATE INDEX permission_requests_by_channel
 "#,
     // 7: model members. A chat member is a model running through a harness
     // (see `harness`); `model_members` says which, `roster` is who the user
-    // added to each project, `roster_seeded` marks projects whose roster was
-    // filled from auto-detection once (after that it is the user's), and
+    // added to each project, `roster_seeded` marks that the project's initial
+    // roster decision was applied once (after that it is the user's; the
+    // roster starts empty unless carried over or user-added), and
     // `harness_models` caches each harness's own model list.
     r#"
 CREATE TABLE model_members (

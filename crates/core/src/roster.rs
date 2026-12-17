@@ -182,7 +182,7 @@ pub fn roster_remove(c: &Connection, project: &ProjectId, member: MemberId) -> R
     )? == 1)
 }
 
-/// Marks the project's roster as seeded; true only the first time.
+/// Marks the project's initial roster decision as applied; true only the first time.
 pub fn mark_seeded(c: &Connection, project: &ProjectId, now: Millis) -> Result<bool> {
     Ok(c.execute(
         "INSERT OR IGNORE INTO roster_seeded (project_id, seeded_at) VALUES (?1, ?2)",

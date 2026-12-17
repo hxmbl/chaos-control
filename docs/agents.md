@@ -48,9 +48,9 @@ position and a voice.
   app-server adapter was removed in STRM-542). Native v2 is the default for the
   `opencode` harness; it is its own adapter, not an ACP path. See
   [`agent-adapters.md`](agent-adapters.md) and the Permissions section below.
-- **Members are models.** A member is a model running through a harness,
-  auto-detected and kept on a per-project roster (see "Members and the
-  roster" below).
+- **Members are models.** A member is a model running through a harness.
+  Harnesses are auto-detected; members are added by the user to a per-project
+  roster (see "Members and the roster" below).
 - **Explicit posting.** Agents speak through the `chat_send` tool. Their final
   turn text is private working-out and is never posted automatically.
 - **Chat tools, a social plane only:** `chat_context`, `chat_read`,
@@ -803,8 +803,8 @@ on one answers `no such message`.
     renamed over it) and one at a time, off the UI thread.
   - A file that isn't valid JSON is never overwritten: the app prints why
     and the change lives only in core until the file is fixed.
-  - With no `members` key yet, the first start seeds the list (see "Members
-    and the roster") and writes it.
+  - With no `members` key yet, the first start writes an empty roster (or
+    carries over core's stored roster; see "Members and the roster").
   - Members whose harness isn't installed stay listed and are skipped (see
     "Harness not installed").
 
