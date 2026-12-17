@@ -110,6 +110,15 @@ const MAX_TOPIC_CHARS: usize = 64;
 /// Where a project's notes live, relative to its root folder,
 /// as shown to agents.
 pub const KNOWLEDGE_DIR_LABEL: &str = ".chaos/knowledge";
+const GIT_LOCATION_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteMeta {
@@ -1273,15 +1282,7 @@ fn git_ignored_file_names(
     // Inherit no repository-location vars; -C must select the root.
     // Mirrors GIT_LOCATION_ENV in worktree.rs (kept local to avoid
     // cross-module coupling in core).
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-    ] {
+    for var in GIT_LOCATION_VARS {
         cmd.env_remove(var);
     }
     let mut child = match cmd.spawn() {
@@ -1932,27 +1933,30 @@ mod tests {
         // needs a git repo for `check-ignore` to succeed; init
         // one best-effort (tests for the unverifiable path
         // remove or avoid it explicitly).
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(["init", "-q", "--template="])
-            .status();
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(["config", "core.excludesFile", ""])
-            .status();
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(["config", "commit.gpgsign", "false"])
-            .status();
+        let _ = {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&root);
+            for var in GIT_LOCATION_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.args(["init", "-q", "--template="]).status()
+        };
+        let _ = {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&root);
+            for var in GIT_LOCATION_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.args(["config", "core.excludesFile", ""]).status()
+        };
+        let _ = {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&root);
+            for var in GIT_LOCATION_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.args(["config", "commit.gpgsign", "false"]).status()
+        };
         root
     }
 
@@ -2504,15 +2508,17 @@ mod tests {
     fn git_ignored_notes_stay_out_of_the_generated_index() {
         let root = temp_root("gitignoredindex");
         // A real git repo where one note is locally excluded.
-        let git_ok = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(["init", "-q", "--template="])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let git_ok = {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&root);
+            for var in GIT_LOCATION_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.args(["init", "-q", "--template="])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
         if !git_ok {
             cleanup(&root);
             return;
