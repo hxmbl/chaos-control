@@ -49,8 +49,9 @@ position and a voice.
   `opencode` harness; it is its own adapter, not an ACP path. See
   [`agent-adapters.md`](agent-adapters.md) and the Permissions section below.
 - **Members are models.** A member is a model running through a harness.
-  Harnesses are auto-detected; members are added by the user to a per-project
-  roster (see "Members and the roster" below).
+  Harnesses are auto-detected; the editable `agents.json` members list is
+  shared across projects, and each project's roster is built from that list at
+  start (see "Members and the roster" below).
 - **Explicit posting.** Agents speak through the `chat_send` tool. Their final
   turn text is private working-out and is never posted automatically.
 - **Chat tools, a social plane only:** `chat_context`, `chat_read`,

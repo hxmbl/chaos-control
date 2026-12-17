@@ -194,7 +194,7 @@ In the app:
 ```sh
 cargo run -p chaos-control                          # auto-detect
 CHAOS_CONTROL_DETECT=0 cargo run -p chaos-control   # detection off
-CHAOS_CONTROL_DATA=/tmp/cc-fresh cargo run -p chaos-control   # fresh store (empty roster)
+CHAOS_CONTROL_DATA=$(mktemp -d /tmp/cc-fresh.XXXXXX) cargo run -p chaos-control   # fresh store (empty roster); keep CHAOS_CONTROL_AGENTS unset or point it at a missing file
 ```
 
 What to check for each harness:
