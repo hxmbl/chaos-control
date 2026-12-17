@@ -1699,8 +1699,9 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
-    /// True the first time it is asked for `project`: the caller then fills
-    /// the roster from auto-detection. Afterwards the roster is the user's.
+    /// True the first time it is asked for `project`: the caller then applies
+    /// the initial roster decision for that project. Afterwards the roster is
+    /// the user's.
     pub async fn seed_roster_once(&self, project: &ProjectId) -> Result<bool, String> {
         let project = project.clone();
         self.with_engine(move |e, now| e.store_tx(|c| crate::roster::mark_seeded(c, &project, now)))

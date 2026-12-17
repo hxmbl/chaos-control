@@ -20,9 +20,9 @@
 //! Claude Code, ...). The roster is `agents.json`'s `members` list, loaded at
 //! every start and written back whenever the user adds or removes a model in
 //! Agent Status (`agents_file`). When the file has no `members` yet, the
-//! first project to open seeds it: every detected harness adds its default
-//! model (or the roster core already kept from before is carried over), and
-//! the result is written to the file.
+//! first project to open gets an empty roster (or the roster core already
+//! kept from before is carried over), and the result is written to the file.
+//! Models are added by the user, not auto-seeded from detected harnesses.
 //!
 //! A member whose harness isn't installed is left out of the room (it is not
 //! in Agent Status and nobody can wake it) but stays in `agents.json`: the
@@ -662,21 +662,6 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
     }
 }
 
-/// The roster entry a fresh project gets for a detected harness: its first
-/// preset model (the harness default).
-fn seed_entry(h: &Harness) -> MemberConfig {
-    let first = harness::preset_models(h.preset)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| harness::ModelInfo::default_for(h.preset));
-    MemberConfig {
-        harness: h.preset.id.to_string(),
-        model: first.id.as_deref().map(str::to_string),
-        name: Some(first.name.to_string()),
-        cwd: None,
-    }
-}
-
 /// A roster entry's display name: its own, else the model id, else
 /// "<harness> default".
 fn entry_name(m: &MemberConfig) -> String {
@@ -859,14 +844,15 @@ pub(crate) fn start_with_in(
                         removable: false,
                     });
                 }
-                // Model members: agents.json's `members`, else (first start) a
-                // seeded roster, or the one core kept from before, written to the
-                // file so it is the source from now on.
+                // Model members: agents.json's `members`, else (first start) an
+                // empty roster, or the one core kept from before, written to the
+                // file so it is the source from now on. Members are added by the
+                // user; detected harnesses are not auto-seeded.
                 let roster: Vec<MemberConfig> = match file_members.clone() {
                     Some(list) => dedupe(list),
                     None => {
                         let list: Vec<MemberConfig> = if core.seed_roster_once(&project.id).await? {
-                            harnesses.iter().map(seed_entry).collect()
+                            Vec::new()
                         } else {
                             core.roster(&project.id)
                                 .await?
@@ -1504,6 +1490,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn first_start_does_not_auto_seed_detected_harnesses() {
+        let data = temp_data("no-seed");
+        let launch = temp_data("no-seed-launch");
+        let agents_path = data.join("agents.json");
+
+        let fx = Harness {
+            preset: harness::preset("fx").unwrap(),
+            transport: harness::Transport::Acp,
+            command: PathBuf::from("/bin/fx"),
+            args: vec!["acp".into()],
+            opts: AdapterOptions::default(),
+        };
+        let codex = Harness {
+            preset: harness::preset("codex").unwrap(),
+            transport: harness::Transport::Acp,
+            command: PathBuf::from("/bin/codex-acp"),
+            args: vec![],
+            opts: AdapterOptions::default(),
+        };
+
+        let link = start_with_in(
+            AgentsConfig::default(), // no members key
+            vec![fx, codex],         // detected harnesses
+            agents_path.clone(),
+            data.clone(),
+            launch.clone(),
+        )
+        .expect("core should start");
+
+        assert!(link.open.is_some(), "launch folder must open");
+        assert!(
+            link.agents.is_empty(),
+            "detected harnesses must not be auto-added as members"
+        );
+        assert!(link.dormant.is_empty());
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&agents_path).unwrap()).unwrap();
+        assert_eq!(written["members"], serde_json::json!([]));
+
+        // A second start with no members in config reads the stored (empty) roster,
+        // not a fresh auto-seed.
+        drop(link);
+        let link2 = start_with_in(
+            AgentsConfig::default(),
+            vec![
+                Harness {
+                    preset: harness::preset("fx").unwrap(),
+                    transport: harness::Transport::Acp,
+                    command: PathBuf::from("/bin/fx"),
+                    args: vec!["acp".into()],
+                    opts: AdapterOptions::default(),
+                },
+                Harness {
+                    preset: harness::preset("codex").unwrap(),
+                    transport: harness::Transport::Acp,
+                    command: PathBuf::from("/bin/codex-acp"),
+                    args: vec![],
+                    opts: AdapterOptions::default(),
+                },
+            ],
+            agents_path,
+            data.clone(),
+            launch.clone(),
+        )
+        .expect("core should start again");
+        assert!(link2.agents.is_empty());
+        drop(link2);
+
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(launch);
     }
 
     #[test]

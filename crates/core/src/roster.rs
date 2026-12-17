@@ -8,8 +8,8 @@
 //!
 //! The roster is who the user added to a project; removing a member takes it
 //! off the roster and out of the project's channels (its messages stay).
-//! A project's roster is filled from auto-detection once (`roster_seeded`);
-//! after that only the user changes it.
+//! `roster_seeded` marks that a project has had its initial roster decision
+//! applied once; after that only the user changes it.
 
 use std::sync::Arc;
 

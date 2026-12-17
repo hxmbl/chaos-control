@@ -82,17 +82,17 @@ the same. Presets, detection, model discovery and the model picker are in
   removes a model in Agent Status ("Add a model", remove on hover). Core's
   `roster` table follows it: at start every installed member is added to
   the project and anything else on the project's stored roster leaves it.
-  When the file has no `members` yet, the first project to open seeds it:
-  every detected harness adds its first preset model (`roster_seeded` marks
-  the project), or the roster core kept from an earlier build is carried
-  over, and the result is written to the file. The list is one for every
-  project opened (not per project). Removing a member takes it out of the
-  project's channels; its messages stay, signed "Previous agent", and the
-  chat draws a mention of it (handle or nickname) as `@previous-agent`
-  (STRM-561). That holds for any agent removed from this project, even one
-  that only ever spoke in another of its channels. A mention of an agent
-  that was never in this project is left as typed and wakes nobody: add it
-  to the project first.
+  When the file has no `members` yet, the first project to open starts with
+  an empty roster (`roster_seeded` marks the project), or the roster core
+  kept from an earlier build is carried over, and the result is written to
+  the file. Models are added by the user; detected harnesses are not
+  auto-seeded. The list is one for every project opened (not per project).
+  Removing a member takes it out of the project's channels; its messages
+  stay, signed "Previous agent", and the chat draws a mention of it (handle
+  or nickname) as `@previous-agent` (STRM-561). That holds for any agent
+  removed from this project, even one that only ever spoke in another of its
+  channels. A mention of an agent that was never in this project is left as
+  typed and wakes nobody: add it to the project first.
 - **Harness not installed.** The member leaves the room: it is not in Agent
   Status, it can't be woken, and it is taken off core's stored roster. It
   stays in `agents.json`, and the model picker lists it greyed as "not
