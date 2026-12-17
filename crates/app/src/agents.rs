@@ -851,11 +851,15 @@ pub(crate) fn start_with_in(
                 let roster: Vec<MemberConfig> = match file_members.clone() {
                     Some(list) => dedupe(list),
                     None => {
-                        let list: Vec<MemberConfig> = if core.seed_roster_once(&project.id).await? {
+                        let existing = core.roster(&project.id).await?;
+                        let list: Vec<MemberConfig> = if existing.is_empty() {
+                            // No members configured and none retained: first-seed as empty.
+                            core.seed_roster_once(&project.id).await?;
                             Vec::new()
                         } else {
-                            core.roster(&project.id)
-                                .await?
+                            // Carry over a retained roster (including older projects that
+                            // predate the seed marker) so startup never silently drops it.
+                            existing
                                 .into_iter()
                                 .map(|m| MemberConfig {
                                     harness: m.harness.to_string(),

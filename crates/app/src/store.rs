@@ -2711,22 +2711,48 @@ impl ChatStore {
                 attached.former_tokens.push((member, token));
             }
         }
-        if let Some(harness) = removed.harness_id.clone() {
-            let model = removed.model.clone();
-            agents_file::in_background(attached.link.agents_path.clone(), move |p| {
-                agents_file::remove_member(p, &harness, model.as_deref())
-            });
+        let key = removed
+            .harness_id
+            .clone()
+            .map(|h| (h, removed.model.clone()));
+        if let Some(key) = key.clone() {
+            // Block a same-key re-add until the roster file removal completes,
+            // so a delayed removal cannot erase a later re-add's persisted entry.
+            attached.adding.insert(key.clone());
         }
         self.workspace.agents.retain(|a| a.id != id);
         let core = attached.link.core.clone();
-        let Some(project) = attached.link.open.as_ref().map(|o| o.project.id.clone()) else {
-            return;
-        };
+        let project = attached.link.open.as_ref().map(|o| o.project.id.clone());
+        let path = attached.link.agents_path.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = core.remove_member(&project, member).await {
+            if let Some((harness, model)) = key.clone() {
+                let bg_path = path.clone();
+                let removed_file = cx
+                    .background_executor()
+                    .spawn(async move {
+                        agents_file::remove_member(&bg_path, &harness, model.as_deref())
+                    })
+                    .await;
+                if let Err(e) = removed_file {
+                    crate::debug::log(
+                        crate::debug::Level::Error,
+                        "config",
+                        format!("could not update the members in {}: {e}", path.display()),
+                    );
+                }
+            }
+            if let Some(project) = project
+                && let Err(e) = core.remove_member(&project, member).await
+            {
                 this.update(cx, |store, cx| {
                     store.system_note(&format!("Could not remove that member: {e}"), cx)
+                })
+                .ok();
+            }
+            if let Some(key) = key {
+                this.update(cx, |store, _| {
+                    store.done_adding(&key);
                 })
                 .ok();
             }

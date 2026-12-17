@@ -12,11 +12,7 @@
 //! typo the user is in the middle of fixing can't cost them the file. Writes
 //! are atomic (a temporary file renamed over the old one) and one at a time.
 
-use std::{
-    io,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{io, path::Path, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -133,23 +129,6 @@ pub fn add_member(path: &Path, entry: &Entry) -> io::Result<bool> {
 /// Takes `harness` running `model` out of `members`.
 pub fn remove_member(path: &Path, harness: &str, model: Option<&str>) -> io::Result<()> {
     edit(path, |members| members.retain(|v| !is(v, harness, model)))
-}
-
-/// Runs a write off the UI thread; a failure is printed (the roster change
-/// itself already happened in core).
-pub fn in_background(
-    path: Arc<Path>,
-    write: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
-) {
-    std::thread::spawn(move || {
-        if let Err(e) = write(&path) {
-            crate::debug::log(
-                crate::debug::Level::Error,
-                "config",
-                format!("could not update the members in {}: {e}", path.display()),
-            );
-        }
-    });
 }
 
 #[cfg(test)]
