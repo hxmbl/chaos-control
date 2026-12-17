@@ -2469,13 +2469,17 @@ impl ChatStore {
         if self.has_member(harness, model.as_deref()) {
             return;
         }
+        let key: (Arc<str>, Option<Arc<str>>) = (Arc::from(harness), model.clone());
+        if self.core.as_ref().is_some_and(|a| a.adding.contains(&key)) {
+            self.system_note(
+                "That model is already being added or removed; try again in a moment.",
+                cx,
+            );
+            return;
+        }
         let Some(attached) = self.core.as_mut() else {
             return;
         };
-        let key: (Arc<str>, Option<Arc<str>>) = (Arc::from(harness), model.clone());
-        if attached.adding.contains(&key) {
-            return;
-        }
         let Some(h) = attached.link.harness(harness).cloned() else {
             return;
         };
