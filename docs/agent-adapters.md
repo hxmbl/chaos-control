@@ -194,13 +194,14 @@ In the app:
 ```sh
 cargo run -p chaos-control                          # auto-detect
 CHAOS_CONTROL_DETECT=0 cargo run -p chaos-control   # detection off
-CHAOS_CONTROL_DATA=/tmp/cc-fresh cargo run -p chaos-control   # fresh store, re-seeds
+CHAOS_CONTROL_DATA=$(mktemp -d /tmp/cc-fresh.XXXXXX) cargo run -p chaos-control   # fresh store (empty roster); keep CHAOS_CONTROL_AGENTS unset or point it at a missing file
 ```
 
 What to check for each harness:
 
-1. It shows up in Agent Status with its default model, and its dot goes
-   green after `@handle hello`; it answers in the room through `chat_send`.
+1. Add its default model from the model picker; it shows up in Agent Status,
+   and its dot goes green after `@handle hello`; it answers in the room through
+   `chat_send`.
 2. "Add a model" opens at once (no harness starts); its filter chip stops
    saying "usual models" once the background probe has listed its own and
    `<data>/models/<harness>.json` exists. Picking a model adds a member

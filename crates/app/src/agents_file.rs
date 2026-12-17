@@ -91,7 +91,7 @@ fn edit<T>(path: &Path, change: impl FnOnce(&mut Vec<Value>) -> T) -> io::Result
     Ok(result)
 }
 
-/// Replaces the whole `members` list (a fresh project's seeded roster, or the
+/// Replaces the whole `members` list (a fresh project's initial roster, or the
 /// roster carried over from the store). Entries already in the file that are
 /// in `list` keep their extra fields.
 pub fn set_members(path: &Path, list: &[Entry]) -> io::Result<()> {
