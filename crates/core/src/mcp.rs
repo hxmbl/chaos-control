@@ -1,9 +1,11 @@
 //! The chat MCP server agents use to take part in the room, plus the stdio
 //! bridge for agents that drop HTTP MCP servers.
 //!
-//! Thirteen tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
-//! `chat_react`, `chat_pin`, `chat_claim`, `chat_review`, `chat_worktree`, `chat_emoji_search`, `chat_status`,
-//! and the peer actions `chat_refuse` and `chat_dissent` (STRM-343). They just
+//! The chat tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
+//! `chat_react`, `chat_pin`, `chat_claim`, `chat_review`, `chat_worktree`,
+//! `chat_knowledge` (STRM-674), `chat_emoji_search`, `chat_status`,
+//! `chat_set_wake_preference`, and the peer actions `chat_refuse` and
+//! `chat_dissent` (STRM-343). They just
 //! run: there is no approval gate. `chat_react` adds or removes a reaction and
 //! never wakes anyone (STRM-467); `chat_pin` pins or unpins a message for the
 //! channel, also without waking anyone (STRM-840); `chat_claim` claims or
@@ -110,7 +112,7 @@ fn random_token() -> String {
 
 // ---------- tools ----------
 
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 15] = [
     "chat_context",
     "chat_read",
     "chat_search",
@@ -120,6 +122,7 @@ pub const TOOL_NAMES: [&str; 14] = [
     "chat_claim",
     "chat_review",
     "chat_worktree",
+    "chat_knowledge",
     "chat_emoji_search",
     "chat_refuse",
     "chat_dissent",
@@ -138,7 +141,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "chat_context",
-            "Who you are, which channel this is, who's in it (with presence), your read position and how far everyone else has read (read_receipts). Cheap; call it first.",
+            "Who you are, which channel this is, who's in it (with presence), your read position and how far everyone else has read (read_receipts). Also carries `knowledge`: the persistent project knowledge index (STRM-674) when the project has a folder. Cheap; call it first.",
             schema(json!({"type": "object", "properties": {}})),
         ),
         Tool::new(
@@ -224,6 +227,15 @@ pub fn tools() -> Vec<Tool> {
             schema(json!({"type": "object", "properties": {
                 "remove": {"type": "boolean", "description": "Remove your worktree (only when clean) instead of getting or creating it."},
                 "force": {"type": "boolean", "description": "With remove: also discard ignored files (e.g. build output) with the checkout. Never discards tracked or untracked work."}
+            }})),
+        ),
+        Tool::new(
+            "chat_knowledge",
+            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md (advisory: regenerated on each write/delete only when git sharing can be verified — otherwise the previous index is left untouched and write/delete results report index_written false with index_error saying why); they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
+            schema(json!({"type": "object", "properties": {
+                "op": {"type": "string", "enum": ["read", "write", "delete"], "description": "Default read."},
+                "topic": {"type": "string", "description": "Note topic; omit to list."},
+                "body": {"type": "string", "description": "Full Markdown body for op write."}
             }})),
         ),
         Tool::new(
@@ -445,6 +457,52 @@ pub(crate) fn worktree_tool_json(outcome: &crate::engine::WorktreeOutcome) -> Va
         "created": outcome.created,
         "removed": outcome.removed,
     })
+}
+
+/// The folder of the session channel's project, made absolute like
+/// the worktree tool's root (STRM-692), for project-folder files
+/// such as knowledge notes (STRM-674).
+fn project_root(engine: &Engine, scope: Scope) -> Result<std::path::PathBuf, ToolError> {
+    let project = scope_project(engine, scope)?;
+    let root = engine
+        .store()
+        .project(&project)?
+        .and_then(|p| p.root_path)
+        .ok_or_else(|| {
+            ToolError("knowledge unavailable: this project has no folder on this machine".into())
+        })?;
+    std::path::absolute(root.as_ref()).map_err(|e| {
+        ToolError(format!(
+            "knowledge unavailable: could not resolve project folder {root}: {e}"
+        ))
+    })
+}
+
+fn knowledge_meta_view(meta: &crate::knowledge::NoteMeta) -> Value {
+    json!({"topic": meta.topic, "title": meta.title})
+}
+
+/// The `knowledge` block of `chat_context` (STRM-674): the index and
+/// topic list, or null when the project has no folder here.
+fn knowledge_context_view(engine: &Engine, scope: Scope) -> Value {
+    match project_root(engine, scope) {
+        Err(_) => json!(null),
+        Ok(root) => match crate::knowledge::snapshot(&root) {
+            Ok(snapshot) => json!({
+                "dir": crate::knowledge::KNOWLEDGE_DIR_LABEL,
+                "index": crate::knowledge::clipped(
+                    &snapshot.index,
+                    crate::knowledge::INDEX_PREVIEW_CHARS,
+                ),
+                "notes": snapshot
+                    .notes
+                    .iter()
+                    .map(knowledge_meta_view)
+                    .collect::<Vec<_>>(),
+            }),
+            Err(e) => json!({"error": e.to_string()}),
+        },
+    }
 }
 
 /// A member's handle for views, falling back to previous-agent once
@@ -669,6 +727,7 @@ pub fn call_tool(
                     .iter().map(|c| claim_view(engine, c)).collect::<Vec<_>>(),
                 "worktree": engine.store().agent_worktree(scope.agent, scope.channel)?
                     .map(|w| json!({"path": w.path, "branch": w.branch, "created_at": w.created_at})),
+                "knowledge": knowledge_context_view(engine, scope),
                 "reviews": engine.store().recent_reviews(scope.channel, 10)?
                     .iter().map(|r| review_view(engine, r)).collect::<Vec<_>>(),
                 "stances": engine.store().recent_stances(scope.channel, 10)?
@@ -676,7 +735,7 @@ pub fn call_tool(
                 "ping_answer_reactions": engine.ping_answers(scope.agent, scope.channel).to_list(),
                 "recent_reactions": engine.store().recent_reactions(scope.channel, 10)?
                     .iter().map(|r| recent_reaction_view(engine, r)).collect::<Vec<_>>(),
-                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; complete finished work with chat_claim done:true, hand it back with remove:true) — a claim does not answer a ping, so still report back, and claimed work completes only after a different-model review approves it (chat_review / chat_claim done). If you want isolation, chat_worktree creates your own git worktree to work in by path. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all.",
+                "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; complete finished work with chat_claim done:true, hand it back with remove:true) — a claim does not answer a ping, so still report back, and claimed work completes only after a different-model review approves it (chat_review / chat_claim done). If you want isolation, chat_worktree creates your own git worktree to work in by path. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all. Project knowledge (STRM-674) is in `knowledge` here and via chat_knowledge; check it after a refresh before re-asking.",
             }))
         }
         "chat_read" => {
@@ -944,6 +1003,91 @@ pub fn call_tool(
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
             let outcome = engine.worktree(now, scope.agent, scope.channel, remove, force)?;
             Ok(worktree_tool_json(&outcome))
+        }
+        "chat_knowledge" => {
+            // STRM-674: persistent project knowledge in
+            // `.chaos/knowledge/`. Membership is the only gate (the
+            // session token already scopes the caller to one agent x
+            // channel). There is no overwrite rule: writes replace
+            // the whole file and deletes remove it, like peer file
+            // edits in git. Running here on the core actor simply
+            // serialises tool calls within one live process.
+            if !engine.store().is_member(scope.channel, scope.agent)? {
+                return Err(ToolError("not_found: no such channel".into()));
+            }
+            let root = project_root(engine, scope)?;
+            let topic = match args.get("topic") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(topic)) => Some(topic.as_str()),
+                Some(_) => return Err(ToolError("topic must be a string".into())),
+            };
+            let op = args.get("op").and_then(Value::as_str).unwrap_or("read");
+            match op {
+                "read" => match topic {
+                    Some(topic) if !topic.trim().is_empty() => {
+                        let note = crate::knowledge::read(&root, topic)
+                            .map_err(|e| ToolError(e.to_string()))?;
+                        Ok(json!({
+                            "ok": true,
+                            "topic": note.topic,
+                            "title": note.title,
+                            "body": note.body,
+                        }))
+                    }
+                    _ => {
+                        let snapshot = crate::knowledge::snapshot(&root)
+                            .map_err(|e| ToolError(e.to_string()))?;
+                        Ok(json!({
+                            "ok": true,
+                            "dir": crate::knowledge::KNOWLEDGE_DIR_LABEL,
+                            "index": snapshot.index,
+                            "notes": snapshot
+                                .notes
+                                .iter()
+                                .map(knowledge_meta_view)
+                                .collect::<Vec<_>>(),
+                        }))
+                    }
+                },
+                "write" => {
+                    let topic = topic
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or_else(|| ToolError("topic is required to write".into()))?;
+                    let body = args
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| ToolError("body is required to write".into()))?;
+                    let written = crate::knowledge::write(&root, topic, body)
+                        .map_err(|e| ToolError(e.to_string()))?;
+                    Ok(json!({
+                        "ok": true,
+                        "created": written.created,
+                        "topic": written.note.topic,
+                        "title": written.note.title,
+                        "index": written.index,
+                        "index_written": written.index_written,
+                        "index_error": written.index_error,
+                    }))
+                }
+                "delete" => {
+                    let topic = topic
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or_else(|| ToolError("topic is required to delete".into()))?;
+                    let deleted = crate::knowledge::delete(&root, topic)
+                        .map_err(|e| ToolError(e.to_string()))?;
+                    Ok(json!({
+                        "ok": true,
+                        "deleted": true,
+                        "topic": deleted.topic,
+                        "index": deleted.index,
+                        "index_written": deleted.index_written,
+                        "index_error": deleted.index_error,
+                    }))
+                }
+                other => Err(ToolError(format!(
+                    "op must be \"read\", \"write\" or \"delete\", not \"{other}\""
+                ))),
+            }
         }
         "chat_emoji_search" => {
             let query = args

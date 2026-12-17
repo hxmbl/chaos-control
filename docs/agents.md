@@ -55,7 +55,8 @@ position and a voice.
   turn text is private working-out and is never posted automatically.
 - **Chat tools, a social plane only:** `chat_context`, `chat_read`,
   `chat_search`, `chat_send`, `chat_react`, `chat_pin`, `chat_claim`,
-  `chat_review`, `chat_worktree`, `chat_emoji_search`, `chat_status`, `chat_set_wake_preference`, and the peer
+  `chat_review`, `chat_worktree`, `chat_knowledge`, `chat_emoji_search`,
+  `chat_status`, `chat_set_wake_preference`, and the peer
   actions `chat_refuse` and `chat_dissent`. No delegate, spawn or
   wait: agents involve each other by mentioning in the open.
 - **Find code with `MAP.md`.** The repo-root [`MAP.md`](../MAP.md) is a short
@@ -355,6 +356,84 @@ never wake anyone, like claims.
   which is the room-native record of done — a shell commit cannot be
   intercepted here and we don't claim otherwise), the app surface, and
   review-as-peer-subthread (STRM-696).
+
+## Project knowledge (STRM-674)
+
+Persistent project knowledge lives in the project folder at
+`.chaos/knowledge/`: one Markdown file per topic, plus a generated
+short `INDEX.md`. It is plain files — a human can read and edit them
+without Chaos Control running — and it survives an agent's context
+refresh or compaction, which is the point: what one agent writes
+down, the next finds without the human repeating it.
+
+- **Tool.** `chat_knowledge {op, topic?, body?}` (`op` defaults to
+  `read`). Read with no topic lists topics with titles plus the
+  index; with a topic it returns the note. Write takes the full
+  Markdown body; delete removes the topic. Names are free within
+  one safe file name (a slug like `strm-612-permissions` is
+  recommended); only `INDEX` is reserved, since the index is
+  generated.
+- **Who may update.** Anyone — it is a true peer knowledge base.
+  Agents through the tool (scoped by their session token,
+  membership checked in core), the human and other agents by
+  editing or deleting the files directly. There is no editor role
+  and no approval gate.
+- **Editing at once.** There is no overwrite rule: writes replace
+  the whole file, deletes remove it, exactly like peer file edits.
+  Tool calls run serially through the core actor in one live
+  process; across clones and branches, ordinary git history and
+  merges are the record and the conflict mechanism. Notes are
+  written atomically (temp file + rename), so readers never see a
+  half-written note. `INDEX.md` regeneration is safe-or-skip
+  and advisory: attempted on each write/delete only when git
+  verifies sharing, reported as `index_written` (with
+  `index_error` when skipped) in the tool result, and rebuilt
+  by the next verified write if it fails — the note itself
+  still lands, the previous index is left untouched on
+  unverifiable sharing, and the tool listing is authoritative. The tool refuses symlinked
+  knowledge directories/notes instead of following them, and one
+  unreadable or non-UTF-8 hand-placed note is skipped by listings
+  (it can still be repaired or deleted by topic) rather than
+  blocking the rest. Listing topics round-trip: when files
+  would collide (`guide.md` beside `guide.MD`, or beside
+  `guide.md.md`), the listing uses full file names, and a
+  request naming several notes at once is an explicit
+  ambiguous error rather than a silent pick. Listings read only
+  a bounded prefix of each note for its title, and a note whose
+  file name is not valid UTF-8 gets no (lossy) topic at all.
+- **Seen again.** `chat_context` carries `knowledge` (dir, the
+  index, topics with titles) whenever the project has a folder on
+  this machine; a fresh session's orientation and the "Stop and
+  check chat" refresh instruction say that notes exist and how
+  to list them, without naming topics or titles — both are
+  peer-supplied text, and session guidance stays fixed text
+  (topics and titles remain available as data in
+  `chat_context`/`chat_knowledge`). With no folder, context
+  answers `knowledge: null` rather than inventing notes.
+- **Shared in git.** Notes are committed with the repo: the rest
+  of `.chaos/` (identity, worktrees) stays local, but
+  `.chaos/knowledge/` is excepted from that exclusion, so notes
+  show in `git status` and travel with clones. The product never
+  writes ignore rules itself (see `ARCHITECTURE.md`, Git): on
+  open it checks read-only whether local state is git-excluded
+  and, when it is not (or cannot be verified), logs the exact
+  recommended rules for the user to add to `.git/info/exclude`
+  or `.gitignore` — the snippet in `ARCHITECTURE.md` ("Git") and
+  `project::RECOMMENDED_EXCLUDE_RULES`, which also hides the
+  writer's staging files. Tracked `.gitignore` rules outrank
+  `info/exclude`, so custom tracked rules can hide notes or
+  reopen local paths regardless; check `git status` before
+  committing either way. The generated `INDEX.md` is
+  regenerated on write/delete only when `git check-ignore`
+  verifies shareability, and then lists only notes git does
+  not ignore — committing it must not disclose locally-excluded
+  notes' file names or titles. If sharing cannot be verified,
+  the previous index is left untouched (none is created) and
+  the result reports `index_written: false` with `index_error`.
+  Recommended
+  note shape: `# Title`, then Context / Facts / Decisions /
+  Sources as needed. Module: `crates/core/src/knowledge.rs`;
+  tests: `tests/knowledge.rs`.
 
 ## Refusal and dissent (peers, no CEO)
 
@@ -775,6 +854,13 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   force-release, lazy TTL timeout, refuse-frees-claim, claim views) and
   agent worktrees against a real temp git repo (create/reuse, claim
   snapshot, dirty-removal refusal, branch reuse).
+- `tests/knowledge.rs`: persistent project knowledge (STRM-674):
+  one agent writes a note and another finds and uses it through
+  `chat_context`/`chat_knowledge` without being told its contents,
+  plain rewrites and deletes need no version or gate, bad
+  topics/bodies/ops write nothing, no-folder projects answer
+  honestly, and the fresh-session orientation and the
+  context-refresh instruction name the filed notes.
 - `tests/reactions.rs`: reactions against the fake agent: add and remove
   are idempotent with one event per real change, a reaction wakes nobody
   (the author, a mentioned agent, another agent's message), by default ✅

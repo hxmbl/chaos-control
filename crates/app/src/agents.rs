@@ -1107,13 +1107,19 @@ async fn apply_plan(
             ),
         );
     }
-    if folder.join(project::DIR).is_dir()
-        && let Err(e) = project::exclude_from_git(folder)
-    {
+    // Read-only: never edit the user's Git setup. If local
+    // state is not git-excluded, show the exact rules to add.
+    if folder.join(project::DIR).is_dir() && !project::local_state_is_excluded(folder) {
         crate::debug::log(
-            crate::debug::Level::Error,
+            crate::debug::Level::Warn,
             "project",
-            format!("could not add .chaos/ to .git/info/exclude: {e}"),
+            format!(
+                "local .chaos/ state is not excluded by git in {}; add these rules \
+                 yourself to .git/info/exclude (local) or .gitignore (repo policy) \
+                 to keep it out of git status:\n{}",
+                folder.display(),
+                project::RECOMMENDED_EXCLUDE_RULES
+            ),
         );
     }
     Ok(project)

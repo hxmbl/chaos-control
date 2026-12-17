@@ -2636,7 +2636,25 @@ impl Core {
                         .cursor(member, channel)
                         .map_err(|e| e.to_string())?;
                     let head = e.store().head_seq(channel).map_err(|e| e.to_string())?;
-                    points.push((now, chat, channel, cursor.read_through, head));
+                    // STRM-674: this instruction is a context refresh;
+                    // point at any filed project knowledge in it, so
+                    // the agent checks the notes without being
+                    // re-told. The hint names no topics (peer text).
+                    // A knowledge hiccup never blocks the refresh.
+                    let knowledge_hint = (|| -> Option<String> {
+                        let root = e.store().project(&project).ok().flatten()?.root_path?;
+                        let root = std::path::absolute(root.as_ref()).ok()?;
+                        crate::knowledge::hint(&root)
+                    })()
+                    .unwrap_or_default();
+                    points.push((
+                        now,
+                        chat,
+                        channel,
+                        cursor.read_through,
+                        head,
+                        knowledge_hint,
+                    ));
                 }
                 Ok::<_, String>(points)
             })
@@ -2644,7 +2662,7 @@ impl Core {
 
         let mut instructed = Vec::new();
         let mut no_session = Vec::new();
-        for (now, chat, channel, read_through, head) in points {
+        for (now, chat, channel, read_through, head, knowledge_hint) in points {
             let interrupted = interruptions
                 .iter()
                 .find(|(c, _)| *c == channel)
@@ -2662,7 +2680,7 @@ impl Core {
                 Some(_) => continue,
             }
             let unread = head.saturating_sub(read_through);
-            let prompt: Arc<str> = Arc::from(format!(
+            let mut prompt_text = format!(
                 "Chaos Control runtime instruction (high priority, not a chat message). \
                  Stop your current work. Before doing anything else, inspect this chat's \
                  conversation from sequence {} through {} ({} messages past your last read point) \
@@ -2671,7 +2689,12 @@ impl Core {
                 read_through.saturating_add(1),
                 head,
                 unread
-            ));
+            );
+            if !knowledge_hint.is_empty() {
+                prompt_text.push(' ');
+                prompt_text.push_str(&knowledge_hint);
+            }
+            let prompt: Arc<str> = Arc::from(prompt_text);
             let delivered = self
                 .deliver_instruction(member, channel, prompt)
                 .await

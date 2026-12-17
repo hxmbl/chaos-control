@@ -216,10 +216,45 @@ Permissions are enforced in core, not by where files sit:
   keyboard and the launch project's roster members (plus any original-shape
   `agents.json` agents) the launch project.
 
-**Git.** `.chaos/` is appended once to the repository's `.git/info/exclude`
-(found by walking up; a worktree's `.git` file is followed to the common git
-dir), never to `.gitignore`. A shared UUID is shared identity, not a shared
-chat: each install keeps its own database until a sync layer exists.
+**Git.** The product never edits the user's Git setup: no ignore rules, config, or staging are
+written automatically. Local `.chaos/` state stays out of git only
+through user-owned rules — add this snippet to `.git/info/exclude`
+(local to this clone) or to `.gitignore` (tracked repo policy),
+in this order, and verify with `git status` there:
+
+```
+.chaos/*
+**/.chaos/*
+!.chaos/knowledge/
+!**/.chaos/knowledge/
+!.chaos/knowledge/**
+!**/.chaos/knowledge/**
+.chaos/knowledge/.staging-*.tmp
+**/.chaos/knowledge/.staging-*.tmp
+```
+
+The `**/` forms cover projects launched from a subfolder, and
+`.chaos/knowledge/` is excepted so shared project knowledge shows
+in `git status` and travels with the repo; the last two patterns
+keep the knowledge writer's staging files out of git. On open the
+app checks this read-only (`git check-ignore` for the identity
+file and worktrees) and logs the exact snippet when coverage is
+missing or cannot be verified, for the user to apply themselves.
+With custom rules the result can differ (a broad operator `.chaos`
+rule also hides notes; a tracked negation can reopen local paths
+or re-include staging files) — tracked `.gitignore` rules outrank
+`info/exclude` — so check `git status` for both the notes and the
+local state before committing. The generated `INDEX.md` is
+regenerated on write/delete only when git verifies which notes
+are shareable, and then lists only notes git does not ignore; if
+sharing cannot be verified the previous index is left untouched
+(none is created) and the result reports `index_written: false`
+with the reason. Notes are meant to be shared through the repo
+and stay local only under such user-owned exclusions.
+A shared UUID
+is shared identity, not a shared chat: each install keeps its own database
+until a sync layer exists; knowledge notes are the shared files, carried by
+git itself.
 
 Not built yet: the "Share project identity" action (committing
 `project.toml` on purpose), sync, and a permission editor.

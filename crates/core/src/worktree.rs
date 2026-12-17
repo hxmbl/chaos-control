@@ -601,6 +601,9 @@ mod tests {
         run(&["init", "-q", "-b", "main"]);
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "user.name", "Test"]);
+        // A developer's global commit.gpgsign=true must not make
+        // test commits fail or prompt.
+        run(&["config", "commit.gpgsign", "false"]);
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
         run(&["add", "."]);
         run(&["commit", "-qm", "init"]);

@@ -17,14 +17,26 @@
 //! file and what core remembers about the folder disagree, the app keeps what
 //! it had and asks in the pane.
 //!
-//! `.chaos/` is added to the repository's `.git/info/exclude` (never
-//! `.gitignore`), so nothing shows up in `git status`. Committing the file is
-//! a later, explicit "Share project identity" action.
+//! The product never edits the user's Git setup (ignore rules,
+//! config, staging): see `ARCHITECTURE.md` (Git). For local
+//! `.chaos/` state it only *checks*, read-only via
+//! `git check-ignore`, whether identity/worktrees are already
+//! excluded, and logs the exact recommended rules
+//! ([`RECOMMENDED_EXCLUDE_RULES`]) for the user to add to
+//! `.git/info/exclude` (local to this clone) or a tracked
+//! `.gitignore` (repo policy) when they are missing. The
+//! recommended rules hide local state at any depth while
+//! excepting `.chaos/knowledge/`, so shared project knowledge
+//! travels with the repo; they also hide the knowledge
+//! writer's `.staging-*.tmp` staging files. With custom rules
+//! the result can differ (e.g. a broad operator `.chaos` rule
+//! also hides notes, a tracked knowledge negation can
+//! re-include staging files): check `git status` before
+//! committing either way.
+//! Committing `project.toml` itself remains a later, explicit
+//! "Share project identity" action.
 
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -324,12 +336,35 @@ pub fn file_path(folder: &Path) -> PathBuf {
 
 /// Reads `.chaos/project.toml`. `valid_id` is core's UUID check.
 pub fn read(folder: &Path, valid_id: impl Fn(&str) -> Option<String>) -> FileState {
+    use std::io::Read as _;
     let path = file_path(folder);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileState::Missing,
         Err(e) => return FileState::Unusable(format!("{}: {e}", path.display())),
     };
+    if !meta.is_file() {
+        return FileState::Unusable(format!("{}: not a regular file", path.display()));
+    }
+    const MAX_BYTES: u64 = 64 * 1024;
+    if meta.len() > MAX_BYTES {
+        return FileState::Unusable(format!(
+            "{}: too large ({} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file = match std::fs::OpenOptions::new().read(true).open(&path) {
+        Ok(f) => f,
+        Err(e) => return FileState::Unusable(format!("{}: {e}", path.display())),
+    };
+    let mut text = String::new();
+    if let Err(e) = file.take(MAX_BYTES + 1).read_to_string(&mut text) {
+        return FileState::Unusable(format!("{}: {e}", path.display()));
+    }
+    if text.len() as u64 > MAX_BYTES {
+        return FileState::Unusable(format!("{}: too large", path.display()));
+    }
     parse(&text, valid_id)
 }
 
@@ -382,71 +417,49 @@ pub fn write(folder: &Path, target: &Target) -> std::io::Result<()> {
     std::fs::rename(tmp, file_path(folder))
 }
 
-// ---------- git ----------
+// ---------- git (read-only) ----------
 
-/// The directory git reads `info/exclude` from for the repository holding
-/// `folder`, if any. Walks up to the repository root. A `.git` *file*
-/// (worktrees, submodules) points at the real git dir with `gitdir: ...`; a
-/// worktree's git dir has a `commondir` file naming the shared one, which is
-/// where `info/exclude` lives.
-pub fn git_common_dir(folder: &Path) -> Option<PathBuf> {
-    let start = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    for dir in start.ancestors() {
-        let dot_git = dir.join(".git");
-        if dot_git.is_dir() {
-            return Some(dot_git);
-        }
-        if dot_git.is_file() {
-            let text = std::fs::read_to_string(&dot_git).ok()?;
-            let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
-            let gitdir = dir.join(gitdir);
-            let common = std::fs::read_to_string(gitdir.join("commondir"))
-                .ok()
-                .map(|c| gitdir.join(c.trim()));
-            return Some(common.unwrap_or(gitdir));
-        }
-    }
-    None
+/// Rules the user can add to `.git/info/exclude` (local to this
+/// clone) or to a tracked `.gitignore` (repo policy) so local
+/// `.chaos/` state stays out of git while shared knowledge
+/// notes travel with the repo. The product never writes these
+/// rules itself (see `ARCHITECTURE.md`, Git): it only checks,
+/// read-only, whether they are already in effect and shows
+/// this exact snippet when they are missing.
+pub const RECOMMENDED_EXCLUDE_RULES: &str = "\
+.chaos/*
+**/.chaos/*
+!.chaos/knowledge/
+!**/.chaos/knowledge/
+!.chaos/knowledge/**
+!**/.chaos/knowledge/**
+.chaos/knowledge/.staging-*.tmp
+**/.chaos/knowledge/.staging-*.tmp";
+
+/// Whether git currently ignores `path` under `folder`:
+/// `true` only on a clean `git check-ignore` hit (exit 0). Any
+/// failure to run or interpret git counts as not excluded, so
+/// the caller shows the recommended rules instead of assuming.
+fn git_ignores(folder: &Path, path: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["check-ignore", "-q", "--", path])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.code() == Some(0))
+        .unwrap_or(false)
 }
 
-/// Whether an exclude file already ignores `.chaos/`.
-fn excludes_chaos(text: &str) -> bool {
-    text.lines()
-        .map(str::trim)
-        .any(|l| matches!(l, ".chaos" | ".chaos/" | "/.chaos" | "/.chaos/"))
-}
-
-/// Adds `.chaos/` to the repository's `info/exclude` once. Returns whether it
-/// changed the file. Never touches `.gitignore`; does nothing outside a repo.
-pub fn exclude_from_git(folder: &Path) -> std::io::Result<bool> {
-    let Some(git) = git_common_dir(folder) else {
-        return Ok(false);
-    };
-    let info = git.join("info");
-    let path = info.join("exclude");
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    if excludes_chaos(&existing) {
-        return Ok(false);
-    }
-    std::fs::create_dir_all(&info)?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    let lead = if existing.is_empty() || existing.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    write!(
-        f,
-        "{lead}# Chaos Control project identity (local unless shared)\n.chaos/\n"
-    )?;
-    Ok(true)
+/// Whether local `.chaos/` state is currently git-excluded at
+/// `folder` (identity and worktrees both ignored). Read-only:
+/// this never writes ignore rules, config, or anything else.
+pub fn local_state_is_excluded(folder: &Path) -> bool {
+    git_ignores(folder, ".chaos/project.toml") && git_ignores(folder, ".chaos/worktrees")
 }
 
 #[cfg(test)]
@@ -753,70 +766,108 @@ mod tests {
     }
 
     #[test]
-    fn exclude_is_appended_once_and_gitignore_is_untouched() {
-        let repo = temp("exclude");
+    fn local_state_is_excluded_reflects_git_rules() {
+        let repo = temp("exclude-detect");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
         std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        // Isolate from developer-wide ignores (core.excludesFile).
+        let cfg = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["config", "core.excludesFile", ""])
+            .output()
+            .unwrap();
+        assert!(cfg.status.success(), "git config core.excludesFile");
+        // No rules yet: local state would show in git status.
+        assert!(!local_state_is_excluded(&repo));
+        // The user applies the recommended rules (here in
+        // info/exclude): detection now reports covered, from
+        // the repo root and from a subfolder alike.
         std::fs::write(
             repo.join(".git/info/exclude"),
-            "# git ls-files --others\n*.log",
+            format!("{RECOMMENDED_EXCLUDE_RULES}\n"),
         )
         .unwrap();
-        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        assert!(local_state_is_excluded(&repo));
         let sub = repo.join("crates/app");
         std::fs::create_dir_all(&sub).unwrap();
-        assert!(exclude_from_git(&repo).unwrap());
-        assert!(!exclude_from_git(&repo).unwrap(), "idempotent");
-        assert!(
-            !exclude_from_git(&sub).unwrap(),
-            "found from a subfolder too"
-        );
-        let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        assert_eq!(text.matches(".chaos/").count(), 1);
-        assert!(text.starts_with("# git ls-files --others\n*.log\n"));
-        assert_eq!(
-            std::fs::read_to_string(repo.join(".gitignore")).unwrap(),
-            "target/\n"
-        );
+        assert!(local_state_is_excluded(&sub), "found from a subfolder too");
+        // Covering only identity is not enough.
+        std::fs::write(repo.join(".git/info/exclude"), ".chaos/project.toml\n").unwrap();
+        assert!(!local_state_is_excluded(&repo));
+        std::fs::write(repo.join(".git/info/exclude"), "").unwrap();
+        assert!(!local_state_is_excluded(&repo));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn exclude_creates_info_and_respects_an_existing_entry() {
-        let repo = temp("exclude-new");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        assert!(exclude_from_git(&repo).unwrap());
-        assert!(repo.join(".git/info/exclude").is_file());
-        let other = temp("exclude-existing");
-        std::fs::create_dir_all(other.join(".git/info")).unwrap();
-        std::fs::write(other.join(".git/info/exclude"), "/.chaos\n").unwrap();
-        assert!(!exclude_from_git(&other).unwrap());
-        let none = temp("no-repo");
-        assert!(!exclude_from_git(&none).unwrap());
-        for d in [repo, other, none] {
-            let _ = std::fs::remove_dir_all(d);
+    fn recommended_rules_hide_local_state_but_share_knowledge() {
+        // The snippet detection shows the user is exactly the
+        // contract the knowledge index relies on: local state
+        // and writer staging files ignored, notes visible.
+        let repo = temp("exclude-recommended");
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let cfg = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["config", "core.excludesFile", ""])
+            .output()
+            .unwrap();
+        assert!(cfg.status.success(), "git config core.excludesFile");
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            format!("{RECOMMENDED_EXCLUDE_RULES}\n"),
+        )
+        .unwrap();
+        for prefix in ["", "subproject/"] {
+            for (path, ignored) in [
+                (".chaos/project.toml", true),
+                (".chaos/worktrees/agent/work.md", true),
+                (".chaos/knowledge/INDEX.md", false),
+                (".chaos/knowledge/guide.md", false),
+                (".chaos/knowledge/.staging-note.tmp", true),
+            ] {
+                let path = format!("{prefix}{path}");
+                let result = std::process::Command::new("git")
+                    .current_dir(&repo)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .args(["-c", "core.excludesFile=", "check-ignore", "--quiet", "--"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    result.status.code(),
+                    Some(if ignored { 0 } else { 1 }),
+                    "{path}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
         }
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn worktrees_exclude_in_the_common_git_dir() {
-        let main = temp("wt-main");
-        std::fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
-        std::fs::write(main.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
-        let wt = temp("wt-feature");
-        std::fs::write(
-            wt.join(".git"),
-            format!(
-                "gitdir: {}\n",
-                main.join(".git/worktrees/feature").display()
-            ),
-        )
-        .unwrap();
-        assert!(exclude_from_git(&wt).unwrap());
-        let text = std::fs::read_to_string(main.join(".git/info/exclude")).unwrap();
-        assert!(text.contains(".chaos/"));
-        assert!(!wt.join(".git/info").exists());
-        for d in [main, wt] {
-            let _ = std::fs::remove_dir_all(d);
-        }
+    fn local_state_is_excluded_outside_a_repo_is_false() {
+        let none = temp("exclude-detect-none");
+        assert!(!local_state_is_excluded(&none));
+        let _ = std::fs::remove_dir_all(&none);
     }
 }

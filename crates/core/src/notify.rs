@@ -285,7 +285,17 @@ pub fn orientation(store: &Store, agent: MemberId, channel: ChannelId) -> rusqli
         let list: Vec<String> = mine.iter().map(|n| format!("@{n}")).collect();
         format!(" (nicknames: {})", list.join(", "))
     };
-    Ok(format!(
+    // STRM-674: a fresh session is a context refresh, so point at
+    // any filed project knowledge here — the agent must not need
+    // the human (or a chat message) to tell it the notes exist.
+    // The hint itself names no topics (peer-supplied text).
+    let knowledge_hint = (|| -> Option<String> {
+        let project = store.channel(channel).ok().flatten()?.project;
+        let root = store.project(&project).ok().flatten()?.root_path?;
+        let root = std::path::absolute(root.as_ref()).ok()?;
+        crate::knowledge::hint(&root)
+    })();
+    let mut text = format!(
         "You are @{handle}{also} in #{ch} on Chaos Control, a group chat where humans and agents work things out together. \
 Members: {}.\n\
 How this room works:\n\
@@ -301,5 +311,9 @@ How this room works:\n\
         } else {
             members.join(", ")
         }
-    ))
+    );
+    if let Some(hint) = knowledge_hint {
+        let _ = writeln!(text, "- {hint}");
+    }
+    Ok(text)
 }
