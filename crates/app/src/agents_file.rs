@@ -131,6 +131,16 @@ pub fn remove_member(path: &Path, harness: &str, model: Option<&str>) -> io::Res
     edit(path, |members| members.retain(|v| !is(v, harness, model)))
 }
 
+/// Takes `entry` out of `members` only if it is still exactly the entry we
+/// inserted (same key and name, no extra fields). A newer operator edit to the
+/// same key is preserved.
+pub fn remove_member_if_same(path: &Path, entry: &Entry) -> io::Result<()> {
+    edit(path, |members| {
+        let untouched = entry.to_json();
+        members.retain(|v| !(is(v, &entry.harness, entry.model.as_deref()) && v == &untouched))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

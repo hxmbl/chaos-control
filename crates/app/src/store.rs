@@ -2523,14 +2523,9 @@ impl ChatStore {
                     if inserted {
                         let rolled_back = {
                             let path = path.clone();
+                            let entry = entry.clone();
                             cx.background_executor()
-                                .spawn(async move {
-                                    agents_file::remove_member(
-                                        &path,
-                                        &entry.harness,
-                                        entry.model.as_deref(),
-                                    )
-                                })
+                                .spawn(async move { agents_file::remove_member_if_same(&path, &entry) })
                                 .await
                         };
                         if let Err(re) = rolled_back {
@@ -2726,22 +2721,15 @@ impl ChatStore {
         let path = attached.link.agents_path.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            if let Some((harness, model)) = key.clone() {
+            // Revoke in core without waiting for roster-file I/O: Agent Status
+            // already hides the member, and blocking revocation on the file lock
+            // or slow storage would leave an authorized session live.
+            let file_task = key.clone().map(|(harness, model)| {
                 let bg_path = path.clone();
-                let removed_file = cx
-                    .background_executor()
-                    .spawn(async move {
-                        agents_file::remove_member(&bg_path, &harness, model.as_deref())
-                    })
-                    .await;
-                if let Err(e) = removed_file {
-                    crate::debug::log(
-                        crate::debug::Level::Error,
-                        "config",
-                        format!("could not update the members in {}: {e}", path.display()),
-                    );
-                }
-            }
+                cx.background_executor().spawn(async move {
+                    agents_file::remove_member(&bg_path, &harness, model.as_deref())
+                })
+            });
             if let Some(project) = project
                 && let Err(e) = core.remove_member(&project, member).await
             {
@@ -2749,6 +2737,17 @@ impl ChatStore {
                     store.system_note(&format!("Could not remove that member: {e}"), cx)
                 })
                 .ok();
+            }
+            // Keep the same-key add guard until file removal settles, so a
+            // delayed delete cannot erase a re-add's persisted entry.
+            if let Some(task) = file_task
+                && let Err(e) = task.await
+            {
+                crate::debug::log(
+                    crate::debug::Level::Error,
+                    "config",
+                    format!("could not update the members in {}: {e}", path.display()),
+                );
             }
             if let Some(key) = key {
                 this.update(cx, |store, _| {
