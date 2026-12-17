@@ -62,7 +62,7 @@ fn is(entry: &Value, harness: &str, model: Option<&str>) -> bool {
 
 /// Applies `change` to the file's `members` array (created if missing) and
 /// writes the file back. A missing file starts as `{}`.
-fn edit(path: &Path, change: impl FnOnce(&mut Vec<Value>)) -> io::Result<()> {
+fn edit<T>(path: &Path, change: impl FnOnce(&mut Vec<Value>) -> T) -> io::Result<T> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| {
@@ -84,14 +84,15 @@ fn edit(path: &Path, change: impl FnOnce(&mut Vec<Value>)) -> io::Result<()> {
         Some(Value::Array(list)) => list,
         _ => Vec::new(),
     };
-    change(&mut members);
+    let result = change(&mut members);
     obj.insert("members".into(), Value::Array(members));
     if let Some(dir) = path.parent() {
         chaos_core::permissions::ensure_private_dir(dir)?;
     }
     let mut text = serde_json::to_string_pretty(&root).map_err(io::Error::other)?;
     text.push('\n');
-    chaos_core::model_cache::write_atomic(path, text.as_bytes())
+    chaos_core::model_cache::write_atomic(path, text.as_bytes())?;
+    Ok(result)
 }
 
 /// Replaces the whole `members` list (a fresh project's seeded roster, or the
@@ -111,15 +112,22 @@ pub fn set_members(path: &Path, list: &[Entry]) -> io::Result<()> {
 }
 
 /// Adds `entry` to `members` unless it is already there.
-pub fn add_member(path: &Path, entry: &Entry) -> io::Result<()> {
+///
+/// Returns whether this call inserted the entry. `false` means a matching
+/// entry was already present (and was left untouched, preserving any extra
+/// fields it carried).
+pub fn add_member(path: &Path, entry: &Entry) -> io::Result<bool> {
+    let mut inserted = false;
     edit(path, |members| {
         if !members
             .iter()
             .any(|v| is(v, &entry.harness, entry.model.as_deref()))
         {
             members.push(entry.to_json());
+            inserted = true;
         }
-    })
+    })?;
+    Ok(inserted)
 }
 
 /// Takes `harness` running `model` out of `members`.
@@ -162,10 +170,10 @@ mod tests {
     #[test]
     fn a_missing_file_is_created_with_the_members() {
         let path = temp_file("create");
-        add_member(&path, &Entry::new("codex", None, "Codex default")).unwrap();
-        add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap();
-        // Adding the same member twice keeps one.
-        add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap();
+        assert!(add_member(&path, &Entry::new("codex", None, "Codex default")).unwrap());
+        assert!(add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap());
+        // Adding the same member twice keeps one and reports no insertion.
+        assert!(!add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap());
         assert_eq!(
             read(&path),
             json!({"members": [

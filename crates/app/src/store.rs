@@ -2499,40 +2499,47 @@ impl ChatStore {
                     .spawn(async move { agents_file::add_member(&path, &entry) })
                     .await
             };
-            if let Err(e) = saved {
-                this.update(cx, |store, cx| {
-                    store.done_adding(&key);
-                    store.system_note(
-                        &format!("Could not save that model to agents.json: {e}"),
-                        cx,
-                    )
-                })
-                .ok();
-                return;
-            }
+            let inserted = match saved {
+                Ok(inserted) => inserted,
+                Err(e) => {
+                    this.update(cx, |store, cx| {
+                        store.done_adding(&key);
+                        store.system_note(
+                            &format!("Could not save that model to agents.json: {e}"),
+                            cx,
+                        )
+                    })
+                    .ok();
+                    return;
+                }
+            };
             let added = agents::add_member(core, h, model, name, main).await;
             let added = match added {
                 Ok(linked) => Ok(linked),
                 Err(e) => {
-                    // Finish the rollback before the member can be added again.
-                    let rolled_back = {
-                        let path = path.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                agents_file::remove_member(
-                                    &path,
-                                    &entry.harness,
-                                    entry.model.as_deref(),
-                                )
-                            })
-                            .await
-                    };
-                    if let Err(re) = rolled_back {
-                        crate::debug::log(
-                            crate::debug::Level::Error,
-                            "config",
-                            format!("could not update the members in {}: {re}", path.display()),
-                        );
+                    // Only roll back an entry this attempt inserted. A pre-existing
+                    // entry (e.g. a configured model that failed to enroll at startup)
+                    // must keep its extra fields; removing it would silently drop them.
+                    if inserted {
+                        let rolled_back = {
+                            let path = path.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    agents_file::remove_member(
+                                        &path,
+                                        &entry.harness,
+                                        entry.model.as_deref(),
+                                    )
+                                })
+                                .await
+                        };
+                        if let Err(re) = rolled_back {
+                            crate::debug::log(
+                                crate::debug::Level::Error,
+                                "config",
+                                format!("could not update the members in {}: {re}", path.display()),
+                            );
+                        }
                     }
                     Err(e)
                 }
