@@ -12,11 +12,7 @@
 //! typo the user is in the middle of fixing can't cost them the file. Writes
 //! are atomic (a temporary file renamed over the old one) and one at a time.
 
-use std::{
-    io,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{io, path::Path, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -62,7 +58,7 @@ fn is(entry: &Value, harness: &str, model: Option<&str>) -> bool {
 
 /// Applies `change` to the file's `members` array (created if missing) and
 /// writes the file back. A missing file starts as `{}`.
-fn edit(path: &Path, change: impl FnOnce(&mut Vec<Value>)) -> io::Result<()> {
+fn edit<T>(path: &Path, change: impl FnOnce(&mut Vec<Value>) -> T) -> io::Result<T> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| {
@@ -84,14 +80,15 @@ fn edit(path: &Path, change: impl FnOnce(&mut Vec<Value>)) -> io::Result<()> {
         Some(Value::Array(list)) => list,
         _ => Vec::new(),
     };
-    change(&mut members);
+    let result = change(&mut members);
     obj.insert("members".into(), Value::Array(members));
     if let Some(dir) = path.parent() {
         chaos_core::permissions::ensure_private_dir(dir)?;
     }
     let mut text = serde_json::to_string_pretty(&root).map_err(io::Error::other)?;
     text.push('\n');
-    chaos_core::model_cache::write_atomic(path, text.as_bytes())
+    chaos_core::model_cache::write_atomic(path, text.as_bytes())?;
+    Ok(result)
 }
 
 /// Replaces the whole `members` list (a fresh project's seeded roster, or the
@@ -111,15 +108,22 @@ pub fn set_members(path: &Path, list: &[Entry]) -> io::Result<()> {
 }
 
 /// Adds `entry` to `members` unless it is already there.
-pub fn add_member(path: &Path, entry: &Entry) -> io::Result<()> {
+///
+/// Returns whether this call inserted the entry. `false` means a matching
+/// entry was already present (and was left untouched, preserving any extra
+/// fields it carried).
+pub fn add_member(path: &Path, entry: &Entry) -> io::Result<bool> {
+    let mut inserted = false;
     edit(path, |members| {
         if !members
             .iter()
             .any(|v| is(v, &entry.harness, entry.model.as_deref()))
         {
             members.push(entry.to_json());
+            inserted = true;
         }
-    })
+    })?;
+    Ok(inserted)
 }
 
 /// Takes `harness` running `model` out of `members`.
@@ -127,21 +131,14 @@ pub fn remove_member(path: &Path, harness: &str, model: Option<&str>) -> io::Res
     edit(path, |members| members.retain(|v| !is(v, harness, model)))
 }
 
-/// Runs a write off the UI thread; a failure is printed (the roster change
-/// itself already happened in core).
-pub fn in_background(
-    path: Arc<Path>,
-    write: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
-) {
-    std::thread::spawn(move || {
-        if let Err(e) = write(&path) {
-            crate::debug::log(
-                crate::debug::Level::Error,
-                "config",
-                format!("could not update the members in {}: {e}", path.display()),
-            );
-        }
-    });
+/// Takes `entry` out of `members` only if it is still exactly the entry we
+/// inserted (same key and name, no extra fields). A newer operator edit to the
+/// same key is preserved.
+pub fn remove_member_if_same(path: &Path, entry: &Entry) -> io::Result<()> {
+    edit(path, |members| {
+        let untouched = entry.to_json();
+        members.retain(|v| !(is(v, &entry.harness, entry.model.as_deref()) && v == &untouched))
+    })
 }
 
 #[cfg(test)]
@@ -162,10 +159,10 @@ mod tests {
     #[test]
     fn a_missing_file_is_created_with_the_members() {
         let path = temp_file("create");
-        add_member(&path, &Entry::new("codex", None, "Codex default")).unwrap();
-        add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap();
-        // Adding the same member twice keeps one.
-        add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap();
+        assert!(add_member(&path, &Entry::new("codex", None, "Codex default")).unwrap());
+        assert!(add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap());
+        // Adding the same member twice keeps one and reports no insertion.
+        assert!(!add_member(&path, &Entry::new("fx", Some("big-2"), "Big Two")).unwrap());
         assert_eq!(
             read(&path),
             json!({"members": [
