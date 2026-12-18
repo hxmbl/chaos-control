@@ -599,10 +599,10 @@ stay pending and answerable.
   no timeout, and the old execution's `session.execution.*` event, which names
   only the session, would settle it.
 - **ACP v1/v2.** Permission requests whose tool kind is `Read`, `Search` or
-  `Think` are answered at once through `adapter::auto_allow` (allow-once, else
-  allow-always, else the first option); **the predicate is kind-based and does
-  not check MCP origin**. Every other permission-required request goes to the
-  approval broker, which replies with the user's provider-honored option ID or
+  `Think` are answered at once through `adapter::auto_allow` only when the tool
+  name is present and is not MCP-origin. Missing or empty names, MCP-origin
+  names, and every other permission-required request go to the approval broker,
+  which replies with the user's provider-honored option ID or
   fails closed (no broker, error, correlation mismatch or unresolved decision
   → `cancelled`, no execution claimed). CC-owned ids use a nanosecond timestamp
   plus an atomic counter, so concurrent requests on one session cannot collide.
@@ -657,7 +657,7 @@ own sandbox and approval rules.
 |---|---|---|
 | Transport/session | ACP v1 and v2 remain separate protocol adapters; v2 is negotiated when offered. | `crates/core/src/acp.rs`, `acp_v2.rs`; version negotiation above. |
 | Permission reply shape | Provider option IDs and their allow/reject kind are passed through; selected reject options are recorded `Denied`, unresolved/failed requests `NotSent`/`Failed`. `Cancelled` when none offered or when mediation fails closed. | `v1_broker_answer`, `v2_broker_answer`; `adapter::auto_allow` for the kind-based fast path. |
-| Dispatch | Read/Search/Think auto-allowed without a decision; every other approval-required request surfaced to the user or denied when no user is available. | `tests/scenarios.rs`, `tests/v2.rs`; matrix above. |
+| Dispatch | Named, non-MCP Read/Search/Think requests are auto-allowed without a decision; missing/empty or MCP-origin names, and every other approval-required request, are surfaced to the user or denied when no user is available. | `tests/scenarios.rs`, `tests/v2.rs`; matrix above. |
 | Chat tools | Injected over the negotiated transport and intentionally auto-allowed/provider-native. | `chat_tools` injection in `acp.rs`/`acp_v2.rs`/`opencode_v2.rs`. |
 | Trust level | ACP's protocol approval message is not proof that CC intercepted every protected operation. | STRM-612 issue text; matrix above. |
 

@@ -741,7 +741,7 @@ pub(crate) fn start_with_in(
         .map_err(|e| e.to_string())?;
     let runtime_elapsed = start_time.elapsed();
     crate::debug::log(
-        crate::debug::Level::Info,
+        crate::debug::Level::Debug,
         "startup",
         format!(
             "tokio runtime created in {:.0}ms",
@@ -771,7 +771,7 @@ pub(crate) fn start_with_in(
         .collect();
     let cache_elapsed = cache_start.elapsed();
     crate::debug::log(
-        crate::debug::Level::Info,
+        crate::debug::Level::Debug,
         "startup",
         format!(
             "model cache loaded in {:.0}ms ({} harnesses)",
@@ -803,7 +803,7 @@ pub(crate) fn start_with_in(
     let (core, events) = runtime.block_on(Core::start(host, Arc::new(SystemClock)))?;
     let core_elapsed = core_start.elapsed();
     crate::debug::log(
-        crate::debug::Level::Info,
+        crate::debug::Level::Debug,
         "startup",
         format!("Core::start completed in {:.0}ms", core_elapsed.as_millis()),
     );
@@ -978,6 +978,7 @@ pub(crate) fn start_with_in(
                 plain_agents,
             )
             .await;
+            let open_elapsed = open_start.elapsed();
             // Every adapter startup is going to build is registered now, so
             // release dispatches recovery held while the roster was empty
             // (STRM-810). Doing it on both paths also releases the hold when
@@ -985,6 +986,14 @@ pub(crate) fn start_with_in(
             let _ = core.roster_ready().await;
             match opened {
                 Ok((open, confirm, human, agents, dormant)) => {
+                    crate::debug::log(
+                        crate::debug::Level::Debug,
+                        "startup",
+                        format!(
+                            "project open (open_cwd) completed in {:.0}ms",
+                            open_elapsed.as_millis()
+                        ),
+                    );
                     let known = core.projects().await.unwrap_or_default();
                     Ok::<_, String>((core, events, open, known, confirm, human, agents, dormant))
                 }
@@ -1001,15 +1010,6 @@ pub(crate) fn start_with_in(
                 }
             }
         })?;
-    let open_elapsed = open_start.elapsed();
-    crate::debug::log(
-        crate::debug::Level::Info,
-        "startup",
-        format!(
-            "project open (open_cwd) completed in {:.0}ms",
-            open_elapsed.as_millis()
-        ),
-    );
     Ok(CoreLink {
         core,
         folder,
