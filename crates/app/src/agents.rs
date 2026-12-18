@@ -566,6 +566,7 @@ pub(crate) fn mark_unavailable_last_active(rec: &mut recents::RecentsFile, data_
 }
 
 pub fn start() -> Result<Option<CoreLink>, StartError> {
+    let start_time = std::time::Instant::now();
     let data = data_dir();
     let mut rec = recents::load(&data);
     mark_unavailable_last_active(&mut rec, &data);
@@ -643,19 +644,24 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
     );
     match start_with_in(config, found, path, data, folder) {
         Ok(link) => {
+            let elapsed = start_time.elapsed();
             crate::debug::log(
                 crate::debug::Level::Success,
                 "runtime",
-                "agent runtime started",
+                format!("agent runtime started in {:.0}ms", elapsed.as_millis()),
             );
             Ok(Some(link))
         }
         Err(e @ StartError::NewerData(_)) => Err(e),
         Err(e) => {
+            let elapsed = start_time.elapsed();
             crate::debug::log(
                 crate::debug::Level::Error,
                 "startup",
-                format!("agent runtime did not start: {e}"),
+                format!(
+                    "agent runtime did not start: {e} ({:.0}ms elapsed)",
+                    elapsed.as_millis()
+                ),
             );
             Ok(None)
         }
@@ -726,12 +732,22 @@ pub(crate) fn start_with_in(
     data: PathBuf,
     folder: PathBuf,
 ) -> Result<CoreLink, StartError> {
+    let start_time = std::time::Instant::now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("chaos-core")
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    let runtime_elapsed = start_time.elapsed();
+    crate::debug::log(
+        crate::debug::Level::Info,
+        "startup",
+        format!(
+            "tokio runtime created in {:.0}ms",
+            runtime_elapsed.as_millis()
+        ),
+    );
     let bridge = std::env::current_exe().ok().map(|command| BridgeCommand {
         command,
         args: vec!["mcp-bridge".into()],
@@ -743,6 +759,7 @@ pub(crate) fn start_with_in(
         ..HostConfig::default()
     };
     let model_cache_dir = model_cache::dir(&data);
+    let cache_start = std::time::Instant::now();
     let cached_models: HashMap<&'static str, CachedModels> = harnesses
         .iter()
         .filter_map(|h| {
@@ -752,6 +769,16 @@ pub(crate) fn start_with_in(
             ))
         })
         .collect();
+    let cache_elapsed = cache_start.elapsed();
+    crate::debug::log(
+        crate::debug::Level::Info,
+        "startup",
+        format!(
+            "model cache loaded in {:.0}ms ({} harnesses)",
+            cache_elapsed.as_millis(),
+            cached_models.len()
+        ),
+    );
     let AgentsConfig {
         human: human_config,
         members: file_members,
@@ -772,7 +799,15 @@ pub(crate) fn start_with_in(
         name: human_name.to_string(),
     };
     // Started on its own so a refusal keeps its type (see `start`).
+    let core_start = std::time::Instant::now();
     let (core, events) = runtime.block_on(Core::start(host, Arc::new(SystemClock)))?;
+    let core_elapsed = core_start.elapsed();
+    crate::debug::log(
+        crate::debug::Level::Info,
+        "startup",
+        format!("Core::start completed in {:.0}ms", core_elapsed.as_millis()),
+    );
+    let open_start = std::time::Instant::now();
     let (core, events, open, known_projects, confirm, human, agents, dormant) =
         runtime.block_on(async {
             async fn open_cwd(
@@ -966,6 +1001,15 @@ pub(crate) fn start_with_in(
                 }
             }
         })?;
+    let open_elapsed = open_start.elapsed();
+    crate::debug::log(
+        crate::debug::Level::Info,
+        "startup",
+        format!(
+            "project open (open_cwd) completed in {:.0}ms",
+            open_elapsed.as_millis()
+        ),
+    );
     Ok(CoreLink {
         core,
         folder,
