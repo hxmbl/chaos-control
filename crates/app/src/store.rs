@@ -1311,6 +1311,32 @@ impl ChatStore {
             .and_then(|s| s.presence.clone())
     }
 
+    /// Whether `agent` is actively working a turn in any channel of the open
+    /// project (STRM-802). Aggregated across channels so a glance at Agent
+    /// Status answers "is it doing something?" without hovering, expanding, or
+    /// reading logs. Removed agents and statuses from other projects are ignored.
+    pub fn agent_working(&self, agent: Id) -> bool {
+        let Some(attached) = self.core.as_ref() else {
+            return false;
+        };
+        let Some(member) = core_member(agent) else {
+            return false;
+        };
+        let open: HashSet<ct::ChannelId> = attached
+            .link
+            .open
+            .as_ref()
+            .map(|o| o.channels.iter().map(|c| c.id).collect())
+            .unwrap_or_default();
+        agent_working_in(
+            attached
+                .agent_statuses
+                .iter()
+                .filter(|((m, ch), _)| *m == member && open.contains(ch))
+                .map(|(_, s)| s),
+        )
+    }
+
     /// Runs a lifecycle control from the Agent Status surface and reports the
     /// runtime's honest outcome as a local note in the channel where it was
     /// asked. No note claims a guaranteed stop, rollback, or context compliance.
@@ -4715,6 +4741,18 @@ fn is_working_presence(presence: &str) -> bool {
         || presence.starts_with("working:")
 }
 
+/// True when any status shows an Active agent with a working presence: the
+/// signal behind the per-agent working badge (STRM-802). Sleeping, red, retry
+/// and explicit idle presences do not count, so the badge means "a turn is
+/// actually in flight".
+fn agent_working_in<'a>(
+    statuses: impl IntoIterator<Item = &'a chaos_core::engine::AgentStatus>,
+) -> bool {
+    statuses.into_iter().any(|s| {
+        s.glow == ct::Glow::Active && s.presence.as_deref().is_some_and(is_working_presence)
+    })
+}
+
 /// True when a presence carries no information beyond "a turn is
 /// running": the bare agent-set `working` or the engine's no-activity
 /// fallback (STRM-797). Flips to and from these are not log-worthy.
@@ -5010,6 +5048,55 @@ fn row_at(by_seq: &BTreeMap<ct::Seq, usize>, seq: ct::Seq) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(glow: ct::Glow, presence: Option<&str>) -> chaos_core::engine::AgentStatus {
+        chaos_core::engine::AgentStatus {
+            agent: ct::MemberId(1),
+            channel: ct::ChannelId(1),
+            glow,
+            presence: presence.map(Arc::from),
+        }
+    }
+
+    #[test]
+    fn agent_working_in_needs_active_glow_and_a_working_presence() {
+        // Only a turn actually in flight counts (STRM-802).
+        assert!(agent_working_in([&status(
+            ct::Glow::Active,
+            Some("working: Reading the CI logs")
+        )]));
+        assert!(agent_working_in([&status(
+            ct::Glow::Active,
+            Some("working (no activity reported)")
+        )]));
+        assert!(agent_working_in([&status(
+            ct::Glow::Active,
+            Some("working")
+        )]));
+
+        // Ready-but-idle, sleeping and red are not "doing something".
+        assert!(!agent_working_in([&status(ct::Glow::Active, None)]));
+        assert!(!agent_working_in([&status(
+            ct::Glow::Active,
+            Some("working directory ready")
+        )]));
+        assert!(!agent_working_in([&status(
+            ct::Glow::Sleeping,
+            Some("working: stale note")
+        )]));
+        assert!(!agent_working_in([&status(
+            ct::Glow::Unresponsive,
+            Some("working: before it failed")
+        )]));
+        assert!(!agent_working_in(std::iter::empty()));
+
+        // Any one channel working is enough across an agent's statuses.
+        let statuses = [
+            status(ct::Glow::Sleeping, None),
+            status(ct::Glow::Active, Some("working: thinking")),
+        ];
+        assert!(agent_working_in(statuses.iter()));
+    }
 
     #[test]
     fn parse_diff_stat_reads_file_rows_and_skips_the_summary() {

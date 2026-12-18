@@ -5,17 +5,20 @@
 //! The Agents section lists the project's members: each row is a model's
 //! name with its harness's mark and its status dot (green active, blue
 //! sleeping, red missing or unresponsive), and a remove button on hover for
-//! roster members. The last row, "Add a model", opens the model picker.
+//! roster members. A "working" badge on the row shows, at a glance, which
+//! agents are actively running a turn across any of the open project's chats
+//! (STRM-802). The last row, "Add a model", opens the model picker.
 //!
 //! The wireframe's catch-up card ("Summarizing what happened while you were
 //! gone…") is not drawn until summaries exist: a card that shimmers forever
 //! for a feature that isn't there reads as fake, and it repainted every frame.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, Context, Corner, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, SharedString, Window, anchored, deferred, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, Corner, Entity, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, anchored, deferred, div,
+    linear, prelude::*, px,
 };
 use ui::{
     ActiveTheme, Elevation, Ellipsis, IconName, Theme, Tooltip, TooltipText, TypeStyleExt,
@@ -332,6 +335,9 @@ impl Render for RightSidebar {
             .map(|a| {
                 let seen = self.store.read(cx).agent_seen(channel, a.id);
                 let presence = self.store.read(cx).agent_presence(channel, a.id);
+                // Ambient "doing something" signal (STRM-802): live across
+                // every channel of the open project, not just the one on screen.
+                let working = self.store.read(cx).agent_working(a.id);
                 let mut label = a.status_line();
                 let nicks = self.store.read(cx).agent_nicknames(a.id);
                 if !nicks.is_empty() {
@@ -355,6 +361,7 @@ impl Render for RightSidebar {
                     a.removable,
                     seen,
                     presence,
+                    working,
                 )
             })
             .collect();
@@ -788,7 +795,7 @@ impl Render for RightSidebar {
                             .max_h(px(MENTION_ROW * 6.))
                             .overflow_y_scroll()
                             .children(agents.into_iter().map(
-                                |(id, name, brand, state, label, removable, seen, presence)| {
+                                |(id, name, brand, state, label, removable, seen, presence, working)| {
                                     let hovered = self.hovered_agent == Some(id);
                                     let dot = t.agent_state(state);
                                     let presence = presence
@@ -838,6 +845,35 @@ impl Render for RightSidebar {
                                                     )
                                                 }),
                                         )
+                                        // Always-visible, per-agent "doing
+                                        // something" signal (STRM-802). A soft
+                                        // pulse makes a live turn read at a
+                                        // glance, without hovering, expanding,
+                                        // or reading logs.
+                                        .when(working, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(space::X1)
+                                                    .py(space::X0_5)
+                                                    .rounded(radius::SM)
+                                                    .type_style(text::CAPTION)
+                                                    .font_weight(text::MEDIUM)
+                                                    .with_animation(
+                                                        ("agent-working", id.0 as usize),
+                                                        Animation::new(Duration::from_millis(1400))
+                                                            .repeat()
+                                                            .with_easing(linear),
+                                                        move |el, pulse| {
+                                                            el.bg(
+                                                                t.accent.opacity(0.10 + 0.12 * pulse),
+                                                            )
+                                                            .text_color(t.accent)
+                                                            .child("working")
+                                                        },
+                                                    ),
+                                            )
+                                        })
                                         // Seen everything in the open
                                         // channel: a quiet check. Behind: how
                                         // many messages it has not read yet.
