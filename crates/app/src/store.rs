@@ -342,6 +342,11 @@ struct Attached {
     max_applied_seq: Option<ct::Seq>,
     /// Latest per-agent status by core channel, for authoritative working state.
     agent_statuses: HashMap<(ct::MemberId, ct::ChannelId), chaos_core::engine::AgentStatus>,
+    /// Bumped when a member is removed or re-added (STRM-802). A status
+    /// observation is only current while its member's version is unchanged:
+    /// core sends no clearing status on removal, so an in-flight snapshot
+    /// captured before removal must not be applied after a re-add.
+    member_versions: HashMap<ct::MemberId, u64>,
     /// An unanswered project-identity question (see `project::decide`).
     confirm: Option<Confirm>,
     /// Permission requests waiting for a user decision.
@@ -394,11 +399,12 @@ struct Attached {
 }
 
 impl Attached {
-    /// Forget every cached status for `member` (STRM-802). Core does not
-    /// publish a clearing status when a member is removed, so leaving these
-    /// behind would let a later re-add inherit a stale "working" state from
-    /// a channel the agent is no longer running in.
-    fn drop_member_statuses(&mut self, member: ct::MemberId) {
+    /// Forget every cached status for `member` and invalidate observations
+    /// taken under the previous version (STRM-802). Core does not publish a
+    /// clearing status when a member is removed, so neither a retained cache
+    /// nor an in-flight snapshot from before the removal may survive a re-add.
+    fn invalidate_member(&mut self, member: ct::MemberId) {
+        *self.member_versions.entry(member).or_insert(0) += 1;
         self.agent_statuses.retain(|(m, _), _| *m != member);
     }
 }
@@ -2299,6 +2305,7 @@ impl ChatStore {
             reactions_live: HashSet::new(),
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
+            member_versions: HashMap::new(),
             confirm,
             pending_approvals: Vec::new(),
             models,
@@ -2706,6 +2713,10 @@ impl ChatStore {
         {
             return;
         }
+        // A re-add reuses the member identity. Drop anything that arrived
+        // while it was gone and date subsequent observations to this version
+        // (STRM-802).
+        attached.invalidate_member(linked.member);
         attached.names.insert(linked.member, linked.name.clone());
         attached.agent_ids.insert(linked.member);
         attached.link.agents.push(linked);
@@ -2738,7 +2749,7 @@ impl ChatStore {
         // working record in another open channel would light the STRM-802
         // badge for an idle agent. Drop them now; the next live status is
         // the authoritative one.
-        attached.drop_member_statuses(member);
+        attached.invalidate_member(member);
         // Its messages stay, and read as a previous agent's; so do mentions
         // of it, by handle or by a nickname it got this session.
         attached.agent_ids.insert(member);
@@ -2929,6 +2940,9 @@ impl ChatStore {
         };
         let core = attached.link.core.clone();
         let agents: Vec<ct::MemberId> = attached.link.agents.iter().map(|a| a.member).collect();
+        // A member removed (and possibly re-added) while these statuses are
+        // being polled invalidates any observation taken before that change.
+        let versions = attached.member_versions.clone();
         cx.spawn(async move |this, cx| {
             let mut statuses = HashMap::new();
             for agent in agents {
@@ -2942,7 +2956,7 @@ impl ChatStore {
                 if !store.is_current_generation(generation) {
                     return;
                 }
-                let Some(a) = &mut store.core else {
+                let Some(a) = store.core.as_ref() else {
                     return;
                 };
                 if a.generation != generation
@@ -2950,7 +2964,14 @@ impl ChatStore {
                 {
                     return;
                 }
-                store.apply_status_snapshot(statuses.into_values(), cx);
+                let fresh: Vec<_> = statuses
+                    .into_iter()
+                    .filter(|(agent, _)| {
+                        observation_is_current(&a.member_versions, &versions, agent.0)
+                    })
+                    .map(|(_, s)| s)
+                    .collect();
+                store.apply_status_snapshot(fresh, cx);
                 cx.notify();
             })
             .ok();
@@ -4770,6 +4791,17 @@ fn agent_working_in<'a>(
     })
 }
 
+/// Whether an async status observation captured under `captured` is still
+/// current (STRM-802). A member removed or re-added since then has a new
+/// version, so its old observation must not be applied over the live state.
+fn observation_is_current(
+    now: &HashMap<ct::MemberId, u64>,
+    captured: &HashMap<ct::MemberId, u64>,
+    agent: ct::MemberId,
+) -> bool {
+    now.get(&agent) == captured.get(&agent)
+}
+
 /// True when a presence carries no information beyond "a turn is
 /// running": the bare agent-set `working` or the engine's no-activity
 /// fallback (STRM-797). Flips to and from these are not log-worthy.
@@ -5114,6 +5146,25 @@ mod tests {
             status(ct::Glow::Active, Some("working: thinking")),
         ];
         assert!(agent_working_in(statuses.iter()));
+    }
+
+    #[test]
+    fn observation_is_current_only_for_unchanged_members() {
+        let member = ct::MemberId(5);
+        let other = ct::MemberId(6);
+        let mut captured = HashMap::new();
+        captured.insert(member, 1);
+        let mut now = captured.clone();
+
+        assert!(observation_is_current(&now, &captured, member));
+        // A member nobody has touched keeps its (absent) version.
+        assert!(observation_is_current(&now, &captured, other));
+
+        // Removal or re-add invalidates observations taken under the old
+        // version, without disturbing other members' snapshots.
+        now.insert(member, 2);
+        assert!(!observation_is_current(&now, &captured, member));
+        assert!(observation_is_current(&now, &captured, other));
     }
 
     #[test]
@@ -6797,6 +6848,7 @@ mod apply_core_event_tests {
             reactions_live: HashSet::new(),
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
+            member_versions: HashMap::new(),
             confirm: None,
             pending_approvals: Vec::new(),
             models: HashMap::new(),
@@ -6845,8 +6897,11 @@ mod apply_core_event_tests {
             .insert((member, channel), stale.clone());
         assert!(store.agent_working(agent));
 
-        store.core.as_mut().unwrap().drop_member_statuses(member);
+        let captured = store.core.as_ref().unwrap().member_versions.clone();
+        store.core.as_mut().unwrap().invalidate_member(member);
         assert!(!store.agent_working(agent));
+        let now = store.core.as_ref().unwrap().member_versions.clone();
+        assert!(!observation_is_current(&now, &captured, member));
 
         // A different member's live working status is not collateral damage.
         let other = ct::MemberId(6);
@@ -6857,7 +6912,7 @@ mod apply_core_event_tests {
                 ..stale
             },
         );
-        store.core.as_mut().unwrap().drop_member_statuses(member);
+        store.core.as_mut().unwrap().invalidate_member(member);
         assert!(store.agent_working(agent_id(other)));
     }
 
