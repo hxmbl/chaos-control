@@ -865,9 +865,16 @@ impl Render for RightSidebar {
                                                             .repeat()
                                                             .with_easing(linear),
                                                         move |el, pulse| {
-                                                            el.bg(
-                                                                t.accent.opacity(0.10 + 0.12 * pulse),
-                                                            )
+                                                            // GPUI restarts a repeating
+                                                            // animation at 0 rather than
+                                                            // reversing it, so fold the
+                                                            // ramp into a triangle to fade
+                                                            // back down within each cycle.
+                                                            let tri =
+                                                                1.0 - (2.0 * pulse - 1.0).abs();
+                                                            el.bg(t.accent.opacity(
+                                                                0.10 + 0.12 * tri,
+                                                            ))
                                                             .text_color(t.accent)
                                                             .child("working")
                                                         },

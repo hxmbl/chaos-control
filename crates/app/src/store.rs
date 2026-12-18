@@ -393,6 +393,16 @@ struct Attached {
     _events: Task<()>,
 }
 
+impl Attached {
+    /// Forget every cached status for `member` (STRM-802). Core does not
+    /// publish a clearing status when a member is removed, so leaving these
+    /// behind would let a later re-add inherit a stale "working" state from
+    /// a channel the agent is no longer running in.
+    fn drop_member_statuses(&mut self, member: ct::MemberId) {
+        self.agent_statuses.retain(|(m, _), _| *m != member);
+    }
+}
+
 /// The Settings pane's view of which reactions answer a ping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PingAnswersSetting {
@@ -2722,6 +2732,13 @@ impl ChatStore {
         };
         let removed = attached.link.agents.remove(ix);
         let member = removed.member;
+        // Core tears a removed agent's runtime down without publishing a
+        // clearing status, so cached statuses would outlive the row. If the
+        // model is later re-added (same member identity), a stale Active /
+        // working record in another open channel would light the STRM-802
+        // badge for an idle agent. Drop them now; the next live status is
+        // the authoritative one.
+        attached.drop_member_statuses(member);
         // Its messages stay, and read as a previous agent's; so do mentions
         // of it, by handle or by a nickname it got this session.
         attached.agent_ids.insert(member);
@@ -4799,8 +4816,9 @@ fn agent_status_log_line(
 /// App channels in `open` where at least one status is an Active agent whose
 /// presence says it is working a turn. Statuses from other projects can share
 /// channel numbers, so `open` filters them out (STRM-760). Only `members`
-/// (the agents still attached) count: a removed agent keeps its last cached
-/// status, and core sends no clearing status after the removal.
+/// (the agents still attached) count: core sends no clearing status after a
+/// removal, so a cached status from a member that is no longer attached must
+/// not keep a chat marked as working.
 fn working_channel_ids<'a>(
     statuses: impl IntoIterator<Item = &'a chaos_core::engine::AgentStatus>,
     open: &[ct::ChannelId],
@@ -6798,6 +6816,49 @@ mod apply_core_event_tests {
             held_live: None,
             _events: Task::ready(()),
         });
+    }
+
+    #[test]
+    fn removal_drops_stale_statuses_before_a_readd() {
+        // Core does not publish a clearing status when an agent is removed.
+        // Without this, a re-added (idle) member could inherit an old
+        // Active/working record from a channel it is no longer running in.
+        let app_channel = Id(10);
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000002").unwrap();
+        let mut store = store_with_main(app_channel);
+        attach_core_for_project(&mut store, 1, app_channel, project);
+
+        let member = ct::MemberId(5);
+        let agent = agent_id(member);
+        let channel = ct::ChannelId(1);
+        let stale = AgentStatus {
+            agent: member,
+            channel,
+            glow: ct::Glow::Active,
+            presence: Some(Arc::from("working: a turn that already ended")),
+        };
+        store
+            .core
+            .as_mut()
+            .unwrap()
+            .agent_statuses
+            .insert((member, channel), stale.clone());
+        assert!(store.agent_working(agent));
+
+        store.core.as_mut().unwrap().drop_member_statuses(member);
+        assert!(!store.agent_working(agent));
+
+        // A different member's live working status is not collateral damage.
+        let other = ct::MemberId(6);
+        store.core.as_mut().unwrap().agent_statuses.insert(
+            (other, channel),
+            AgentStatus {
+                agent: other,
+                ..stale
+            },
+        );
+        store.core.as_mut().unwrap().drop_member_statuses(member);
+        assert!(store.agent_working(agent_id(other)));
     }
 
     #[test]
