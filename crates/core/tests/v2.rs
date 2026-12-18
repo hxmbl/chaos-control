@@ -176,14 +176,15 @@ async fn v2_final_text_stays_private_across_keyed_message_and_tool_call_upserts(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_permission_read_is_auto_allowed_without_prompt() {
-    // Reads are auto-allowed: the agent's own allow option is selected at
-    // once, with no note, prompt or queue.
+    // Built-in reads are auto-allowed: the agent's own allow option is selected at
+    // once, with no note, prompt or queue. (MCP-origin / unknown-provenance reads
+    // are not auto-allowed; see STRM-924.)
     let mut h = Harness::new().await;
     let bot = h
         .agent(
             "bot",
             v2(json!([{"steps": [
-                {"permission_kind": {"title": "List files", "kind": "read"}},
+                {"permission_kind": {"title": "List files", "kind": "read", "name": "Read"}},
                 {"text": "Listed files."}
             ]}])),
         )

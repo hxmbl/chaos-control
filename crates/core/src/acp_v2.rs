@@ -125,18 +125,30 @@ fn kind(k: &v2::PermissionOptionKind) -> OptionKind {
 }
 
 /// Permission requests whose tool kind is Read/Search/Think are answered at once
-/// (kind-based; MCP origin is NOT checked). Every other permission-required
-/// request is surfaced to the user through the approval broker. See STRM-612
-/// evidence matrix for the actual per-path classification.
+/// only when they come from the harness's own built-in tools (not MCP-origin).
+/// MCP-origin calls and unknown provenance go to the approval broker (fail closed).
+/// See STRM-612 evidence matrix and STRM-924.
+fn v2_is_mcp_origin(req: &v2::RequestPermissionRequest) -> bool {
+    match &req.subject {
+        Some(v2::RequestPermissionSubject::ToolCall(s)) => {
+            let name = s.tool_call.name.value().map(|s| s.as_str());
+            crate::acp::is_mcp_tool_name(name)
+        }
+        // No tool-call subject (or unknown subject) -> provenance unknown, fail closed.
+        _ => true,
+    }
+}
+
 fn v2_is_read(req: &v2::RequestPermissionRequest) -> bool {
-    matches!(
+    let is_read_kind = matches!(
         &req.subject,
         Some(v2::RequestPermissionSubject::ToolCall(s))
             if matches!(
                 &s.tool_call.kind,
                 MaybeUndefined::Value(v2::ToolKind::Read | v2::ToolKind::Search | v2::ToolKind::Think)
             )
-    )
+    );
+    is_read_kind && !v2_is_mcp_origin(req)
 }
 
 fn select_allow_v2(req: &v2::RequestPermissionRequest) -> v2::RequestPermissionResponse {
@@ -724,5 +736,54 @@ async fn run(
                 )
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v2_req(name: Option<&str>, kind: Option<v2::ToolKind>) -> v2::RequestPermissionRequest {
+        let mut req = v2::RequestPermissionRequest::new(
+            "s1",
+            "read something",
+            vec![v2::PermissionOption::new(
+                "allow",
+                "Allow",
+                v2::PermissionOptionKind::AllowOnce,
+            )],
+        );
+        let mut tool_call = v2::ToolCallUpdate::new("c1");
+        if let Some(name) = name {
+            tool_call = tool_call.name(name.to_string());
+        }
+        if let Some(kind) = kind {
+            tool_call = tool_call.kind(kind);
+        }
+        req = req.subject(v2::RequestPermissionSubject::ToolCall(Box::new(
+            v2::ToolCallPermissionSubject::new(tool_call),
+        )));
+        req
+    }
+
+    #[test]
+    fn v2_read_kind_builtin_name_is_auto_allowed() {
+        let req = v2_req(Some("Read"), Some(v2::ToolKind::Read));
+        assert!(v2_is_read(&req));
+    }
+
+    #[test]
+    fn v2_mcp_tool_claiming_read_is_not_auto_allowed() {
+        let req = v2_req(
+            Some("mcp__chaos-control__chat_read"),
+            Some(v2::ToolKind::Read),
+        );
+        assert!(!v2_is_read(&req));
+    }
+
+    #[test]
+    fn v2_read_kind_without_name_fails_closed() {
+        let req = v2_req(None, Some(v2::ToolKind::Read));
+        assert!(!v2_is_read(&req));
     }
 }

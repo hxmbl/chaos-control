@@ -697,14 +697,28 @@ fn v1_kind(k: &v1::PermissionOptionKind) -> OptionKind {
 }
 
 /// Permission requests whose tool kind is Read/Search/Think are answered at once
-/// (kind-based; MCP origin is NOT checked). Every other permission-required
-/// request is surfaced to the user through the approval broker. See STRM-612
-/// evidence matrix for the actual per-path classification.
+/// only when they come from the harness's own built-in tools (not MCP-origin).
+/// MCP-origin calls and unknown provenance go to the approval broker (fail closed).
+/// See STRM-612 evidence matrix and STRM-924.
+pub(crate) fn is_mcp_tool_name(name: Option<&str>) -> bool {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        // Provenance can't be determined -> treat as MCP-origin (fail closed).
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("mcp__") || lower.starts_with("mcp_") || lower.starts_with("mcp:")
+}
+
+fn v1_is_mcp_origin(req: &v1::RequestPermissionRequest) -> bool {
+    is_mcp_tool_name(req.tool_call.fields.name.as_deref())
+}
+
 fn v1_is_read(req: &v1::RequestPermissionRequest) -> bool {
-    matches!(
+    let is_read_kind = matches!(
         req.tool_call.fields.kind,
         Some(v1::ToolKind::Read | v1::ToolKind::Search | v1::ToolKind::Think)
-    )
+    );
+    is_read_kind && !v1_is_mcp_origin(req)
 }
 
 fn select_allow_v1(req: &v1::RequestPermissionRequest) -> v1::RequestPermissionResponse {
@@ -1201,3 +1215,49 @@ async fn run_v1(
 
 #[allow(dead_code)]
 fn _assert_connect_to<T: ConnectTo<Client>>() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v1_req(name: Option<&str>, kind: Option<v1::ToolKind>) -> v1::RequestPermissionRequest {
+        let mut fields = v1::ToolCallUpdateFields::new().title("t");
+        if let Some(name) = name {
+            fields = fields.name(name.to_string());
+        }
+        if let Some(kind) = kind {
+            fields = fields.kind(Some(kind));
+        }
+        let call = v1::ToolCallUpdate::new(v1::ToolCallId::new("c1"), fields);
+        v1::RequestPermissionRequest::new(
+            "s1",
+            call,
+            vec![v1::PermissionOption::new(
+                "allow",
+                "Allow",
+                v1::PermissionOptionKind::AllowOnce,
+            )],
+        )
+    }
+
+    #[test]
+    fn v1_read_kind_builtin_name_is_auto_allowed() {
+        let req = v1_req(Some("Read"), Some(v1::ToolKind::Read));
+        assert!(v1_is_read(&req));
+    }
+
+    #[test]
+    fn v1_mcp_tool_claiming_read_is_not_auto_allowed() {
+        let req = v1_req(
+            Some("mcp__chaos-control__chat_read"),
+            Some(v1::ToolKind::Read),
+        );
+        assert!(!v1_is_read(&req));
+    }
+
+    #[test]
+    fn v1_read_kind_without_name_fails_closed() {
+        let req = v1_req(None, Some(v1::ToolKind::Read));
+        assert!(!v1_is_read(&req));
+    }
+}
