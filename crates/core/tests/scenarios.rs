@@ -655,14 +655,15 @@ async fn slow_v1_turn_is_never_retried_after_acceptance() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_read_is_auto_allowed_without_prompt() {
-    // Reads are auto-allowed: the agent's own allow option is selected at
-    // once, with no note, prompt or queue.
+    // Built-in reads are auto-allowed: the agent's own allow option is selected at
+    // once, with no note, prompt or queue. (MCP-origin / unknown-provenance reads
+    // are not auto-allowed; see STRM-924.)
     let mut h = Harness::new().await;
     let bot = h
         .agent(
             "bot",
             script(json!({"turns": [{"steps": [
-                {"permission_kind": {"title": "List files", "kind": "read"}},
+                {"permission_kind": {"title": "List files", "kind": "read", "name": "Read"}},
                 {"text": "Listed files."}
             ]}]})),
         )
