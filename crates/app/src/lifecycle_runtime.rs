@@ -160,7 +160,42 @@ mod tests {
             interruptions(&outcome(vec![InterruptOutcome::Confirmed]).interruptions)
         );
         assert_eq!(note, "Stop: 1 interrupted. Completed work is not undone.");
-        assert!(!note.contains("undone") || note.contains("not undone"));
+        assert!(note.ends_with("Completed work is not undone."));
+    }
+
+    #[test]
+    fn interruptions_reports_each_outcome_category() {
+        let text = interruptions(
+            &outcome(vec![
+                InterruptOutcome::Confirmed,
+                InterruptOutcome::NoActiveTurn,
+                InterruptOutcome::Unsupported,
+                InterruptOutcome::Failed("timeout".into()),
+                InterruptOutcome::FallbackClosed {
+                    reason: "shutdown".into(),
+                },
+            ])
+            .interruptions,
+        );
+
+        assert_eq!(
+            text,
+            "1 interrupted, 1 had no active turn, 1 unsupported, 1 failed (timeout), 1 session(s) closed as a fallback (shutdown)"
+        );
+    }
+
+    #[test]
+    fn refresh_note_reports_chats_without_live_sessions() {
+        let note = refresh_note(&RefreshOutcome {
+            interruptions: Vec::new(),
+            instructed: Vec::new(),
+            no_session: vec![ChatId(4), ChatId(5)],
+        });
+
+        assert_eq!(
+            note,
+            "Stop and check chat: no sessions to interrupt; no live session in 2 chat(s), so no instruction was delivered. Delivery is not proof the agent read the history."
+        );
     }
 
     #[test]
