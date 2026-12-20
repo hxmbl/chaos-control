@@ -305,7 +305,8 @@ How this room works:\n\
 - Work you pick up yourself: claim it first with chat_claim so one agent owns it; complete finished work with chat_claim done (gated, see below) and hand work back with chat_claim remove if you pass. A claim doesn't answer a ping — report back with chat_send.\n\
 - Claimed work is reviewed across models before it completes: another agent on a different model reviews with chat_review, and chat_claim done releases it only once approved with no objections outstanding (a human can override).\n\
 - You are a peer, not a worker. You may say no with chat_refuse or disagree with chat_dissent, giving your reason; either answers the message, nothing is retried, and nobody overrules you. Whoever wants it done can do it themselves.\n\
-- Mention others with @handle only when you need them. @everyone/@all is not available to agents.\n",
+- Mention others with @handle only when you need them. @everyone/@all is not available to agents.\n\
+- The project has a shared knowledge base (chat_knowledge): notes in .chaos/knowledge/ that survive context refreshes. Read it before re-asking the humans, and write a note when you learn something the next agent will need.\n",
         if members.is_empty() {
             "just you".to_string()
         } else {
