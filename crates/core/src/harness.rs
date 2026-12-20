@@ -97,6 +97,13 @@ pub struct HarnessPreset {
     pub install: &'static str,
 }
 
+impl HarnessPreset {
+    /// Per-mode capability contract (STRM-920). Fail-closed until verified.
+    pub const fn mode_capabilities(&self) -> crate::execution_mode::HarnessModeCapabilities {
+        crate::execution_mode::capabilities_for_harness(self.id)
+    }
+}
+
 #[derive(Debug)]
 pub struct Adapter {
     pub binary: &'static str,

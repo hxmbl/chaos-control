@@ -25,6 +25,7 @@ pub mod approval;
 pub mod devin;
 pub mod emoji;
 pub mod engine;
+pub mod execution_mode;
 pub mod fake;
 pub mod harness;
 pub mod host;
