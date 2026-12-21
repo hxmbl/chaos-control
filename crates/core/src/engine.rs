@@ -302,6 +302,7 @@ pub struct FanoutRequest<'a> {
     pub body: &'a str,
     pub targets: &'a [MemberId],
     pub reply_to: Option<MessageId>,
+    pub origin: Origin,
     pub client_request_id: Option<&'a str>,
 }
 
@@ -872,7 +873,7 @@ impl Engine {
                 channel: req.channel,
                 body: req.body,
                 reply_to: req.reply_to,
-                origin: Origin::Composer,
+                origin: req.origin,
                 client_request_id: req.client_request_id,
             },
             Some(req.targets),
@@ -941,6 +942,7 @@ impl Engine {
         let (mentions, everyone) = self.resolve_mentions(req.channel, &author, body, &mut notes)?;
         // A fan-out's target list is its durable take group. No @all: only
         // the named agents are asked, even if the body mentions others.
+        let fanout = fanout_targets.is_some();
         let (mentions, everyone) = match fanout_targets.as_deref() {
             Some(targets) => (targets.to_vec(), false),
             None => (mentions, everyone),
@@ -968,6 +970,11 @@ impl Engine {
                 sent_at: now,
             })
             .map_err(|e| PostError::Store(e.to_string()))?;
+        if fanout {
+            self.store
+                .mark_fanout(req.channel, message.id, now)
+                .map_err(|e| PostError::Store(e.to_string()))?;
+        }
         self.effects
             .push(Effect::Event(Box::new(CoreEvent::Message(message.clone()))));
         if author.kind == MemberKind::Agent {
@@ -1551,11 +1558,21 @@ impl Engine {
         let Some(author) = m.author.and_then(|a| self.store.member(a).ok().flatten()) else {
             return Ok(());
         };
-        let everyone = author.kind == MemberKind::Human
+        let fanout = self
+            .store
+            .is_fanout(message)
+            .map_err(|e| PostError::Store(e.to_string()))?;
+        let targets = if fanout {
+            Some(m.mentions.clone())
+        } else {
+            None
+        };
+        let everyone = !fanout
+            && author.kind == MemberKind::Human
             && policy::parse_mentions(&m.body)
                 .iter()
                 .any(|h| policy::EVERYONE.contains(&h.as_str()));
-        self.create_triggers(now, &m, &author, everyone, None)
+        self.create_triggers(now, &m, &author, everyone, targets.as_deref())
     }
 
     /// One row per target of a fan-out prompt: its reply obligation and the

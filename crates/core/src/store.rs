@@ -1708,6 +1708,34 @@ impl Store {
         self.note_message(project, m.channel, msg.id);
         Ok(msg)
     }
+
+    /// Records a prompt as an explicit fan-out (STRM-341) so retrigger can
+    /// wake only its targets. Idempotent.
+    pub fn mark_fanout(&self, channel: ChannelId, message: MessageId, now: Millis) -> Result<()> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ws = self.project_workspace(&project)?;
+        ws.execute(
+            "INSERT OR IGNORE INTO fanout_messages (message_id, channel_id, created_at) VALUES (?1, ?2, ?3)",
+            params![message.0, channel.0, now as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_fanout(&self, message: MessageId) -> Result<bool> {
+        let Some((project, _)) = self.project_for_message(message) else {
+            return Ok(false);
+        };
+        let ws = self.project_workspace(&project)?;
+        ws.query_row(
+            "SELECT 1 FROM fanout_messages WHERE message_id = ?1",
+            [message.0],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|o| o.is_some())
+    }
     pub fn message_by_request(
         &self,
         author: MemberId,
@@ -2954,6 +2982,17 @@ CREATE INDEX reviews_by_channel ON reviews (channel_id, created_at, id);
     r#"
 ALTER TABLE claims ADD COLUMN release_gate TEXT;
 ALTER TABLE reviews ADD COLUMN claim_id INTEGER;
+"#,
+    // Fan-out prompts (STRM-341). Marks a message as an explicit fan-out so
+    // retrigger/startup reconciliation wakes only its recorded targets and
+    // never recreates broadcast triggers for non-target members.
+    r#"
+CREATE TABLE fanout_messages (
+    message_id  INTEGER PRIMARY KEY NOT NULL REFERENCES messages(id),
+    channel_id  INTEGER NOT NULL REFERENCES channels(id),
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX fanout_messages_by_channel ON fanout_messages (channel_id, message_id);
 "#,
 ];
 

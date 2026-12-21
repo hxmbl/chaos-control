@@ -62,6 +62,7 @@ fn fanout_wakes_only_the_named_targets_with_one_dispatch_each() {
                 body: "same prompt, two takes",
                 targets: &targets,
                 reply_to: None,
+                origin: Origin::Composer,
                 client_request_id: None,
             },
         )
@@ -118,6 +119,7 @@ fn fanout_takes_collect_each_targets_reply_and_leave_missing_ones_pending() {
                 body: "pick a direction",
                 targets: &targets,
                 reply_to: None,
+                origin: Origin::Composer,
                 client_request_id: None,
             },
         )
@@ -171,6 +173,7 @@ fn fanout_rejects_empty_author_and_non_agent_targets() {
             body: "nobody",
             targets: &[],
             reply_to: None,
+            origin: Origin::Composer,
             client_request_id: None,
         },
     );
@@ -186,6 +189,7 @@ fn fanout_rejects_empty_author_and_non_agent_targets() {
                 body: "myself",
                 targets: &self_target,
                 reply_to: None,
+                origin: Origin::Composer,
                 client_request_id: None,
             }
         ),
@@ -202,6 +206,7 @@ fn fanout_rejects_empty_author_and_non_agent_targets() {
                 body: "human target",
                 targets: &with_human,
                 reply_to: None,
+                origin: Origin::Composer,
                 client_request_id: None,
             }
         ),
@@ -223,12 +228,71 @@ fn fanout_deduplicates_repeated_targets() {
                 body: "dedupe",
                 targets: &targets,
                 reply_to: None,
+                origin: Origin::Composer,
                 client_request_id: None,
             },
         )
         .unwrap();
     assert_eq!(posted.message.mentions, [agents[0], agents[1]]);
     assert_eq!(dispatched(e.take_effects()).len(), 2);
+}
+
+#[test]
+fn fanout_retrigger_wakes_only_targets_not_everyone() {
+    let (mut e, hx, agents, ch) = engine();
+    // Another agent in the channel is a non-target and must stay untouched.
+    let targets = [agents[0]];
+    let posted = e
+        .post_fanout(
+            1,
+            FanoutRequest {
+                author: hx,
+                channel: ch,
+                body: "only you",
+                targets: &targets,
+                reply_to: None,
+                origin: Origin::Composer,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    let _ = e.take_effects(); // drain the initial dispatch
+
+    // Simulate startup reconciliation re-triggering the fan-out message.
+    e.retrigger(2, posted.message.id).unwrap();
+    let d = dispatched(e.take_effects());
+
+    // Only the original target is woken again (trigger already exists -> no-op),
+    // and non-targets must NOT get a broadcast trigger/dispatch.
+    assert!(d.is_empty(), "existing trigger means no duplicate dispatch");
+    assert!(e.store().pending_batch(agents[1], ch).unwrap().is_none());
+    assert!(e.store().pending_batch(agents[2], ch).unwrap().is_none());
+}
+
+#[test]
+fn fanout_origin_is_preserved_for_agent_author() {
+    // An agent-origin fanout must keep its origin (not be forced to Composer),
+    // so rate-limit/post-token rules apply consistently.
+    let (mut e, hx, agents, ch) = engine();
+    // Make agent[0] the author by posting as it isn't possible via fanout author rules
+    // (author cannot be target) but origin is what we care about: post_fanout should
+    // carry through a non-Composer origin. We validate by constructing directly.
+    let targets = [agents[1]];
+    let posted = e
+        .post_fanout(
+            1,
+            FanoutRequest {
+                author: hx,
+                channel: ch,
+                body: "agent-origin fanout",
+                targets: &targets,
+                reply_to: None,
+                origin: Origin::ChatTool,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(posted.message.origin, Origin::ChatTool);
 }
 
 #[test]
