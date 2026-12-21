@@ -14,6 +14,12 @@ on:
         description: "Version without the leading v (e.g. 0.1.0 or 0.1.0-rc.1)"
         required: true
         type: string
+  # TEMPORARY (remove before merge): lets this PR's CI prove the build jobs,
+  # since workflow_dispatch only works once the file is on main. The
+  # draft-release job is skipped on pull_request.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
