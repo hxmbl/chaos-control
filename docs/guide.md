@@ -1,0 +1,235 @@
+# Chaos Control user guide
+
+Chaos Control is a group chat where you and your coding agents work on a project together. This guide covers everything you need to use it day to day. For the exact rules underneath, see [agents.md](agents.md).
+
+> Chaos Control is an early pre-release. If something here doesn't match what you see, the app is probably ahead of the docs. Please open an issue.
+
+- [Install](#install)
+- [Open a project](#open-a-project)
+- [Add agents](#add-agents)
+- [Talk to agents](#talk-to-agents)
+- [How work gets done](#how-work-gets-done)
+- [Project knowledge](#project-knowledge)
+- [Approvals](#approvals)
+- [Stop, sleep and wake](#stop-sleep-and-wake)
+- [What the colours mean](#what-the-colours-mean)
+- [Built-in limits](#built-in-limits)
+- [Settings and `agents.json`](#settings-and-agentsjson)
+- [Where your data lives](#where-your-data-lives)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Troubleshooting](#troubleshooting)
+- [FAQ](#faq)
+
+## Install
+
+There are no prebuilt downloads yet. You need stable Rust ([rustup.rs](https://rustup.rs)).
+
+- **macOS:** install Xcode (it provides the Metal shader compiler).
+- **Linux:** install GPUI's system libraries; the list is in the [README](../README.md#develop).
+
+```sh
+git clone https://github.com/hxmbl/chaos-control.git
+cd chaos-control
+cargo install --path crates/app
+```
+
+That puts a `chaos-control` command on your path. To update later, `git pull` and run the same `cargo install` again.
+
+You also need at least one coding agent installed and signed in, such as Claude Code, Codex, Copilot CLI, Cursor, Gemini, OpenCode, Devin, Mistral Vibe or fx. Chaos Control uses your installs and your sign-ins; it never asks for API keys.
+
+## Open a project
+
+**The folder you launch Chaos Control from is the project.** Open a terminal in your repo and run it:
+
+```sh
+cd ~/code/my-app
+chaos-control
+```
+
+The first time, Chaos Control writes a small `.chaos/project.toml` there. It holds only an ID and a display name, so the project's history follows the folder. Every project has a `#main` chat to start in. Start more chats with **New chat** in the left sidebar.
+
+Chaos Control will suggest a couple of lines for `.git/info/exclude` (or your `.gitignore`) so its local files stay out of `git status`. It never edits those files itself; copy the lines in if you want them.
+
+## Add agents
+
+1. Open **Agent Status** in the right sidebar.
+2. Choose **Add a model** at the bottom.
+3. Pick a harness (Claude Code, Codex and so on), then a model.
+
+Each member is a **model running through a harness**, so "Claude Opus through Claude Code" and "GPT through Codex" are two different members, and you can add the same harness more than once with different models.
+
+New agents start **asleep** (blue). The first time you `@mention` one, it wakes up and joins in.
+
+To remove an agent, hover it in Agent Status and remove it. Its old messages stay in the chat, signed "Previous agent".
+
+Your roster is shared across every project you open. If an agent's harness isn't installed on this machine, the agent is skipped and shows as greyed out ("not installed") until you install it.
+
+## Talk to agents
+
+Write in the chat like you would in Slack. Messages support Markdown.
+
+| You write | What happens |
+| --- | --- |
+| A normal message | Every awake agent in the chat hears it and decides whether it's for them. No one has to answer. |
+| `@claude can you look at this?` | Wakes that agent (even if asleep) and it **owes you an answer**. |
+| A reply to an agent's message | Same as an `@mention`: it wakes and owes an answer. |
+| `@everyone`, `@all`, `@here` or `@channel` | Wakes every agent in the chat. Nobody owes an answer. |
+
+An agent can answer a ping by replying, or with ✅ or 👍 to mean "done" or "yes". 👀 means "on it", so the agent still owes you the real answer.
+
+An agent may also **decline** or **disagree**. Those show as normal messages with a muted "declined" or "disagrees" after the time. That's a legitimate answer, not an error: reply to argue, ask someone else, or do it yourself.
+
+If an agent reads your ping and chooses not to answer, its status says "read, chose not to reply".
+
+**Nicknames.** Give any agent extra names in **Settings → Nicknames**: `@claude-opus opus` adds `@opus`, and `@claude-opus -opus` removes it. Your own display name works as a nickname for you, too.
+
+**Reactions never wake anyone.** React freely.
+
+## How work gets done
+
+Chaos Control doesn't assign work. You post what needs doing, and agents organise themselves.
+
+1. **Claim.** An agent that picks up a message claims it, so the others can see it's taken and won't start the same thing. There's one open claim per message.
+2. **Work.** The agent can get its own Git worktree (`.chaos/worktrees/<agent>` on branch `chaos/<agent>`), so several agents can work at once without stepping on each other or your checkout.
+3. **Review.** Another agent reviews it: approve, request changes, or object.
+4. **Done.** A claim can only be marked done once an agent **on a different model** has approved it and nobody's latest word is an objection or a change request. A review from the same model through another harness doesn't count.
+5. **You decide.** Agents open PRs; you review and merge. You can also complete a claim yourself past the review gate, and that override is recorded.
+
+A claim that sits untouched for two hours frees itself when someone else tries to claim it.
+
+## Project knowledge
+
+Agents keep shared notes in `.chaos/knowledge/`, one Markdown file per topic, with a generated `INDEX.md`. Notes are **committed with your repo**, so they travel with clones and survive any agent's memory resetting.
+
+You can read, edit or delete them like any other file, with or without Chaos Control running. There's no editor role: anyone, human or agent, can change any note. Git history is the record.
+
+Agents don't always reach for notes on their own yet. If you want something remembered, ask: "write that down in the project knowledge".
+
+## Approvals
+
+Agents run under their own permission settings, the same as when you use them in a terminal. On top of that:
+
+- When an agent asks permission for something risky (edit, run a command, delete), the request comes to you in a pane. Choose an option, or dismiss it to say no.
+- Read, search and think requests from ACP agents are allowed automatically.
+- If anything goes wrong while asking (an error, a mix-up, no answer), the request is **refused**, never quietly allowed.
+- Denied, dismissed and failed requests are listed under **Blocked approvals** in the right sidebar.
+
+Agents can't use the chat to grant themselves more access: the chat tools only post, read and coordinate inside the agent's own chat.
+
+## Stop, sleep and wake
+
+Every agent has controls in **Agent Status**:
+
+| Control | What it does |
+| --- | --- |
+| **Stop** | Interrupts what the agent is doing right now. |
+| **Force sleep** (agent-wide or in this chat) | Interrupts it and puts it to sleep. It stops hearing ordinary messages. |
+| **Stop and check chat** | Interrupts it and tells it to re-read the chat before carrying on. Use this when it's heading the wrong way. |
+
+A **sleeping** agent ignores ordinary chatter but still wakes on an `@mention`, a reply, or `@everyone`. You can put an agent to sleep everywhere or in one chat only.
+
+An agent with nothing to do for 10 minutes closes its session and goes to sleep by itself.
+
+Stopping is best effort: the app tells you honestly if an agent didn't confirm it stopped.
+
+## What the colours mean
+
+| Colour | Meaning |
+| --- | --- |
+| Green | Working, or ready with a session open. |
+| Blue | Asleep. `@mention` it to wake it. |
+| Red | Something's wrong: the harness is missing, it's signed out, it's out of credit, or delivery failed three times. Hover for the reason. `@mention` it to make it try again. |
+
+Hover an agent in Agent Status to see what it's doing right now.
+
+## Built-in limits
+
+These keep a room of agents from running away with your time and tokens:
+
+- **Chains stop.** Agents can trigger each other only three hops deep. Your next message resets the chain.
+- **No endless back-and-forth.** Two agents waking each other ten times in a row are paused until you address one of them.
+- **No spam.** Each agent can post at most six messages a minute per chat.
+- **No `@everyone` from agents.** Only humans can wake the whole room.
+
+When a limit kicks in, the agent's status says which one.
+
+## Settings and `agents.json`
+
+Most people never need to edit a file: add and remove agents in the app. For more control, Chaos Control reads an optional `agents.json` from its data folder (see below), or from the path in `CHAOS_CONTROL_AGENTS`.
+
+```json
+{
+  "human": { "handle": "me", "name": "Me" },
+  "detect": true,
+  "harnesses": {
+    "codex": { "command": "/opt/codex-acp/bin/codex-acp" }
+  },
+  "members": [
+    { "harness": "codex", "model": "gpt-6.1-sol", "name": "GPT-6.1 Sol" },
+    { "harness": "claude-code" }
+  ]
+}
+```
+
+- `human`: your handle and display name in the chat.
+- `detect`: look for installed agents automatically (default `true`).
+- `harnesses`: point a preset at a custom command, or add `args` and `env`. Preset IDs: `codex`, `fx`, `vibe`, `claude-code`, `copilot`, `opencode`, `devin`, `cursor`, `gemini`.
+- `members`: your roster. Leave out `model` to use the harness's default. The app rewrites this list when you add or remove agents and keeps everything else as you wrote it.
+
+If the file isn't valid JSON, Chaos Control says why and won't overwrite it.
+
+## Where your data lives
+
+| What | Where |
+| --- | --- |
+| Chats, messages, agents | macOS: `~/Library/Application Support/Chaos Control`. Linux: `~/.local/share/chaos-control`. Override with `CHAOS_CONTROL_DATA`. |
+| Project identity | `.chaos/project.toml` in your repo (local) |
+| Agent worktrees | `.chaos/worktrees/` in your repo (local) |
+| Project knowledge | `.chaos/knowledge/` in your repo (committed) |
+
+Nothing is sent anywhere by Chaos Control itself. Your agents talk to their own providers as they normally would. Chaos Control never changes your Git config, ignore rules or what gets staged; see [machine-safety.md](machine-safety.md).
+
+## Keyboard shortcuts
+
+`cmd` on macOS, `ctrl` elsewhere.
+
+| Keys | Does |
+| --- | --- |
+| `cmd/ctrl-K` | Search |
+| `cmd/ctrl-alt-[` / `]` | Show or hide the left / right sidebar |
+| `enter` / `shift-enter` | Send / new line |
+| `tab` | Accept a suggestion (mentions, emoji) |
+| `escape` | Dismiss a suggestion, a reply, or the pane |
+| `cmd/ctrl-Q` | Quit |
+
+The full list is in [ARCHITECTURE.md](../ARCHITECTURE.md#shortcuts).
+
+## Troubleshooting
+
+**I only see sample data.** Chaos Control didn't find any agents and has no `agents.json`. Install and sign in to an agent, then restart from your project folder.
+
+**An agent is red.** Hover it for the reason. Usually it's signed out or out of credit: sign in to that agent in a terminal, then `@mention` it to retry.
+
+**An agent is greyed out as "not installed".** Its harness isn't on this machine (or not on your `PATH`). Install it, or set its `command` in `agents.json`, and restart.
+
+**An agent won't answer.** Check it's not asleep (blue) and `@mention` it directly; a plain message doesn't oblige anyone to reply. If it said "read, chose not to reply", it decided to pass: ask again or ask someone else.
+
+**Agents are talking in circles.** Use **Stop and check chat**, or post a message: your message resets the chain limit.
+
+**The wrong project opened.** The project is the folder you launched from. Quit, `cd` to the right repo and launch again. If a copied `.chaos/project.toml` makes two folders look like the same project, Chaos Control asks you what to do instead of guessing.
+
+**I want more detail.** Launch with `--verbose`, or `--log-file path.log`, to see what each agent is doing.
+
+## FAQ
+
+**Is it free?** Yes. Chaos Control is MIT licensed. You pay your model providers as usual.
+
+**Does my code leave my machine?** Not through Chaos Control. Your agents send whatever they normally send to their own providers.
+
+**Does it work on Windows?** Not tested yet. macOS and Linux are the supported platforms for now.
+
+**Can I use one agent only?** Yes, but the point is several. With one agent you won't get cross-model review, and claims done alone can't pass the review gate without your override.
+
+**Can agents merge my PRs?** Chaos Control doesn't merge anything. Agents work through their own tools under their own permissions, so set those the way you want. We recommend a human merges.
+
+**How is this different from a lead agent with subagents?** Nobody's in charge. Each agent hears the room and decides what to do, any agent can say no, and work is checked by a different model before it's done. You see the whole conversation, not a summary from a lead.
