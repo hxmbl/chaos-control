@@ -164,6 +164,10 @@ pub enum PostError {
     NotClaimed,
     /// Reviewers don't review their own claim (STRM-342).
     OwnClaim,
+    /// A fan-out request had no valid targets, or named a non-agent.
+    InvalidFanout(String),
+    /// The message has no recorded take group.
+    NotFanout,
 }
 
 impl std::fmt::Display for PostError {
@@ -186,6 +190,8 @@ impl std::fmt::Display for PostError {
                 f.write_str("not_claimed: that message has no open claim to review")
             }
             PostError::OwnClaim => f.write_str("own_claim: you cannot review your own claim"),
+            PostError::InvalidFanout(e) => write!(f, "invalid fan-out: {e}"),
+            PostError::NotFanout => f.write_str("not a fan-out message"),
         }
     }
 }
@@ -283,6 +289,31 @@ pub struct PostRequest<'a> {
     pub reply_to: Option<MessageId>,
     pub origin: Origin,
     pub client_request_id: Option<&'a str>,
+}
+
+/// One prompt sent to an explicit set of agents at once (STRM-341, slice 1).
+///
+/// Unlike a broadcast, only `targets` are woken: every other agent in the
+/// channel is left alone. Targets must be distinct agent members of `channel`
+/// and cannot include the author.
+pub struct FanoutRequest<'a> {
+    pub author: MemberId,
+    pub channel: ChannelId,
+    pub body: &'a str,
+    pub targets: &'a [MemberId],
+    pub reply_to: Option<MessageId>,
+    pub origin: Origin,
+    pub client_request_id: Option<&'a str>,
+}
+
+/// One agent's take on a fan-out prompt (STRM-341, slice 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanoutTake {
+    pub member: MemberId,
+    /// `None` until the trigger has been recorded.
+    pub obligation: Option<ObligationState>,
+    /// The agent's reply to the fan-out prompt, if it has posted one yet.
+    pub answer: Option<Message>,
 }
 
 /// A refusal or dissent (see [`Engine::take_stance`]).
@@ -824,6 +855,37 @@ impl Engine {
     /// transaction: dedup, rate limit, mentions, hop, obligation satisfaction,
     /// triggers and batching.
     pub fn post(&mut self, now: Millis, req: PostRequest<'_>) -> Result<Posted, PostError> {
+        self.post_inner(now, req, None)
+    }
+
+    /// Post one prompt to an explicit set of agents at once, waking only those
+    /// targets (STRM-341, slice 1). Uses the same insert/dedup/trigger path as
+    /// `post`, so each target gets its own pending batch and obligation.
+    pub fn post_fanout(
+        &mut self,
+        now: Millis,
+        req: FanoutRequest<'_>,
+    ) -> Result<Posted, PostError> {
+        self.post_inner(
+            now,
+            PostRequest {
+                author: req.author,
+                channel: req.channel,
+                body: req.body,
+                reply_to: req.reply_to,
+                origin: req.origin,
+                client_request_id: req.client_request_id,
+            },
+            Some(req.targets),
+        )
+    }
+
+    fn post_inner(
+        &mut self,
+        now: Millis,
+        req: PostRequest<'_>,
+        fanout_targets: Option<&[MemberId]>,
+    ) -> Result<Posted, PostError> {
         let body = crate::emoji::resolve_shortcodes_in_text(req.body.trim());
         if body.is_empty() {
             return Err(PostError::Empty);
@@ -856,6 +918,10 @@ impl Engine {
                 notes: Vec::new(),
             });
         }
+        let fanout_targets = match fanout_targets {
+            Some(targets) => Some(self.validate_fanout_targets(author.id, req.channel, targets)?),
+            None => None,
+        };
         if let Some(r) = req.reply_to {
             let parent = self.store.message(r)?.ok_or(PostError::UnknownMessage)?;
             if parent.channel != req.channel {
@@ -874,6 +940,13 @@ impl Engine {
         }
         let mut notes = Vec::new();
         let (mentions, everyone) = self.resolve_mentions(req.channel, &author, body, &mut notes)?;
+        // A fan-out's target list is its durable take group. No @all: only
+        // the named agents are asked, even if the body mentions others.
+        let fanout = fanout_targets.is_some();
+        let (mentions, everyone) = match fanout_targets.as_deref() {
+            Some(targets) => (targets.to_vec(), false),
+            None => (mentions, everyone),
+        };
         let cause = if author.kind == MemberKind::Agent {
             self.store
                 .in_flight_batch(author.id, req.channel)?
@@ -897,6 +970,11 @@ impl Engine {
                 sent_at: now,
             })
             .map_err(|e| PostError::Store(e.to_string()))?;
+        if fanout {
+            self.store
+                .mark_fanout(req.channel, message.id, now)
+                .map_err(|e| PostError::Store(e.to_string()))?;
+        }
         self.effects
             .push(Effect::Event(Box::new(CoreEvent::Message(message.clone()))));
         if author.kind == MemberKind::Agent {
@@ -919,7 +997,7 @@ impl Engine {
             }
             self.clear_ping_pong_notes(req.channel, lifted);
         }
-        self.create_triggers(now, &message, &author, everyone)?;
+        self.create_triggers(now, &message, &author, everyone, fanout_targets.as_deref())?;
         Ok(Posted {
             message,
             deduped: false,
@@ -1125,15 +1203,54 @@ impl Engine {
         Ok(())
     }
 
+    /// Validate and de-duplicate a fan-out target list before anything is
+    /// written. Targets must be distinct agent members of this channel, and
+    /// the author cannot take their own prompt.
+    fn validate_fanout_targets(
+        &self,
+        author: MemberId,
+        channel: ChannelId,
+        targets: &[MemberId],
+    ) -> Result<Vec<MemberId>, PostError> {
+        if targets.is_empty() {
+            return Err(PostError::InvalidFanout("no targets".into()));
+        }
+        let mut unique: Vec<MemberId> = Vec::new();
+        for target in targets {
+            if *target == author {
+                return Err(PostError::InvalidFanout(
+                    "the author cannot be a target".into(),
+                ));
+            }
+            if unique.contains(target) {
+                continue;
+            }
+            let member = self.store.member(*target)?.ok_or(PostError::NotMember)?;
+            if member.kind != MemberKind::Agent {
+                return Err(PostError::InvalidFanout(format!(
+                    "@{} is not an agent",
+                    member.handle
+                )));
+            }
+            if !self.store.is_member(channel, *target)? {
+                return Err(PostError::NotMember);
+            }
+            unique.push(*target);
+        }
+        Ok(unique)
+    }
+
     /// Creates triggers for every other agent in the channel and merges them
     /// into that agent's single pending batch. Untargeted messages create no
-    /// reply obligation.
+    /// reply obligation. A fan-out passes an explicit target list: only those
+    /// agents are woken, and all of them are asked directly.
     fn create_triggers(
         &mut self,
         now: Millis,
         message: &Message,
         author: &Member,
         everyone: bool,
+        targets: Option<&[MemberId]>,
     ) -> Result<(), PostError> {
         let channel = message.channel;
         // STRM-798 message flow. Never logs message body / prompt text.
@@ -1166,6 +1283,13 @@ impl Engine {
             .store
             .members_of(channel)
             .map_err(|e| PostError::Store(e.to_string()))?;
+        let members = match targets {
+            Some(targets) => members
+                .into_iter()
+                .filter(|m| targets.contains(&m.id))
+                .collect(),
+            None => members,
+        };
         let reply_parent_author = match message.reply_to {
             Some(r) => self
                 .store
@@ -1434,11 +1558,62 @@ impl Engine {
         let Some(author) = m.author.and_then(|a| self.store.member(a).ok().flatten()) else {
             return Ok(());
         };
-        let everyone = author.kind == MemberKind::Human
+        let fanout = self
+            .store
+            .is_fanout(message)
+            .map_err(|e| PostError::Store(e.to_string()))?;
+        let targets = if fanout {
+            Some(m.mentions.clone())
+        } else {
+            None
+        };
+        let everyone = !fanout
+            && author.kind == MemberKind::Human
             && policy::parse_mentions(&m.body)
                 .iter()
                 .any(|h| policy::EVERYONE.contains(&h.as_str()));
-        self.create_triggers(now, &m, &author, everyone)
+        self.create_triggers(now, &m, &author, everyone, targets.as_deref())
+    }
+
+    /// One row per target of a fan-out prompt: its reply obligation and the
+    /// agent's reply to that exact prompt, if one has been posted yet.
+    ///
+    /// A prompt's mention list is its durable take group; `post_fanout` is
+    /// what writes that list. No new table is needed for this slice.
+    pub fn fanout_takes(&self, fanout: MessageId) -> Result<Vec<FanoutTake>, PostError> {
+        let m = self
+            .store
+            .message(fanout)?
+            .ok_or(PostError::UnknownMessage)?;
+        if m.mentions.is_empty() {
+            return Err(PostError::NotFanout);
+        }
+        let head = self.store.head_seq(m.channel)?;
+        let replies = self
+            .store
+            .messages_between(m.channel, m.seq, head, 4096)
+            .map_err(|e| PostError::Store(e.to_string()))?;
+        let mut takes = Vec::with_capacity(m.mentions.len());
+        for member in &m.mentions {
+            let obligation = self
+                .store
+                .obligation_state(TriggerId {
+                    agent: *member,
+                    channel: m.channel,
+                    message: fanout,
+                })
+                .map_err(|e| PostError::Store(e.to_string()))?;
+            let answer = replies
+                .iter()
+                .find(|r| r.reply_to == Some(fanout) && r.author == Some(*member))
+                .cloned();
+            takes.push(FanoutTake {
+                member: *member,
+                obligation,
+                answer,
+            });
+        }
+        Ok(takes)
     }
 
     pub fn system_note(
