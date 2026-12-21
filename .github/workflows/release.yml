@@ -11,15 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without the leading v (e.g. 0.1.0 or 0.1.0-rc.1)"
+        description: "SemVer 2.0 version, leading v optional (e.g. 0.1.0, 0.1.0-rc.1, 0.1.0+build.5)"
         required: true
         type: string
-  # TEMPORARY (remove before merge): lets this PR's CI prove the build jobs,
-  # since workflow_dispatch only works once the file is on main. The
-  # draft-release job is skipped on pull_request.
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
 
 permissions:
   contents: read
@@ -31,6 +25,7 @@ env:
 jobs:
   version:
     name: Validate version
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       # Normalised SemVer (leading v stripped), used for the tag v<version>.
@@ -40,7 +35,7 @@ jobs:
     steps:
       - id: v
         env:
-          INPUT_VERSION: ${{ inputs.version || '0.0.0-ci' }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           v="${INPUT_VERSION#v}"
           # SemVer 2.0.0: no leading zeros in numeric identifiers, no empty
@@ -59,6 +54,7 @@ jobs:
   macos:
     name: macOS (universal .app + .dmg)
     needs: version
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -144,6 +140,7 @@ jobs:
   linux:
     name: Linux x86_64 (.tar.gz)
     needs: version
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
