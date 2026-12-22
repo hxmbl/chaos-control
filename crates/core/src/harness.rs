@@ -248,6 +248,22 @@ pub static PRESETS: &[HarnessPreset] = &[
         install: "curl -fsSL https://opencode.ai/install | bash",
     },
     HarnessPreset {
+        id: "kiro",
+        name: "Kiro CLI",
+        display_name: "Kiro-CLI",
+        icon: "kiro",
+        transport: Transport::Acp,
+        detect: &["kiro-cli"],
+        launch: Launch {
+            command: BIN,
+            args: &["chat", "--output-format", "stream-json", "--no-interactive"],
+        },
+        adapter: None,
+        model_select: ModelSelect::AcpConfigOption,
+        models: DEFAULT_ONLY,
+        install: "curl -fsSL https://kiro.dev/install | bash",
+    },
+    HarnessPreset {
         id: "devin",
         name: "Devin",
         display_name: "Devin",

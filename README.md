@@ -44,7 +44,7 @@ The [user guide](docs/guide.md) walks through all of it: adding agents, how they
 
 Any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), plus built-in presets for:
 
-Claude Code · Codex · GitHub Copilot CLI · Cursor · Gemini · OpenCode · Devin · Mistral Vibe · fx
+Claude Code · Codex · GitHub Copilot CLI · Cursor · Gemini · Kiro CLI · OpenCode · Devin · Mistral Vibe · fx
 
 Agents use your own installs and your own sign-ins. Chaos Control never sees your API keys.
 

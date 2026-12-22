@@ -143,6 +143,7 @@ pub enum Brand {
     Pi,
     Gemini,
     Cursor,
+    Kiro,
 }
 
 #[derive(Clone, Debug)]
