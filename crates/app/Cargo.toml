@@ -10,6 +10,9 @@ publish.workspace = true
 name = "chaos-control"
 path = "src/main.rs"
 
+[features]
+dev-icon = []
+
 [dependencies]
 gpui.workspace = true
 model.workspace = true

@@ -8,6 +8,9 @@ use objc2::{AnyThread as _, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::NSData;
 
+#[cfg(feature = "dev-icon")]
+const ICON: &[u8] = include_bytes!("../../../assets/app/app-icon-dev-1024.png");
+#[cfg(not(feature = "dev-icon"))]
 const ICON: &[u8] = include_bytes!("../../../assets/app/app-icon-1024.png");
 
 /// Sets the dock icon. Call once on the main thread after launch. Logs and
@@ -26,7 +29,7 @@ pub fn init() {
         crate::debug::log(
             crate::debug::Level::Warn,
             "dock",
-            "dock icon not set: could not decode app-icon-1024.png",
+            "dock icon not set: could not decode app icon",
         );
         return;
     };

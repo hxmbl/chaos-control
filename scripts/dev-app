@@ -44,13 +44,9 @@ fi
 if (( ${#BUILD_FLAGS[@]} > 0 )); then
   BUILD_ARGS+=("${BUILD_FLAGS[@]}")
 fi
-if (( ${#BUILD_ARGS[@]} > 0 )); then
-  cargo build -p chaos-control "${BUILD_ARGS[@]}"
-else
-  cargo build -p chaos-control
-fi
+cargo build -p chaos-control --features dev-icon "${BUILD_ARGS[@]}"
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')}"
 APP_NAME="Chaos Control (Dev)"
 BUNDLE_ID="dev.hxmbl.chaos-control.dev"
 APP_DIR="$TARGET_DIR/dev-app/${APP_NAME}.app"
