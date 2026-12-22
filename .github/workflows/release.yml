@@ -1,0 +1,303 @@
+name: Release (draft only)
+
+# Builds release artifacts for macOS and Linux and attaches them to a DRAFT
+# GitHub release. Chaos Control is pre-release: this workflow never publishes
+# a release and never creates or pushes a git tag. A draft release only gets
+# its tag when someone publishes it by hand on GitHub.
+#
+# Run it from the Actions tab ("Run workflow") with a version like 0.1.0.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer 2.0 version, leading v optional (e.g. 0.1.0, 0.1.0-rc.1, 0.1.0+build.5)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  version:
+    name: Validate version
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      # Normalised SemVer (leading v stripped), used for the tag v<version>.
+      version: ${{ steps.v.outputs.version }}
+      # Same, with + (build metadata) turned into - for file names.
+      file_version: ${{ steps.v.outputs.file_version }}
+    steps:
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          v="${INPUT_VERSION#v}"
+          # SemVer 2.0.0: no leading zeros in numeric identifiers, no empty
+          # pre-release or build identifiers, optional +build metadata.
+          num='(0|[1-9][0-9]*)'
+          pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          build='[0-9A-Za-z-]+'
+          SEMVER="^${num}\\.${num}\\.${num}(-${pre}(\\.${pre})*)?(\\+${build}(\\.${build})*)?$"
+          if ! [[ "$v" =~ $SEMVER ]]; then
+            echo "::error::Version '$INPUT_VERSION' is not SemVer 2.0 (e.g. 0.1.0, 0.1.0-rc.1, 0.1.0+build.5)"
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "file_version=${v//+/-}" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: macOS (universal .app + .dmg)
+    needs: version
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      FILE_VERSION: ${{ needs.version.outputs.file_version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build (arm64 + x86_64)
+        run: |
+          cargo build -p chaos-control --release --locked --target aarch64-apple-darwin
+          cargo build -p chaos-control --release --locked --target x86_64-apple-darwin
+
+      - name: Bundle Chaos Control.app
+        run: |
+          set -euo pipefail
+          APP="dist/Chaos Control.app"
+          rm -rf dist && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create -output "$APP/Contents/MacOS/chaos-control" \
+            target/aarch64-apple-darwin/release/chaos-control \
+            target/x86_64-apple-darwin/release/chaos-control
+          lipo -info "$APP/Contents/MacOS/chaos-control"
+          cp assets/app/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          # Same Info.plist as scripts/dev-app, with the release name, bundle id
+          # (matches [package.metadata.bundle]) and version.
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Chaos Control</string>
+            <key>CFBundleDisplayName</key>
+            <string>Chaos Control</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.hxmbl.chaos-control</string>
+            <key>CFBundleExecutable</key>
+            <string>chaos-control</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon.icns</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.developer-tools</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$APP/Contents/Info.plist"
+          # Ad-hoc signature only (no Developer ID, not notarized).
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --verbose "$APP"
+
+      - name: Package .dmg
+        run: |
+          set -euo pipefail
+          DMG="chaos-control-${FILE_VERSION}-macos-universal.dmg"
+          ln -s /Applications dist/Applications
+          hdiutil create -volname "Chaos Control" -srcfolder dist -ov -format UDZO "$DMG"
+          shasum -a 256 "$DMG" > "$DMG.sha256"
+          cat "$DMG.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: |
+            chaos-control-*-macos-universal.dmg
+            chaos-control-*-macos-universal.dmg.sha256
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 (.tar.gz)
+    needs: version
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      FILE_VERSION: ${{ needs.version.outputs.file_version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: GPUI system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
+            libvulkan-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+
+      - name: Build
+        run: cargo build -p chaos-control --release --locked
+
+      - name: Package .tar.gz
+        run: |
+          set -euo pipefail
+          NAME="chaos-control-${FILE_VERSION}-linux-x86_64"
+          mkdir -p "dist/$NAME"
+          cp target/release/chaos-control LICENSE README.md "dist/$NAME/"
+          tar -C dist -czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          cat "$NAME.tar.gz.sha256"
+          tar -tzf "$NAME.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            chaos-control-*-linux-x86_64.tar.gz
+            chaos-control-*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+  draft-release:
+    name: Draft release (never published)
+    needs: [version, macos, linux]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # One draft-release job per version at a time, whatever ref it came
+    # from, so two runs can't interleave uploads on the same draft.
+    concurrency:
+      group: release-${{ needs.version.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      FILE_VERSION: ${{ needs.version.outputs.file_version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+          rm -f *.sha256
+          cat SHA256SUMS.txt
+          ls -la
+
+      - name: Create or update the draft release
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          # + (SemVer build metadata) is valid in a tag name but must be
+          # percent-encoded in URL paths.
+          TAG_URL="${TAG//+/%2B}"
+
+          # Refuse to touch a tag that already exists: a draft must not point
+          # at, or create, a real tag.
+          if gh api "repos/${GH_REPO}/git/ref/tags/${TAG_URL}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} already exists. This workflow only makes drafts for untagged versions."
+            exit 1
+          fi
+
+          # Look up by tag_name across all releases (the /releases/tags/ endpoint
+          # does not return drafts).
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | [.id, .draft] | @tsv" > existing.tsv
+          if [[ -s existing.tsv ]]; then
+            read -r ID DRAFT < existing.tsv
+            if [[ "$DRAFT" != "true" ]]; then
+              echo "::error::Release ${TAG} is already published. Not touching it."
+              exit 1
+            fi
+            echo "Updating existing draft ${ID}"
+          else
+            ID=""
+          fi
+
+          cat > body.md <<EOF
+          Draft build of Chaos Control ${TAG} from \`${GITHUB_SHA}\` (branch \`${GITHUB_REF_NAME}\`).
+
+          **Not published.** Chaos Control is pre-release; this draft stays private until Hxmbl decides v1 is ready.
+
+          ### Downloads
+          - **macOS** (Apple Silicon + Intel): \`chaos-control-${FILE_VERSION}-macos-universal.dmg\`
+            The app is **not signed or notarized**. After dragging it to Applications, right-click **Chaos Control** → **Open** the first time (or run \`xattr -dr com.apple.quarantine "/Applications/Chaos Control.app"\`).
+          - **Linux** x86_64: \`chaos-control-${FILE_VERSION}-linux-x86_64.tar.gz\` (binary, LICENSE, README). Needs the GPUI runtime libraries (Vulkan, X11/Wayland, xkbcommon, fontconfig).
+
+          SHA-256 sums are in \`SHA256SUMS.txt\`.
+          EOF
+
+          if [[ -z "$ID" ]]; then
+            # A draft with tag_name set does not create the tag; GitHub only
+            # creates it when the release is published.
+            ID=$(gh api -X POST "repos/${GH_REPO}/releases" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="$TAG" -F body=@body.md \
+              -F draft=true -F prerelease=true --jq .id)
+            echo "Created draft ${ID}"
+          else
+            # Always resend tag_name so the draft keeps its tag name.
+            gh api -X PATCH "repos/${GH_REPO}/releases/${ID}" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="$TAG" -F body=@body.md \
+              -F draft=true -F prerelease=true >/dev/null
+          fi
+
+          # Replace assets with the same name, then upload.
+          for f in artifacts/*; do
+            name=$(basename "$f")
+            old=$(gh api "repos/${GH_REPO}/releases/${ID}/assets?per_page=100" \
+              --jq ".[] | select(.name == \"${name}\") | .id")
+            if [[ -n "$old" ]]; then
+              gh api -X DELETE "repos/${GH_REPO}/releases/assets/${old}"
+            fi
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"$f" \
+              "https://uploads.github.com/repos/${GH_REPO}/releases/${ID}/assets?name=${name}" >/dev/null
+            echo "Uploaded ${name}"
+          done
+
+          # Sanity checks: still a draft, and no tag was created.
+          state=$(gh api "repos/${GH_REPO}/releases/${ID}" --jq .draft)
+          if [[ "$state" != "true" ]]; then
+            echo "::error::Release ${ID} is not a draft!"
+            exit 1
+          fi
+          if gh api "repos/${GH_REPO}/git/ref/tags/${TAG_URL}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} exists after creating the draft."
+            exit 1
+          fi
+          url=$(gh api "repos/${GH_REPO}/releases/${ID}" --jq .html_url)
+          echo "Draft release: ${url}" | tee -a "$GITHUB_STEP_SUMMARY"
