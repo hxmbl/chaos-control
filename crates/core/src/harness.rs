@@ -926,6 +926,22 @@ mod tests {
     }
 
     #[test]
+    fn kiro_cli_detects_and_launches_with_stream_json() {
+        let files: HashSet<PathBuf> = ["/usr/local/bin/kiro-cli"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let exists = |p: &Path| files.contains(p);
+        let env = env_with(&files, &["/usr/local/bin"], &exists);
+        let d = detect_one(preset("kiro").unwrap(), &env).unwrap();
+        assert_eq!(d.command, PathBuf::from("/usr/local/bin/kiro-cli"));
+        assert_eq!(
+            d.args,
+            ["chat", "--output-format", "stream-json", "--no-interactive"]
+        );
+    }
+
+    #[test]
     fn nothing_installed_detects_nothing() {
         let files = HashSet::new();
         let exists = |_: &Path| false;
