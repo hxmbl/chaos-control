@@ -1288,7 +1288,7 @@ pub fn keep(folder: &Path, target: &Target) {
 mod tests {
     use super::*;
 
-    fn linked(entries: &[(&str, Option<&str>)]) -> Vec<(Arc<str>, Option<Arc<str>>)> {
+    fn linked_pairs(entries: &[(&str, Option<&str>)]) -> Vec<(Arc<str>, Option<Arc<str>>)> {
         entries
             .iter()
             .map(|(h, m)| (Arc::from(*h), m.map(Arc::from)))
@@ -1297,34 +1297,34 @@ mod tests {
 
     #[test]
     fn unknown_harness_stays_on_the_roster() {
-        assert!(!leaves_roster("from-a-newer-build", None, &linked(&[])));
+        assert!(!leaves_roster("from-a-newer-build", None, &linked_pairs(&[])));
         assert!(!leaves_roster(
             "from-a-newer-build",
             Some("some-model"),
-            &linked(&[("kiro", None)])
+            &linked_pairs(&[("kiro", None)])
         ));
     }
 
     #[test]
     fn known_but_unlinked_harness_leaves_the_roster() {
-        assert!(leaves_roster("kiro", None, &linked(&[])));
-        assert!(leaves_roster("codex", None, &linked(&[("kiro", None)])));
+        assert!(leaves_roster("kiro", None, &linked_pairs(&[])));
+        assert!(leaves_roster("codex", None, &linked_pairs(&[("kiro", None)])));
         // Same harness, different model, is a different member.
         assert!(leaves_roster(
             "codex",
             Some("old-model"),
-            &linked(&[("codex", Some("new-model"))])
+            &linked_pairs(&[("codex", Some("new-model"))])
         ));
     }
 
     #[test]
     fn custom_harness_leaves_the_roster_when_unlinked() {
-        assert!(leaves_roster("custom", None, &linked(&[])));
+        assert!(leaves_roster("custom", None, &linked_pairs(&[])));
     }
 
     #[test]
     fn linked_members_stay_on_the_roster() {
-        let l = linked(&[("kiro", None), ("custom", None), ("codex", Some("m"))]);
+        let l = linked_pairs(&[("kiro", None), ("custom", None), ("codex", Some("m"))]);
         assert!(!leaves_roster("kiro", None, &l));
         assert!(!leaves_roster("custom", None, &l));
         assert!(!leaves_roster("codex", Some("m"), &l));
