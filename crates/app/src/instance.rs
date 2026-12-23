@@ -46,7 +46,12 @@ pub fn ignore_terminal_hangup() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn lock_allows_only_one_owner_and_releases_on_drop() {
@@ -58,6 +63,58 @@ mod tests {
         drop(first);
         assert!(acquire(&dir).unwrap().is_some());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_is_exclusive_across_processes_and_data_dirs() {
+        const CHILD: &str = "CHAOS_CONTROL_TEST_INSTANCE_LOCK";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = std::env::var_os(CHILD).unwrap();
+            let _lock = acquire(Path::new(&dir)).unwrap().unwrap();
+            fs::write(Path::new(&dir).join("ready"), b"ready").unwrap();
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("chaos-control-instance-{}", uuid::Uuid::new_v4()));
+        let other_dir = dir.with_extension("other");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "instance::tests::lock_is_exclusive_across_processes_and_data_dirs",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = dir.join("ready");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("lock-holder child exited before acquiring lock: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for lock-holder child"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(acquire(&dir).unwrap().is_none());
+        assert!(acquire(&other_dir).unwrap().is_some());
+
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"release\n")
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(acquire(&dir).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(other_dir).unwrap();
     }
 
     #[cfg(unix)]
