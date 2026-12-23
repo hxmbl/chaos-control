@@ -9,6 +9,7 @@ mod conversation;
 mod debug;
 #[cfg(target_os = "macos")]
 mod dock;
+mod instance;
 mod lifecycle_controls;
 mod lifecycle_runtime;
 mod markdown;
@@ -55,6 +56,22 @@ fn main() {
         }
         return;
     }
+    // Acquire instance lock early to avoid polluting session state with a duplicate launch.
+    let instance_lock = match instance::acquire(&agents::data_dir()) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("another Chaos Control instance is already running");
+            return;
+        }
+        Err(error) => {
+            eprintln!("could not acquire the app instance lock: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = instance::ignore_terminal_hangup() {
+        eprintln!("could not detach from terminal hangup: {error}");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().collect();
     let no_color = args.iter().any(|a| a == "--no-color");
     let verbose = args.iter().any(|a| a == "--verbose" || a == "-v");
@@ -82,6 +99,7 @@ fn main() {
         "startup",
         "Loading configuration/runtime...",
     );
+    let _instance_lock = instance_lock;
     // The agent runtime, when a harness is installed or an agents.json
     // exists (see agents.rs).
     let core = agents::start();
