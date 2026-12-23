@@ -695,6 +695,22 @@ pub fn spec_for(harnesses: &[Harness], m: &MemberConfig) -> Option<MemberSpec> {
     })
 }
 
+/// Whether a roster member this run didn't link should leave the room. A
+/// harness id this build doesn't recognize (not a preset, not "custom") stays,
+/// since it may belong to a newer build and removing it would release its
+/// claims.
+fn leaves_roster(
+    harness_id: &str,
+    model: Option<&str>,
+    linked: &[(Arc<str>, Option<Arc<str>>)],
+) -> bool {
+    let known = harness_id == "custom" || harness::preset(harness_id).is_some();
+    let is_linked = linked
+        .iter()
+        .any(|(h, m)| &**h == harness_id && m.as_deref() == model);
+    known && !is_linked
+}
+
 /// The same harness and model listed twice is one member: the first wins.
 fn dedupe(list: Vec<MemberConfig>) -> Vec<MemberConfig> {
     let mut out: Vec<MemberConfig> = Vec::new();
@@ -947,17 +963,10 @@ pub(crate) fn start_with_in(
                 }
                 // Whatever else core still has on this project's roster (removed in
                 // another project, a harness no longer installed) leaves the room.
-                // A harness id this build doesn't recognize (not a preset, not
-                // "custom") is kept: it may belong to a
-                // newer build, and removing it would release its claims (which
-                // re-enrolling after upgrade would not restore). Its messages stay.
+                // A harness this build doesn't recognize stays (see `leaves_roster`).
+                // Its messages stay.
                 for m in core.roster(&project.id).await? {
-                    let known_harness =
-                        &*m.harness == "custom" || harness::preset(&m.harness).is_some();
-                    if !linked
-                        .iter()
-                        .any(|(h, model)| *h == m.harness && *model == m.model)
-                        && known_harness
+                    if leaves_roster(&m.harness, m.model.as_deref(), &linked)
                         && let Err(e) = core.remove_member(&project.id, m.member.id).await
                     {
                         crate::debug::log(
@@ -1278,6 +1287,48 @@ pub fn keep(folder: &Path, target: &Target) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linked(entries: &[(&str, Option<&str>)]) -> Vec<(Arc<str>, Option<Arc<str>>)> {
+        entries
+            .iter()
+            .map(|(h, m)| (Arc::from(*h), m.map(Arc::from)))
+            .collect()
+    }
+
+    #[test]
+    fn unknown_harness_stays_on_the_roster() {
+        assert!(!leaves_roster("from-a-newer-build", None, &linked(&[])));
+        assert!(!leaves_roster(
+            "from-a-newer-build",
+            Some("some-model"),
+            &linked(&[("kiro", None)])
+        ));
+    }
+
+    #[test]
+    fn known_but_unlinked_harness_leaves_the_roster() {
+        assert!(leaves_roster("kiro", None, &linked(&[])));
+        assert!(leaves_roster("codex", None, &linked(&[("kiro", None)])));
+        // Same harness, different model, is a different member.
+        assert!(leaves_roster(
+            "codex",
+            Some("old-model"),
+            &linked(&[("codex", Some("new-model"))])
+        ));
+    }
+
+    #[test]
+    fn custom_harness_leaves_the_roster_when_unlinked() {
+        assert!(leaves_roster("custom", None, &linked(&[])));
+    }
+
+    #[test]
+    fn linked_members_stay_on_the_roster() {
+        let l = linked(&[("kiro", None), ("custom", None), ("codex", Some("m"))]);
+        assert!(!leaves_roster("kiro", None, &l));
+        assert!(!leaves_roster("custom", None, &l));
+        assert!(!leaves_roster("codex", Some("m"), &l));
+    }
 
     #[test]
     fn project_members_join_every_existing_channel() {
