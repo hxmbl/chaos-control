@@ -94,7 +94,6 @@ pub struct HarnessPreset {
     /// Fallback list, shown until the harness reports its own. The first
     /// entry is the one a fresh project's auto-detected member uses.
     pub models: &'static [ModelPreset],
-    pub install: &'static str,
 }
 
 impl HarnessPreset {
@@ -140,7 +139,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "npm i -g @zed-industries/codex-acp",
     },
     HarnessPreset {
         id: "fx",
@@ -156,7 +154,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "curl -fsSL https://fx.sh/setup.sh | bash",
     },
     HarnessPreset {
         id: "vibe",
@@ -176,7 +173,6 @@ pub static PRESETS: &[HarnessPreset] = &[
             id: None,
             name: "Devstral (Vibe default)",
         }],
-        install: "curl -LsSf https://mistral.ai/vibe/install.sh | bash",
     },
     HarnessPreset {
         id: "claude-code",
@@ -213,7 +209,6 @@ pub static PRESETS: &[HarnessPreset] = &[
                 name: "Claude Haiku 5.5",
             },
         ],
-        install: "npm i -g @anthropic-ai/claude-code",
     },
     HarnessPreset {
         id: "copilot",
@@ -229,7 +224,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "npm i -g @github/copilot",
     },
     HarnessPreset {
         id: "opencode",
@@ -245,7 +239,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "curl -fsSL https://opencode.ai/install | bash",
     },
     HarnessPreset {
         id: "kiro",
@@ -261,7 +254,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "curl -fsSL https://cli.kiro.dev/install | bash",
     },
     HarnessPreset {
         id: "devin",
@@ -277,7 +269,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "Devin for Terminal (devin CLI), see the ACP registry",
     },
     HarnessPreset {
         id: "cursor",
@@ -293,7 +284,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "curl https://cursor.com/install -fsS | bash",
     },
     HarnessPreset {
         id: "gemini",
@@ -309,7 +299,6 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "npm i -g @google/gemini-cli",
     },
 ];
 

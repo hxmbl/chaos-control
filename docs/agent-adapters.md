@@ -39,18 +39,18 @@ offered first, v1 fallback; negotiation in
 branch on the brand; the one brand-specific step is Devin's workspace-trust
 setup (see below). Launch commands come from the official ACP agent registry.
 
-| # | Id | Harness | Detected by | Launch | Model selection | Install |
-|---|---|---|---|---|---|---|
-| 1 | `codex` | Codex | `codex-acp` | `codex-acp` | ACP model config option | `npm i -g @zed-industries/codex-acp` |
-| 2 | `fx` | fx | `fx` | `<bin> acp` | ACP model config option | fx setup script |
-| 3 | `vibe` | Mistral Vibe | `vibe-acp`, `vibe` | `vibe-acp` (sibling of `vibe`) | ACP model config option | Vibe install script |
-| 4 | `claude-code` | Claude Code | `claude`, `claude-agent-acp` | `claude-agent-acp`, else `npx -y @agentclientprotocol/claude-agent-acp@0.99.1` | ACP model config option | `npm i -g @anthropic-ai/claude-code` |
-| 5 | `copilot` | Copilot CLI | `copilot` | `<bin> --acp` | ACP model config option | `npm i -g @github/copilot` |
-| 6 | `opencode` | opencode | `opencode` | `<bin> acp` | ACP model config option | opencode install script |
-| 7 | `kiro` | Kiro CLI | `kiro-cli` | `<bin> acp` | ACP model config option | `curl -fsSL https://cli.kiro.dev/install \| bash` |
-| 8 | `devin` | Devin | `devin` | `<bin> acp` | ACP model config option | Devin for Terminal |
-| 9 | `cursor` | Cursor Agent | `cursor-agent` | `<bin> acp` | ACP model config option | Cursor install script |
-| 10 | `gemini` | Gemini CLI | `gemini` | `<bin> --acp` | ACP model config option | `npm i -g @google/gemini-cli` |
+| # | Id | Harness | Detected by | Launch | Model selection |
+|---|---|---|---|---|---|
+| 1 | `codex` | Codex | `codex-acp` | `codex-acp` | ACP model config option |
+| 2 | `fx` | fx | `fx` | `<bin> acp` | ACP model config option |
+| 3 | `vibe` | Mistral Vibe | `vibe-acp`, `vibe` | `vibe-acp` (sibling of `vibe`) | ACP model config option |
+| 4 | `claude-code` | Claude Code | `claude`, `claude-agent-acp` | `claude-agent-acp`, else `npx -y @agentclientprotocol/claude-agent-acp@0.99.1` | ACP model config option |
+| 5 | `copilot` | Copilot CLI | `copilot` | `<bin> --acp` | ACP model config option |
+| 6 | `opencode` | opencode | `opencode` | `<bin> acp` | ACP model config option |
+| 7 | `kiro` | Kiro CLI | `kiro-cli` | `<bin> acp` | ACP model config option |
+| 8 | `devin` | Devin | `devin` | `<bin> acp` | ACP model config option |
+| 9 | `cursor` | Cursor Agent | `cursor-agent` | `<bin> acp` | ACP model config option |
+| 10 | `gemini` | Gemini CLI | `gemini` | `<bin> --acp` | ACP model config option |
 
 `<bin>` is the detected binary itself. Claude Code doesn't speak ACP itself;
 the `claude-agent-acp` adapter binary is used when installed, else it runs
