@@ -9,6 +9,7 @@ mod conversation;
 mod debug;
 #[cfg(target_os = "macos")]
 mod dock;
+mod instance;
 mod lifecycle_controls;
 mod lifecycle_runtime;
 mod markdown;
@@ -82,6 +83,36 @@ fn main() {
         "startup",
         "Loading configuration/runtime...",
     );
+    let _instance_lock = match instance::acquire(&agents::data_dir()) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            debug::log(
+                debug::Level::Info,
+                "startup",
+                "another Chaos Control instance is already running",
+            );
+            debug::shutdown();
+            return;
+        }
+        Err(error) => {
+            debug::log(
+                debug::Level::Error,
+                "startup",
+                format!("could not acquire the app instance lock: {error}"),
+            );
+            debug::shutdown();
+            return;
+        }
+    };
+    if let Err(error) = instance::ignore_terminal_hangup() {
+        debug::log(
+            debug::Level::Error,
+            "startup",
+            format!("could not detach from terminal hangup: {error}"),
+        );
+        debug::shutdown();
+        return;
+    }
     // The agent runtime, when a harness is installed or an agents.json
     // exists (see agents.rs).
     let core = agents::start();

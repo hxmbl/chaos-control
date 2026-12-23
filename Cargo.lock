@@ -956,6 +956,7 @@ dependencies = [
  "chaos-core",
  "chaos-log",
  "gpui",
+ "libc",
  "model",
  "objc2",
  "objc2-app-kit",
