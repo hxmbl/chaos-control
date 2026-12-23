@@ -47,9 +47,10 @@ setup (see below). Launch commands come from the official ACP agent registry.
 | 4 | `claude-code` | Claude Code | `claude`, `claude-agent-acp` | `claude-agent-acp`, else `npx -y @agentclientprotocol/claude-agent-acp@0.99.1` | ACP model config option | `npm i -g @anthropic-ai/claude-code` |
 | 5 | `copilot` | Copilot CLI | `copilot` | `<bin> --acp` | ACP model config option | `npm i -g @github/copilot` |
 | 6 | `opencode` | opencode | `opencode` | `<bin> acp` | ACP model config option | opencode install script |
-| 7 | `devin` | Devin | `devin` | `<bin> acp` | ACP model config option | Devin for Terminal |
-| 8 | `cursor` | Cursor Agent | `cursor-agent` | `<bin> acp` | ACP model config option | Cursor install script |
-| 9 | `gemini` | Gemini CLI | `gemini` | `<bin> --acp` | ACP model config option | `npm i -g @google/gemini-cli` |
+| 7 | `kiro` | Kiro CLI | `kiro-cli` | `<bin> acp` | ACP model config option | `curl -fsSL https://cli.kiro.dev/install \| bash` |
+| 8 | `devin` | Devin | `devin` | `<bin> acp` | ACP model config option | Devin for Terminal |
+| 9 | `cursor` | Cursor Agent | `cursor-agent` | `<bin> acp` | ACP model config option | Cursor install script |
+| 10 | `gemini` | Gemini CLI | `gemini` | `<bin> --acp` | ACP model config option | `npm i -g @google/gemini-cli` |
 
 `<bin>` is the detected binary itself. Claude Code doesn't speak ACP itself;
 the `claude-agent-acp` adapter binary is used when installed, else it runs

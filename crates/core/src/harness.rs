@@ -248,6 +248,22 @@ pub static PRESETS: &[HarnessPreset] = &[
         install: "curl -fsSL https://opencode.ai/install | bash",
     },
     HarnessPreset {
+        id: "kiro",
+        name: "Kiro CLI",
+        display_name: "Kiro-CLI",
+        icon: "kiro",
+        transport: Transport::Acp,
+        detect: &["kiro-cli"],
+        launch: Launch {
+            command: BIN,
+            args: &["acp"],
+        },
+        adapter: None,
+        model_select: ModelSelect::AcpConfigOption,
+        models: DEFAULT_ONLY,
+        install: "curl -fsSL https://cli.kiro.dev/install | bash",
+    },
+    HarnessPreset {
         id: "devin",
         name: "Devin",
         display_name: "Devin",
@@ -907,6 +923,19 @@ mod tests {
         let exists = |p: &Path| files.contains(p);
         let env = env_with(&files, &["/bin"], &exists);
         assert!(detect_one(preset("claude-code").unwrap(), &env).is_none());
+    }
+
+    #[test]
+    fn kiro_cli_detects_and_launches_acp() {
+        let files: HashSet<PathBuf> = ["/usr/local/bin/kiro-cli"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let exists = |p: &Path| files.contains(p);
+        let env = env_with(&files, &["/usr/local/bin"], &exists);
+        let d = detect_one(preset("kiro").unwrap(), &env).unwrap();
+        assert_eq!(d.command, PathBuf::from("/usr/local/bin/kiro-cli"));
+        assert_eq!(d.args, ["acp"]);
     }
 
     #[test]

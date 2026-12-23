@@ -40,6 +40,7 @@ pub enum IconName {
     BrandCopilot,
     BrandGemini,
     BrandGitHub,
+    BrandKiro,
     BrandLinear,
     BrandMistral,
     BrandOpenAi,
@@ -50,7 +51,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 40] = [
+    pub const ALL: [IconName; 41] = [
         IconName::AppMark,
         IconName::Archive,
         IconName::ArrowBendUpLeft,
@@ -84,6 +85,7 @@ impl IconName {
         IconName::BrandCopilot,
         IconName::BrandGemini,
         IconName::BrandGitHub,
+        IconName::BrandKiro,
         IconName::BrandLinear,
         IconName::BrandMistral,
         IconName::BrandOpenAi,
@@ -129,6 +131,7 @@ impl IconName {
             IconName::BrandCopilot => "icons/brands/github-copilot.svg",
             IconName::BrandGemini => "icons/brands/gemini.svg",
             IconName::BrandGitHub => "icons/brands/github.svg",
+            IconName::BrandKiro => "icons/brands/kiro.svg",
             IconName::BrandLinear => "icons/brands/linear.svg",
             IconName::BrandMistral => "icons/brands/mistral.svg",
             IconName::BrandOpenAi => "icons/brands/openai.svg",
@@ -155,6 +158,7 @@ pub fn brand_icon(brand: Brand) -> IconName {
         Brand::Pi => IconName::BrandPi,
         Brand::Gemini => IconName::BrandGemini,
         Brand::Cursor => IconName::BrandCursor,
+        Brand::Kiro => IconName::BrandKiro,
     }
 }
 
