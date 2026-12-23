@@ -1297,7 +1297,11 @@ mod tests {
 
     #[test]
     fn unknown_harness_stays_on_the_roster() {
-        assert!(!leaves_roster("from-a-newer-build", None, &linked_pairs(&[])));
+        assert!(!leaves_roster(
+            "from-a-newer-build",
+            None,
+            &linked_pairs(&[])
+        ));
         assert!(!leaves_roster(
             "from-a-newer-build",
             Some("some-model"),
@@ -1308,7 +1312,11 @@ mod tests {
     #[test]
     fn known_but_unlinked_harness_leaves_the_roster() {
         assert!(leaves_roster("kiro", None, &linked_pairs(&[])));
-        assert!(leaves_roster("codex", None, &linked_pairs(&[("kiro", None)])));
+        assert!(leaves_roster(
+            "codex",
+            None,
+            &linked_pairs(&[("kiro", None)])
+        ));
         // Same harness, different model, is a different member.
         assert!(leaves_roster(
             "codex",
