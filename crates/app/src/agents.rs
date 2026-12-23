@@ -947,11 +947,13 @@ pub(crate) fn start_with_in(
                 }
                 // Whatever else core still has on this project's roster (removed in
                 // another project, a harness no longer installed) leaves the room.
-                // A harness this build doesn't recognize is kept: it may belong to a
+                // A harness id this build doesn't recognize (not a preset, not
+                // "custom") is kept: it may belong to a
                 // newer build, and removing it would release its claims (which
                 // re-enrolling after upgrade would not restore). Its messages stay.
                 for m in core.roster(&project.id).await? {
-                    let known_harness = harness::preset(&m.harness).is_some();
+                    let known_harness =
+                        &*m.harness == "custom" || harness::preset(&m.harness).is_some();
                     if !linked
                         .iter()
                         .any(|(h, model)| *h == m.harness && *model == m.model)

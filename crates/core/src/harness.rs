@@ -261,7 +261,7 @@ pub static PRESETS: &[HarnessPreset] = &[
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
-        install: "curl -fsSL https://kiro.dev/install | bash",
+        install: "curl -fsSL https://cli.kiro.dev/install | bash",
     },
     HarnessPreset {
         id: "devin",
