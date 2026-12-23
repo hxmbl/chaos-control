@@ -1,7 +1,7 @@
 //! Process-wide app ownership and terminal-independent lifetime.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io,
     path::Path,
 };
@@ -12,7 +12,7 @@ pub struct InstanceLock {
 
 /// Acquires the per-user app lock. `None` means another instance owns it.
 pub fn acquire(data_dir: &Path) -> io::Result<Option<InstanceLock>> {
-    fs::create_dir_all(data_dir)?;
+    chaos_core::permissions::ensure_private_dir(data_dir)?;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -47,6 +47,7 @@ pub fn ignore_terminal_hangup() -> io::Result<()> {
 mod tests {
     use super::*;
     use std::{
+        fs,
         io::Write,
         process::{Command, Stdio},
         thread,

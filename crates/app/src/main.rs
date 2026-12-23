@@ -56,6 +56,22 @@ fn main() {
         }
         return;
     }
+    // Acquire instance lock early to avoid polluting session state with a duplicate launch.
+    let instance_lock = match instance::acquire(&agents::data_dir()) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("another Chaos Control instance is already running");
+            return;
+        }
+        Err(error) => {
+            eprintln!("could not acquire the app instance lock: {error}");
+            return;
+        }
+    };
+    if let Err(error) = instance::ignore_terminal_hangup() {
+        eprintln!("could not detach from terminal hangup: {error}");
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     let no_color = args.iter().any(|a| a == "--no-color");
     let verbose = args.iter().any(|a| a == "--verbose" || a == "-v");
@@ -83,36 +99,7 @@ fn main() {
         "startup",
         "Loading configuration/runtime...",
     );
-    let _instance_lock = match instance::acquire(&agents::data_dir()) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            debug::log(
-                debug::Level::Info,
-                "startup",
-                "another Chaos Control instance is already running",
-            );
-            debug::shutdown();
-            return;
-        }
-        Err(error) => {
-            debug::log(
-                debug::Level::Error,
-                "startup",
-                format!("could not acquire the app instance lock: {error}"),
-            );
-            debug::shutdown();
-            return;
-        }
-    };
-    if let Err(error) = instance::ignore_terminal_hangup() {
-        debug::log(
-            debug::Level::Error,
-            "startup",
-            format!("could not detach from terminal hangup: {error}"),
-        );
-        debug::shutdown();
-        return;
-    }
+    let _instance_lock = instance_lock;
     // The agent runtime, when a harness is installed or an agents.json
     // exists (see agents.rs).
     let core = agents::start();
