@@ -65,12 +65,12 @@ fn main() {
         }
         Err(error) => {
             eprintln!("could not acquire the app instance lock: {error}");
-            return;
+            std::process::exit(1);
         }
     };
     if let Err(error) = instance::ignore_terminal_hangup() {
         eprintln!("could not detach from terminal hangup: {error}");
-        return;
+        std::process::exit(1);
     }
     let args: Vec<String> = std::env::args().collect();
     let no_color = args.iter().any(|a| a == "--no-color");
