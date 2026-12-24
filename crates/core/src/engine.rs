@@ -542,10 +542,6 @@ pub struct WorktreeOutcome {
     pub created: bool,
     /// This call removed the worktree directory (clean removals only).
     pub removed: bool,
-    /// This call forgot a recorded selection without removing a directory
-    /// (stale row: the project folder moved on or the directory was
-    /// already gone). Genuine no-ops leave this false.
-    pub selection_cleared: bool,
 }
 
 /// What [`Engine::react`] did.
@@ -2064,7 +2060,6 @@ impl Engine {
                             branch: None,
                             created: false,
                             removed: false,
-                            selection_cleared: true,
                         })
                     } else if crate::worktree::exists(&path) {
                         WorktreePlanOutcome::Planned(WorktreePlan {
@@ -2085,7 +2080,6 @@ impl Engine {
                             branch: None,
                             created: false,
                             removed: false,
-                            selection_cleared: true,
                         })
                     }
                 }
@@ -2108,7 +2102,6 @@ impl Engine {
                             branch: None,
                             created: false,
                             removed: false,
-                            selection_cleared: false,
                         })
                     }
                 }
@@ -2202,7 +2195,6 @@ impl Engine {
                     branch: Some(branch),
                     created,
                     removed: false,
-                    selection_cleared: false,
                 })
             }
             WorktreeAction::Verify => Ok(WorktreeOutcome {
@@ -2210,7 +2202,6 @@ impl Engine {
                 branch: Some(branch),
                 created: false,
                 removed: false,
-                selection_cleared: false,
             }),
             WorktreeAction::Remove => {
                 self.store.delete_agent_worktree(agent, channel)?;
@@ -2219,7 +2210,6 @@ impl Engine {
                     branch: Some(branch),
                     created: false,
                     removed: true,
-                    selection_cleared: false,
                 })
             }
         }

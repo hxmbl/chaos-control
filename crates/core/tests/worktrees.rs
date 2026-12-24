@@ -6,7 +6,10 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use chaos_core::{
@@ -479,10 +482,14 @@ async fn overlapping_worktree_operations_apply_in_order() {
     wait_for_file(&started).await;
 
     let removing_core = core.clone();
-    let remove =
+    let mut remove =
         tokio::spawn(async move { removing_core.worktree(member, channel, true, false).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!remove.is_finished(), "remove must wait for create's apply");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut remove)
+            .await
+            .is_err(),
+        "remove must wait for create's apply"
+    );
 
     release_hook.release();
     let created = create.await.unwrap().unwrap();
@@ -566,6 +573,74 @@ async fn dropping_worktree_caller_does_not_skip_apply() {
 struct CwdCaptureAdapter {
     inner: AcpAdapter,
     cwds: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+    deliveries: Arc<AtomicUsize>,
+    opening_gate: Option<Arc<OpenGate>>,
+    delivery_gate: Option<Arc<OpenGate>>,
+}
+
+struct OpenGate {
+    first: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl OpenGate {
+    fn new() -> Self {
+        Self {
+            first: AtomicBool::new(false),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+struct ReleaseOpenOnDrop(Arc<OpenGate>);
+
+impl Drop for ReleaseOpenOnDrop {
+    fn drop(&mut self) {
+        self.0.release.notify_one();
+    }
+}
+
+struct CountingSession {
+    inner: Arc<dyn chaos_core::adapter::AgentSession>,
+    deliveries: Arc<AtomicUsize>,
+    delivery_gate: Option<Arc<OpenGate>>,
+}
+
+impl chaos_core::adapter::AgentSession for CountingSession {
+    fn info(&self) -> &chaos_core::adapter::SessionInfo {
+        self.inner.info()
+    }
+
+    fn deliver(
+        &self,
+        turn: chaos_core::types::BatchId,
+        prompt: Arc<str>,
+    ) -> futures::future::BoxFuture<'_, Result<(), chaos_core::adapter::AgentError>> {
+        self.deliveries.fetch_add(1, Ordering::SeqCst);
+        let inner = self.inner.clone();
+        let gate = self.delivery_gate.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate
+                && !gate.first.swap(true, Ordering::SeqCst)
+            {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            inner.deliver(turn, prompt).await
+        })
+    }
+
+    fn interrupt(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<(), chaos_core::adapter::AgentError>> {
+        self.inner.interrupt()
+    }
+
+    fn close(&self) -> futures::future::BoxFuture<'_, ()> {
+        self.inner.close()
+    }
 }
 
 impl chaos_core::adapter::AgentAdapter for CwdCaptureAdapter {
@@ -585,7 +660,24 @@ impl chaos_core::adapter::AgentAdapter for CwdCaptureAdapter {
         Result<Arc<dyn chaos_core::adapter::AgentSession>, chaos_core::adapter::AgentError>,
     > {
         self.cwds.lock().unwrap().push(req.cwd.clone());
-        self.inner.open(req)
+        let deliveries = self.deliveries.clone();
+        let opening_gate = self.opening_gate.clone();
+        let delivery_gate = self.delivery_gate.clone();
+        let open = self.inner.open(req);
+        Box::pin(async move {
+            if let Some(gate) = opening_gate
+                && !gate.first.swap(true, Ordering::SeqCst)
+            {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            let inner = open.await?;
+            Ok(Arc::new(CountingSession {
+                inner,
+                deliveries,
+                delivery_gate,
+            }) as Arc<dyn chaos_core::adapter::AgentSession>)
+        })
     }
 
     fn list_models(
@@ -604,6 +696,7 @@ async fn session_cwd_follows_worktree_create_and_remove() {
     let (core, _member, channel, root, data) = worktree_fixture("cwd-follow").await;
 
     let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
     let fake = FakeAgent::new(script(json!({"turns": []})));
     let inner = AcpAdapter::new(Arc::new(FnTransport(
         "fake:cwd-capture".into(),
@@ -612,6 +705,9 @@ async fn session_cwd_follows_worktree_create_and_remove() {
     let adapter = CwdCaptureAdapter {
         inner,
         cwds: cwds.clone(),
+        deliveries: deliveries.clone(),
+        opening_gate: None,
+        delivery_gate: None,
     };
 
     let bot = core
@@ -634,8 +730,7 @@ async fn session_cwd_follows_worktree_create_and_remove() {
     // First dispatch opens a session with the agent's default cwd (the root).
     let hx = core.human("hx", "Hx", channel).await.unwrap();
     core.post(hx.id, channel, "hello", None).await.unwrap();
-    // Wait for the session to open.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_cwd_captures(&cwds, 1).await;
     assert_eq!(cwds.lock().unwrap().len(), 1);
     assert_eq!(cwds.lock().unwrap()[0], root);
 
@@ -644,31 +739,249 @@ async fn session_cwd_follows_worktree_create_and_remove() {
     let wt_path = std::path::PathBuf::from(wt.path.as_deref().unwrap());
     assert!(wt_path.exists());
 
-    // Wait for the session to close (the WorktreeChanged command).
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
     // Second dispatch reopens the session, now with the worktree as cwd.
     core.post(hx.id, channel, "hello again", None)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_cwd_captures(&cwds, 2).await;
     assert_eq!(cwds.lock().unwrap().len(), 2);
     assert_eq!(cwds.lock().unwrap()[1], wt_path);
 
     // Remove the worktree. This should close the session again.
     core.worktree(bot.id, channel, true, false).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
     // Third dispatch reopens with the default cwd again.
     core.post(hx.id, channel, "hello third", None)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_cwd_captures(&cwds, 3).await;
     assert_eq!(cwds.lock().unwrap().len(), 3);
     assert_eq!(cwds.lock().unwrap()[2], root);
 
     core.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_change_revalidates_dispatch_queued_while_opening() {
+    let (core, _member, channel, root, data) = worktree_fixture("cwd-opening-queue").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(OpenGate::new());
+    let _release_on_drop = ReleaseOpenOnDrop(gate.clone());
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-opening-queue".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let adapter = CwdCaptureAdapter {
+        inner,
+        cwds: cwds.clone(),
+        deliveries: deliveries.clone(),
+        opening_gate: Some(gate.clone()),
+        delivery_gate: None,
+    };
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "opening-queue-bot".into(),
+                name: "Opening Queue Bot".into(),
+                adapter: Arc::new(adapter),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "queued before open completes", None)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), gate.started.notified())
+        .await
+        .expect("timed out waiting for the first session open");
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+
+    // The first open remains blocked and its queued dispatch must be
+    // revalidated into a second session using the new selection.
+    wait_cwd_captures(&cwds, 2).await;
+    assert_eq!(cwds.lock().unwrap()[0], root);
+    assert_eq!(cwds.lock().unwrap()[1], worktree_path);
+    wait_deliveries(&deliveries, 1).await;
+
+    gate.release.notify_one();
+    core.post(hx.id, channel, "next dispatch", None)
+        .await
+        .unwrap();
+    wait_deliveries(&deliveries, 2).await;
+    assert_eq!(cwds.lock().unwrap().len(), 2);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_change_retires_busy_session_after_turn() {
+    let (core, _member, channel, root, data) = worktree_fixture("cwd-busy-retire").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(OpenGate::new());
+    let _release_on_drop = ReleaseOpenOnDrop(gate.clone());
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-busy-retire".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let adapter = CwdCaptureAdapter {
+        inner,
+        cwds: cwds.clone(),
+        deliveries: deliveries.clone(),
+        opening_gate: None,
+        delivery_gate: Some(gate.clone()),
+    };
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "busy-retire-bot".into(),
+                name: "Busy Retire Bot".into(),
+                adapter: Arc::new(adapter),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "turn in flight", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    tokio::time::timeout(Duration::from_secs(15), gate.started.notified())
+        .await
+        .expect("timed out waiting for the in-flight delivery");
+
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+    core.post(hx.id, channel, "queued behind in-flight turn", None)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+
+    // The first turn must settle on its old session, then the queued batch
+    // opens a new session at the selected worktree rather than being orphaned.
+    wait_cwd_captures(&cwds, 2).await;
+    wait_deliveries(&deliveries, 2).await;
+    assert_eq!(cwds.lock().unwrap()[0], root);
+    assert_eq!(cwds.lock().unwrap()[1], worktree_path);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planner_clears_old_selection_before_git_worktree_creation() {
+    let (core, _member, channel, root, data) = worktree_fixture("cwd-plan-clear").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-plan-clear".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let adapter = CwdCaptureAdapter {
+        inner,
+        cwds: cwds.clone(),
+        deliveries: deliveries.clone(),
+        opening_gate: None,
+        delivery_gate: None,
+    };
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "plan-clear-bot".into(),
+                name: "Plan Clear Bot".into(),
+                adapter: Arc::new(adapter),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let first = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let first_path = std::path::PathBuf::from(first.path.as_deref().unwrap());
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "open in old worktree", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    wait_deliveries(&deliveries, 1).await;
+    assert_eq!(cwds.lock().unwrap()[0], first_path);
+
+    let new_root = root.with_file_name(format!(
+        "cc-strm692-cwd-plan-clear-new-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&new_root).unwrap();
+    git(&new_root, &["init", "-q", "-b", "main"]);
+    git(&new_root, &["config", "user.email", "test@example.com"]);
+    git(&new_root, &["config", "user.name", "Test"]);
+    std::fs::write(new_root.join("README.md"), "new project\n").unwrap();
+    git(&new_root, &["add", "."]);
+    git(&new_root, &["commit", "-qm", "init"]);
+    git(
+        &new_root,
+        &[
+            "config",
+            "core.hooksPath",
+            new_root.join(".git/hooks").to_str().unwrap(),
+        ],
+    );
+    core.ensure_project(project_id(), "Test", Some(new_root.to_str().unwrap()))
+        .await
+        .unwrap();
+
+    let started = new_root.join("create-started");
+    let release = new_root.join("release-create");
+    let mut release_hook = ReleaseHook::new(&release);
+    gate_worktree_git(&new_root, &started, &release);
+    let creating_core = core.clone();
+    let create =
+        tokio::spawn(async move { creating_core.worktree(bot.id, channel, false, false).await });
+    wait_for_file(&started).await;
+
+    // The planner has cleared the old selection while Git is blocked.
+    // Dispatch now must use the configured cwd, not the old checkout.
+    core.post(hx.id, channel, "post while new worktree is creating", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 2).await;
+    wait_deliveries(&deliveries, 2).await;
+    assert_eq!(cwds.lock().unwrap()[1], root);
+    assert_ne!(cwds.lock().unwrap()[1], first_path);
+
+    release_hook.release();
+    let created = create.await.unwrap().unwrap();
+    assert!(created.created);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(new_root);
     let _ = std::fs::remove_dir_all(data);
 }
 
@@ -690,11 +1003,84 @@ async fn wait_cwd_captures(cwds: &Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>
     }
 }
 
+async fn wait_deliveries(deliveries: &AtomicUsize, n: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while deliveries.load(Ordering::SeqCst) < n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {n} deliveries, got {}",
+            deliveries.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_open_ignores_worktree_outside_current_project_root() {
+    let (core, _member, channel, root, data) = worktree_fixture("cwd-moved-root").await;
+
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-moved-root".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let adapter = CwdCaptureAdapter {
+        inner,
+        cwds: cwds.clone(),
+        deliveries: deliveries.clone(),
+        opening_gate: None,
+        delivery_gate: None,
+    };
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "moved-root-bot".into(),
+                name: "Moved Root Bot".into(),
+                adapter: Arc::new(adapter),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+
+    let new_root = root.with_file_name(format!(
+        "cc-strm692-cwd-moved-root-new-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&new_root).unwrap();
+    core.ensure_project(project_id(), "Test", Some(new_root.to_str().unwrap()))
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+
+    // The recorded checkout still exists, but it belongs to the old project
+    // root and must not become the cwd of a new session.
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "hello", None).await.unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    assert_eq!(cwds.lock().unwrap()[0], root);
+    assert_ne!(cwds.lock().unwrap()[0], worktree_path);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(new_root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_invalidates_when_planner_clears_stale_selection() {
     let (core, _member, channel, root, data) = worktree_fixture("cwd-stale-clear").await;
 
     let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
     let fake = FakeAgent::new(script(json!({"turns": []})));
     let inner = AcpAdapter::new(Arc::new(FnTransport(
         "fake:cwd-stale-clear".into(),
@@ -703,6 +1089,9 @@ async fn session_invalidates_when_planner_clears_stale_selection() {
     let adapter = CwdCaptureAdapter {
         inner,
         cwds: cwds.clone(),
+        deliveries: deliveries.clone(),
+        opening_gate: None,
+        delivery_gate: None,
     };
 
     let bot = core
@@ -737,6 +1126,17 @@ async fn session_invalidates_when_planner_clears_stale_selection() {
     wait_cwd_captures(&cwds, 2).await;
     assert_eq!(cwds.lock().unwrap()[1], wt_path);
 
+    // Re-selecting the same worktree is a Verify no-op: the stored
+    // selection does not change, so the live session must stay open and
+    // the next dispatch must not capture a new cwd.
+    wait_deliveries(&deliveries, 2).await;
+    core.worktree(bot.id, channel, false, false).await.unwrap();
+    core.post(hx.id, channel, "hello verify", None)
+        .await
+        .unwrap();
+    wait_deliveries(&deliveries, 3).await;
+    assert_eq!(cwds.lock().unwrap().len(), 2);
+
     // The checkout disappears outside the tool. The next remove call finds
     // the directory already gone, forgets the selection, and returns a Done
     // outcome — but the session must still be invalidated so the next
@@ -745,22 +1145,23 @@ async fn session_invalidates_when_planner_clears_stale_selection() {
     let outcome = core.worktree(bot.id, channel, true, false).await.unwrap();
     assert!(outcome.path.is_none());
     assert!(!outcome.removed);
-    assert!(outcome.selection_cleared);
 
     core.post(hx.id, channel, "hello third", None)
         .await
         .unwrap();
     wait_cwd_captures(&cwds, 3).await;
+    wait_deliveries(&deliveries, 4).await;
     assert_eq!(cwds.lock().unwrap()[2], root);
 
     // A genuine no-op removal (no selection, no stray directory) must not
     // close the session: the next dispatch reuses it without a new open.
     let outcome = core.worktree(bot.id, channel, true, false).await.unwrap();
-    assert!(!outcome.selection_cleared);
+    assert!(outcome.path.is_none());
+    assert!(!outcome.removed);
     core.post(hx.id, channel, "hello fourth", None)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_deliveries(&deliveries, 5).await;
     assert_eq!(cwds.lock().unwrap().len(), 3);
 
     core.shutdown().await;
