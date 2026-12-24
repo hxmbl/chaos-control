@@ -560,3 +560,114 @@ async fn dropping_worktree_caller_does_not_skip_apply() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(data);
 }
+
+/// An adapter that captures the cwd from each `OpenSession` request so a
+/// test can verify which directory the session was opened in.
+struct CwdCaptureAdapter {
+    inner: AcpAdapter,
+    cwds: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+}
+
+impl chaos_core::adapter::AgentAdapter for CwdCaptureAdapter {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn probe(&self) -> futures::future::BoxFuture<'_, chaos_core::adapter::Probe> {
+        self.inner.probe()
+    }
+
+    fn open(
+        &self,
+        req: chaos_core::adapter::OpenSession,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<Arc<dyn chaos_core::adapter::AgentSession>, chaos_core::adapter::AgentError>,
+    > {
+        self.cwds.lock().unwrap().push(req.cwd.clone());
+        self.inner.open(req)
+    }
+
+    fn list_models(
+        &self,
+        cwd: std::path::PathBuf,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Option<Result<Vec<chaos_core::harness::ModelInfo>, chaos_core::adapter::AgentError>>,
+    > {
+        self.inner.list_models(cwd)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_cwd_follows_worktree_create_and_remove() {
+    let (core, _member, channel, root, data) = worktree_fixture("cwd-follow").await;
+
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-capture".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let adapter = CwdCaptureAdapter {
+        inner,
+        cwds: cwds.clone(),
+    };
+
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "cwd-bot".into(),
+                name: "Cwd Bot".into(),
+                adapter: Arc::new(adapter),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+
+    // First dispatch opens a session with the agent's default cwd (the root).
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "hello", None).await.unwrap();
+    // Wait for the session to open.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(cwds.lock().unwrap().len(), 1);
+    assert_eq!(cwds.lock().unwrap()[0], root);
+
+    // Create a worktree. This should close the session.
+    let wt = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let wt_path = std::path::PathBuf::from(wt.path.as_deref().unwrap());
+    assert!(wt_path.exists());
+
+    // Wait for the session to close (the WorktreeChanged command).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Second dispatch reopens the session, now with the worktree as cwd.
+    core.post(hx.id, channel, "hello again", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(cwds.lock().unwrap().len(), 2);
+    assert_eq!(cwds.lock().unwrap()[1], wt_path);
+
+    // Remove the worktree. This should close the session again.
+    core.worktree(bot.id, channel, true, false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Third dispatch reopens with the default cwd again.
+    core.post(hx.id, channel, "hello third", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(cwds.lock().unwrap().len(), 3);
+    assert_eq!(cwds.lock().unwrap()[2], root);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}

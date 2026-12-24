@@ -191,6 +191,13 @@ enum Cmd {
         force: bool,
         reply: oneshot::Sender<Result<crate::engine::WorktreePlanOutcome, PostError>>,
     },
+    /// A worktree was created, verified, or removed for an agent+channel.
+    /// The actor closes any open session so the next dispatch reopens it
+    /// with the correct cwd (the worktree path or the default, as appropriate).
+    WorktreeChanged {
+        agent: MemberId,
+        channel: ChannelId,
+    },
     AddAgent {
         spec: AgentSpec,
         channel: ChannelId,
@@ -1219,7 +1226,19 @@ async fn run_worktree_operation(
                 });
                 tx.send(Cmd::Engine(f))
                     .map_err(|_| PostError::Store(GONE.into()))?;
-                wait.await.map_err(|_| PostError::Store(GONE.into()))?
+                let outcome = wait.await.map_err(|_| PostError::Store(GONE.into()))?;
+                // A worktree was created, verified, or removed. Notify the
+                // actor so it closes any open session for this agent+channel;
+                // the next dispatch reopens it with the correct cwd.
+                if let Ok(ref o) = outcome
+                    && (o.path.is_some() || o.removed)
+                {
+                    let _ = tx.send(Cmd::WorktreeChanged {
+                        agent: scope.agent,
+                        channel: scope.channel,
+                    });
+                }
+                outcome
             }
         }
     })
@@ -2919,6 +2938,19 @@ impl Actor {
                     let out =
                         mcp::call_tool(&mut self.engine, now, scope, &name, &args).map_err(|e| e.0);
                     self.recheck_blocked_dispatches();
+                    // A successful chat_worktree changed the agent's worktree
+                    // for this channel. Close the session so the next dispatch
+                    // reopens it with the correct cwd.
+                    if name == "chat_worktree" && out.is_ok() {
+                        let key = (scope.agent, scope.channel);
+                        if let Some(slot) = self.slots.remove(&key) {
+                            self.tokens.revoke(&slot.token);
+                            if let SlotState::Ready { session, .. } = slot.state {
+                                tokio::spawn(async move { session.close().await });
+                            }
+                            self.engine.session_closed(scope.agent, scope.channel);
+                        }
+                    }
                     out
                 } else {
                     Err("session closed".to_string())
@@ -2938,6 +2970,20 @@ impl Actor {
                     Err(PostError::SessionClosed)
                 };
                 let _ = reply.send(r);
+            }
+            Cmd::WorktreeChanged { agent, channel } => {
+                // A worktree was created, verified, or removed for this
+                // agent+channel. Close any open session so the next dispatch
+                // reopens it with the correct cwd (the worktree path if one
+                // now exists, or the agent's default cwd after removal).
+                let key = (agent, channel);
+                if let Some(slot) = self.slots.remove(&key) {
+                    self.tokens.revoke(&slot.token);
+                    if let SlotState::Ready { session, .. } = slot.state {
+                        tokio::spawn(async move { session.close().await });
+                    }
+                    self.engine.session_closed(agent, channel);
+                }
             }
             Cmd::AddAgent {
                 spec,
@@ -3622,11 +3668,25 @@ impl Actor {
                 event,
             });
         });
+        // If the agent has chosen a worktree for this channel, use it as
+        // the session cwd so tool/process actions run inside the isolated
+        // checkout (STRM-692 directory-agnostic follow-up). Fall back to
+        // the agent's default cwd when no worktree is recorded or the
+        // directory is gone.
+        let cwd = self
+            .engine
+            .store()
+            .agent_worktree(agent, channel)
+            .ok()
+            .flatten()
+            .map(|w| std::path::PathBuf::from(w.path.as_ref()))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| entry.cwd.clone());
         let req = OpenSession {
             agent,
             channel,
             handle: entry.handle.clone(),
-            cwd: entry.cwd.clone(),
+            cwd,
             chat_tools: ChatToolsEndpoint {
                 url: self.mcp_url.clone(),
                 token: token.clone(),
