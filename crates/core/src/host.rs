@@ -191,6 +191,14 @@ enum Cmd {
         force: bool,
         reply: oneshot::Sender<Result<crate::engine::WorktreePlanOutcome, PostError>>,
     },
+    /// Applies a completed git operation and invalidates a changed selection
+    /// before the actor can process another dispatch.
+    WorktreeApply {
+        scope: Scope,
+        plan: crate::engine::WorktreePlan,
+        created: bool,
+        reply: oneshot::Sender<Result<crate::engine::WorktreeOutcome, PostError>>,
+    },
     AddAgent {
         spec: AgentSpec,
         channel: ChannelId,
@@ -1213,12 +1221,13 @@ async fn run_worktree_operation(
                     .map_err(|e| PostError::Worktree(format!("git task failed: {e}")))?
                     .map_err(PostError::Worktree)?;
                 let (reply, wait) = oneshot::channel();
-                let f: EngineFn = Box::new(move |e, now| {
-                    let r = e.worktree_apply(now, scope.agent, scope.channel, &plan, created);
-                    let _ = reply.send(r);
-                });
-                tx.send(Cmd::Engine(f))
-                    .map_err(|_| PostError::Store(GONE.into()))?;
+                tx.send(Cmd::WorktreeApply {
+                    scope,
+                    plan,
+                    created,
+                    reply,
+                })
+                .map_err(|_| PostError::Store(GONE.into()))?;
                 wait.await.map_err(|_| PostError::Store(GONE.into()))?
             }
         }
@@ -2876,6 +2885,121 @@ impl Actor {
                 == Some(scope.epoch)
     }
 
+    fn worktree_selection(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<Option<AgentWorktree>, PostError> {
+        Ok(self.engine.store().agent_worktree(agent, channel)?)
+    }
+
+    fn selected_worktree_cwd(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<Option<PathBuf>, PostError> {
+        let Some(worktree) = self.worktree_selection(agent, channel)? else {
+            return Ok(None);
+        };
+        let Some(project_id) = self.engine.store().project_for_channel(channel) else {
+            return Ok(None);
+        };
+        let Some(project) = self.engine.store().project(&project_id)? else {
+            return Ok(None);
+        };
+        let Some(root) = project.root_path else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(worktree.path.as_ref());
+        if crate::worktree::in_root(std::path::Path::new(root.as_ref()), &path) && path.is_dir() {
+            Ok(Some(path))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Invalidates a session after its selected worktree changes. Opening
+    /// sessions are replaced immediately and their queued dispatch is
+    /// revalidated; ready sessions with a turn in flight retire at the turn
+    /// boundary instead of losing that batch.
+    fn invalidate_worktree_session(
+        &mut self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<(), PostError> {
+        let key = (agent, channel);
+        let opening = self
+            .slots
+            .get(&key)
+            .is_some_and(|slot| matches!(slot.state, SlotState::Opening { .. }));
+        if opening {
+            let queued = match self.slots.get_mut(&key).map(|slot| &mut slot.state) {
+                Some(SlotState::Opening { queued }) => queued.take(),
+                _ => None,
+            };
+            if let Some(slot) = self.slots.remove(&key) {
+                self.tokens.revoke(&slot.token);
+            }
+            self.engine.session_closed(agent, channel);
+            if let Some(dispatch) = queued {
+                self.release_held(dispatch);
+            }
+            return Ok(());
+        }
+
+        if !self.slots.contains_key(&key) {
+            return Ok(());
+        }
+        if self
+            .engine
+            .store()
+            .in_flight_batch(agent, channel)?
+            .is_some()
+        {
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.retire = true;
+            }
+            return Ok(());
+        }
+        if let Some(slot) = self.slots.remove(&key) {
+            self.tokens.revoke(&slot.token);
+            if let SlotState::Ready { session, .. } = slot.state {
+                tokio::spawn(async move { session.close().await });
+            }
+            self.engine.session_closed(agent, channel);
+        }
+        Ok(())
+    }
+
+    /// Finishes a retired session once its current turn has settled. If that
+    /// turn queued another dispatch, `dispatch` will replace the slot itself.
+    fn close_retired_session_if_idle(&mut self, agent: MemberId, channel: ChannelId) {
+        let key = (agent, channel);
+        if !self.slots.get(&key).is_some_and(|slot| slot.retire) {
+            return;
+        }
+        match self.engine.store().in_flight_batch(agent, channel) {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => {
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "chaos-core.host",
+                    format!("could not check retired session batch before close: {error}"),
+                    chaos_log::Context::new().agent(agent).channel(channel),
+                );
+                return;
+            }
+        }
+        if let Some(slot) = self.slots.remove(&key) {
+            self.tokens.revoke(&slot.token);
+            if let SlotState::Ready { session, .. } = slot.state {
+                tokio::spawn(async move { session.close().await });
+            }
+            self.engine.session_closed(agent, channel);
+        }
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         // Recovery queued its dispatches in `Engine::new`. Apply them before
         // the first command, so they are held for the roster even when that
@@ -2916,8 +3040,28 @@ impl Actor {
                 reply,
             } => {
                 let r = if self.session_open(scope) {
-                    let out =
-                        mcp::call_tool(&mut self.engine, now, scope, &name, &args).map_err(|e| e.0);
+                    let out = (|| {
+                        let before = if name == "chat_worktree" {
+                            Some(
+                                self.worktree_selection(scope.agent, scope.channel)
+                                    .map_err(|e| e.to_string())?,
+                            )
+                        } else {
+                            None
+                        };
+                        let out = mcp::call_tool(&mut self.engine, now, scope, &name, &args)
+                            .map_err(|e| e.0);
+                        if let Some(before) = before {
+                            let after = self
+                                .worktree_selection(scope.agent, scope.channel)
+                                .map_err(|e| e.to_string())?;
+                            if before != after {
+                                self.invalidate_worktree_session(scope.agent, scope.channel)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        out
+                    })();
                     self.recheck_blocked_dispatches();
                     out
                 } else {
@@ -2932,11 +3076,46 @@ impl Actor {
                 reply,
             } => {
                 let r = if self.session_open(scope) {
-                    self.engine
-                        .worktree_plan(scope.agent, scope.channel, remove, force)
+                    (|| {
+                        let before = self.worktree_selection(scope.agent, scope.channel)?;
+                        let plan =
+                            self.engine
+                                .worktree_plan(scope.agent, scope.channel, remove, force);
+                        let after = self.worktree_selection(scope.agent, scope.channel)?;
+                        if before != after {
+                            self.invalidate_worktree_session(scope.agent, scope.channel)?;
+                        }
+                        plan
+                    })()
                 } else {
                     Err(PostError::SessionClosed)
                 };
+                let _ = reply.send(r);
+            }
+            Cmd::WorktreeApply {
+                scope,
+                plan,
+                created,
+                reply,
+            } => {
+                // Apply the finished git step and invalidate the affected
+                // session in one actor command, so no dispatch can slip in
+                // between the selection change and the invalidation. Only
+                // a real selection change invalidates: Verify reuses the
+                // recorded row and must leave a live session alone. The
+                // scope was checked before Git ran; planning may since have
+                // invalidated that session while clearing a stale selection.
+                let r = (|| {
+                    let before = self.worktree_selection(scope.agent, scope.channel)?;
+                    let outcome =
+                        self.engine
+                            .worktree_apply(now, scope.agent, scope.channel, &plan, created);
+                    let after = self.worktree_selection(scope.agent, scope.channel)?;
+                    if before != after {
+                        self.invalidate_worktree_session(scope.agent, scope.channel)?;
+                    }
+                    outcome
+                })();
                 let _ = reply.send(r);
             }
             Cmd::AddAgent {
@@ -3001,9 +3180,15 @@ impl Actor {
                     return; // from a session that is already gone
                 }
                 let exited = matches!(event, AgentEvent::Exited { .. });
+                let terminal = matches!(
+                    &event,
+                    AgentEvent::TurnEnded { .. } | AgentEvent::TurnFailed { .. }
+                );
                 self.engine.agent_event(now, agent, channel, event);
                 if exited && let Some(slot) = self.slots.remove(&(agent, channel)) {
                     self.tokens.revoke(&slot.token);
+                } else if terminal {
+                    self.close_retired_session_if_idle(agent, channel);
                 }
             }
             Cmd::SlotClosed {
@@ -3051,6 +3236,7 @@ impl Actor {
                         error.kind,
                         &error.message,
                     );
+                    self.close_retired_session_if_idle(agent, channel);
                 }
             }
             Cmd::Interrupt { agent, channel } => {
@@ -3622,11 +3808,29 @@ impl Actor {
                 event,
             });
         });
+        // If the agent has chosen a worktree for this channel, use it as
+        // the session cwd so tool/process actions run inside the isolated
+        // checkout (STRM-692 directory-agnostic follow-up). Fall back to
+        // the agent's default cwd when no worktree is recorded or the
+        // directory is gone.
+        let cwd = match self.selected_worktree_cwd(agent, channel) {
+            Ok(Some(cwd)) => cwd,
+            Ok(None) => entry.cwd.clone(),
+            Err(error) => {
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "chaos-core.host",
+                    format!("could not resolve selected worktree cwd: {error}"),
+                    chaos_log::Context::new().agent(agent).channel(channel),
+                );
+                entry.cwd.clone()
+            }
+        };
         let req = OpenSession {
             agent,
             channel,
             handle: entry.handle.clone(),
-            cwd: entry.cwd.clone(),
+            cwd,
             chat_tools: ChatToolsEndpoint {
                 url: self.mcp_url.clone(),
                 token: token.clone(),
