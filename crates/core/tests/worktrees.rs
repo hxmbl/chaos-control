@@ -671,3 +671,99 @@ async fn session_cwd_follows_worktree_create_and_remove() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(data);
 }
+
+/// Bounded wait for the session-open cwd captures; avoids fixed sleeps so
+/// the assertions do not depend on CI scheduling.
+async fn wait_cwd_captures(cwds: &Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>, n: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if cwds.lock().unwrap().len() >= n {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!(
+                "timed out waiting for {n} cwd captures, got {:?}",
+                cwds.lock().unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_invalidates_when_planner_clears_stale_selection() {
+    let (core, _member, channel, root, data) = worktree_fixture("cwd-stale-clear").await;
+
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-stale-clear".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let adapter = CwdCaptureAdapter {
+        inner,
+        cwds: cwds.clone(),
+    };
+
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "stale-bot".into(),
+                name: "Stale Bot".into(),
+                adapter: Arc::new(adapter),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+
+    // Open a session in the default cwd, then create a worktree and reopen
+    // in it.
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "hello", None).await.unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    assert_eq!(cwds.lock().unwrap()[0], root);
+
+    let wt = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let wt_path = std::path::PathBuf::from(wt.path.as_deref().unwrap());
+    core.post(hx.id, channel, "hello again", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 2).await;
+    assert_eq!(cwds.lock().unwrap()[1], wt_path);
+
+    // The checkout disappears outside the tool. The next remove call finds
+    // the directory already gone, forgets the selection, and returns a Done
+    // outcome — but the session must still be invalidated so the next
+    // dispatch falls back to the configured cwd.
+    std::fs::remove_dir_all(&wt_path).unwrap();
+    let outcome = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(outcome.path.is_none());
+    assert!(!outcome.removed);
+    assert!(outcome.selection_cleared);
+
+    core.post(hx.id, channel, "hello third", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 3).await;
+    assert_eq!(cwds.lock().unwrap()[2], root);
+
+    // A genuine no-op removal (no selection, no stray directory) must not
+    // close the session: the next dispatch reuses it without a new open.
+    let outcome = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(!outcome.selection_cleared);
+    core.post(hx.id, channel, "hello fourth", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(cwds.lock().unwrap().len(), 3);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}

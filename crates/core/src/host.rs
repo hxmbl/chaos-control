@@ -191,12 +191,13 @@ enum Cmd {
         force: bool,
         reply: oneshot::Sender<Result<crate::engine::WorktreePlanOutcome, PostError>>,
     },
-    /// A worktree was created, verified, or removed for an agent+channel.
-    /// The actor closes any open session so the next dispatch reopens it
-    /// with the correct cwd (the worktree path or the default, as appropriate).
-    WorktreeChanged {
-        agent: MemberId,
-        channel: ChannelId,
+    /// Applies a completed git operation and invalidates a changed selection
+    /// before the actor can process another dispatch.
+    WorktreeApply {
+        scope: Scope,
+        plan: crate::engine::WorktreePlan,
+        created: bool,
+        reply: oneshot::Sender<Result<crate::engine::WorktreeOutcome, PostError>>,
     },
     AddAgent {
         spec: AgentSpec,
@@ -1220,25 +1221,14 @@ async fn run_worktree_operation(
                     .map_err(|e| PostError::Worktree(format!("git task failed: {e}")))?
                     .map_err(PostError::Worktree)?;
                 let (reply, wait) = oneshot::channel();
-                let f: EngineFn = Box::new(move |e, now| {
-                    let r = e.worktree_apply(now, scope.agent, scope.channel, &plan, created);
-                    let _ = reply.send(r);
-                });
-                tx.send(Cmd::Engine(f))
-                    .map_err(|_| PostError::Store(GONE.into()))?;
-                let outcome = wait.await.map_err(|_| PostError::Store(GONE.into()))?;
-                // A worktree was created, verified, or removed. Notify the
-                // actor so it closes any open session for this agent+channel;
-                // the next dispatch reopens it with the correct cwd.
-                if let Ok(ref o) = outcome
-                    && (o.path.is_some() || o.removed)
-                {
-                    let _ = tx.send(Cmd::WorktreeChanged {
-                        agent: scope.agent,
-                        channel: scope.channel,
-                    });
-                }
-                outcome
+                tx.send(Cmd::WorktreeApply {
+                    scope,
+                    plan,
+                    created,
+                    reply,
+                })
+                .map_err(|_| PostError::Store(GONE.into()))?;
+                wait.await.map_err(|_| PostError::Store(GONE.into()))?
             }
         }
     })
@@ -2895,6 +2885,21 @@ impl Actor {
                 == Some(scope.epoch)
     }
 
+    /// Closes any live session for `agent`+`channel` after a worktree
+    /// selection change, so the next dispatch reopens it with the correct
+    /// cwd. Shared by the chat_worktree tool handler, `WorktreeApply`, and
+    /// planning that cleared a stale selection.
+    fn invalidate_worktree_session(&mut self, agent: MemberId, channel: ChannelId) {
+        let key = (agent, channel);
+        if let Some(slot) = self.slots.remove(&key) {
+            self.tokens.revoke(&slot.token);
+            if let SlotState::Ready { session, .. } = slot.state {
+                tokio::spawn(async move { session.close().await });
+            }
+            self.engine.session_closed(agent, channel);
+        }
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         // Recovery queued its dispatches in `Engine::new`. Apply them before
         // the first command, so they are held for the roster even when that
@@ -2942,14 +2947,7 @@ impl Actor {
                     // for this channel. Close the session so the next dispatch
                     // reopens it with the correct cwd.
                     if name == "chat_worktree" && out.is_ok() {
-                        let key = (scope.agent, scope.channel);
-                        if let Some(slot) = self.slots.remove(&key) {
-                            self.tokens.revoke(&slot.token);
-                            if let SlotState::Ready { session, .. } = slot.state {
-                                tokio::spawn(async move { session.close().await });
-                            }
-                            self.engine.session_closed(scope.agent, scope.channel);
-                        }
+                        self.invalidate_worktree_session(scope.agent, scope.channel);
                     }
                     out
                 } else {
@@ -2969,21 +2967,41 @@ impl Actor {
                 } else {
                     Err(PostError::SessionClosed)
                 };
+                // Planning itself may have cleared a stale selection (the
+                // project folder moved on or the directory was already
+                // gone) without any git step. Invalidate in the same
+                // command so the next dispatch reopens with the fallback
+                // cwd; genuine no-ops leave the session alone.
+                if let Ok(crate::engine::WorktreePlanOutcome::Done(outcome)) = &r
+                    && outcome.selection_cleared
+                {
+                    self.invalidate_worktree_session(scope.agent, scope.channel);
+                }
                 let _ = reply.send(r);
             }
-            Cmd::WorktreeChanged { agent, channel } => {
-                // A worktree was created, verified, or removed for this
-                // agent+channel. Close any open session so the next dispatch
-                // reopens it with the correct cwd (the worktree path if one
-                // now exists, or the agent's default cwd after removal).
-                let key = (agent, channel);
-                if let Some(slot) = self.slots.remove(&key) {
-                    self.tokens.revoke(&slot.token);
-                    if let SlotState::Ready { session, .. } = slot.state {
-                        tokio::spawn(async move { session.close().await });
+            Cmd::WorktreeApply {
+                scope,
+                plan,
+                created,
+                reply,
+            } => {
+                // Apply the finished git step and invalidate the affected
+                // session in one actor command, so no dispatch can slip in
+                // between the selection change and the invalidation.
+                let r = if self.session_open(scope) {
+                    let r =
+                        self.engine
+                            .worktree_apply(now, scope.agent, scope.channel, &plan, created);
+                    if let Ok(ref o) = r
+                        && (o.path.is_some() || o.removed)
+                    {
+                        self.invalidate_worktree_session(scope.agent, scope.channel);
                     }
-                    self.engine.session_closed(agent, channel);
-                }
+                    r
+                } else {
+                    Err(PostError::SessionClosed)
+                };
+                let _ = reply.send(r);
             }
             Cmd::AddAgent {
                 spec,
@@ -3680,7 +3698,7 @@ impl Actor {
             .ok()
             .flatten()
             .map(|w| std::path::PathBuf::from(w.path.as_ref()))
-            .filter(|p| p.exists())
+            .filter(|p| p.is_dir())
             .unwrap_or_else(|| entry.cwd.clone());
         let req = OpenSession {
             agent,
