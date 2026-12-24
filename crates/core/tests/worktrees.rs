@@ -946,6 +946,11 @@ async fn removing_a_busy_sessions_worktree_waits_for_its_turn() {
         worktree_path.exists(),
         "the running turn's cwd must survive until the turn ends"
     );
+    // A second removal finds no selection, only the checkout on disk,
+    // and must still wait for the same turn (#190 review).
+    let again = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(again.removal_pending);
+    assert!(worktree_path.exists());
 
     gate.release.notify_one();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);

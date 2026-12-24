@@ -2947,11 +2947,13 @@ impl Actor {
         }
     }
 
-    /// Whether removing `plan`'s checkout now would pull the working
-    /// directory out from under a running turn: the agent's session for
-    /// this channel is open, has a batch in flight, and runs in that
-    /// checkout (#189 review). Such a removal is checked now and deleted
-    /// once the turn has finished.
+    /// Whether removing `plan`'s checkout now could pull the working
+    /// directory out from under a turn (#189 review). That is the case
+    /// while a removal of the same checkout is already held, or while the
+    /// agent's session for this channel runs in that checkout and is
+    /// running a turn or still opening (its queued turn starts when the
+    /// open completes, and git runs off the actor). Such a removal is
+    /// checked now and deleted once that session is gone.
     fn removal_must_wait(
         &self,
         agent: MemberId,
@@ -2961,19 +2963,25 @@ impl Actor {
         if plan.action != crate::engine::WorktreeAction::Remove {
             return Ok(false);
         }
-        if !self
-            .slots
-            .get(&(agent, channel))
-            .is_some_and(|slot| matches!(slot.state, SlotState::Ready { .. }))
-        {
-            return Ok(false);
-        }
         if self
-            .engine
-            .store()
-            .in_flight_batch(agent, channel)?
-            .is_none()
+            .pending_removals
+            .get(&(agent, channel))
+            .is_some_and(|(_, held)| same_dir(&held.path, &plan.path))
         {
+            return Ok(true);
+        }
+        let busy = match self.slots.get(&(agent, channel)).map(|slot| &slot.state) {
+            None => false,
+            // Its queued turn starts as soon as the open completes, which
+            // can happen while git deletes the checkout.
+            Some(SlotState::Opening { .. }) => true,
+            Some(SlotState::Ready { .. }) => self
+                .engine
+                .store()
+                .in_flight_batch(agent, channel)?
+                .is_some(),
+        };
+        if !busy {
             return Ok(false);
         }
         let Some(cwd) = self.selected_worktree_cwd(agent, channel)? else {
@@ -2983,8 +2991,8 @@ impl Actor {
     }
 
     /// Records a removal accepted under [`Self::removal_must_wait`]
-    /// against the session running now. When no session is left (the
-    /// turn finished while git checked), it runs at the next sweep.
+    /// against the session running now. When no session is left (it
+    /// closed while git checked), it runs at the next sweep.
     fn hold_removal(
         &mut self,
         agent: MemberId,
@@ -2996,8 +3004,10 @@ impl Actor {
             .get(&(agent, channel))
             .map(|slot| slot.epoch)
             .unwrap_or(0);
+        // A repeat removal of a held checkout keeps the session it waits on.
         self.pending_removals
-            .insert((agent, channel), (epoch, plan));
+            .entry((agent, channel))
+            .or_insert((epoch, plan));
     }
 
     /// Deletes held worktrees whose session has closed or been replaced.
@@ -3011,7 +3021,7 @@ impl Actor {
         let ready: Vec<_> = self
             .pending_removals
             .iter()
-            .filter(|(key, (epoch, _))| self.slots.get(key).map(|slot| slot.epoch) != Some(*epoch))
+            .filter(|(key, (epoch, _))| self.slots.get(*key).map(|slot| slot.epoch) != Some(*epoch))
             .map(|(key, _)| *key)
             .collect();
         for key in ready {
@@ -3153,10 +3163,7 @@ impl Actor {
             };
             tokio::select! {
                 cmd = rx.recv() => match cmd {
-                    Some(cmd) => {
-                        self.handle(cmd);
-                        self.run_pending_removals();
-                    }
+                    Some(cmd) => self.handle(cmd),
                     None => break,
                 },
                 _ = sleep => {
@@ -3166,6 +3173,9 @@ impl Actor {
             }
 
             self.apply_effects();
+            // After effects, so a session closed by a timer (an idle close
+            // after an interrupt, say) also releases its held removal.
+            self.run_pending_removals();
         }
     }
 

@@ -507,6 +507,27 @@ pub fn check_removable(root: &Path, path: &Path, force_ignored: bool) -> Result<
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Err(format!("{} has no worktree name", path.display()));
     };
+    // A locked worktree makes `git worktree remove` refuse. Check it here
+    // so a removal accepted now (and deleted later) fails up front instead
+    // (#190 review).
+    let list = git(root, &["worktree", "list", "--porcelain"])?;
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    for entry in list.split("\n\n") {
+        let mut lines = entry.lines();
+        let Some(listed) = lines.next().and_then(|l| l.strip_prefix("worktree ")) else {
+            continue;
+        };
+        let listed = Path::new(listed);
+        let listed = listed
+            .canonicalize()
+            .unwrap_or_else(|_| listed.to_path_buf());
+        if listed == target && lines.any(|l| l == "locked" || l.starts_with("locked ")) {
+            return Err(format!(
+                "{} is locked; unlock it with `git worktree unlock` before removing",
+                path.display()
+            ));
+        }
+    }
     // Require the checkout to still be on its agent branch. A detached
     // HEAD (or another branch) can hold commits no retained ref
     // protects, and removing the checkout would leave them unreachable;
@@ -716,6 +737,22 @@ mod tests {
         assert!(wt.path.exists(), "dirty worktree is kept");
 
         std::fs::remove_file(wt.path.join("scratch.txt")).unwrap();
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_removable_refuses_a_locked_worktree() {
+        let root = repo("locked");
+        let wt = ensure(&root, "bot", ChannelId(7)).unwrap();
+        git(&root, &["worktree", "lock", &wt.path.to_string_lossy()]).unwrap();
+        let err = check_removable(&root, &wt.path, false).unwrap_err();
+        assert!(err.contains("locked"), "error was: {err}");
+        assert!(wt.path.exists());
+
+        git(&root, &["worktree", "unlock", &wt.path.to_string_lossy()]).unwrap();
+        check_removable(&root, &wt.path, false).unwrap();
         remove(&root, &wt.path, false).unwrap();
         assert!(!wt.path.exists());
         let _ = std::fs::remove_dir_all(&root);
