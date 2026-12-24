@@ -510,10 +510,12 @@ pub fn check_removable(root: &Path, path: &Path, force_ignored: bool) -> Result<
     // A locked worktree makes `git worktree remove` refuse. Check it here
     // so a removal accepted now (and deleted later) fails up front instead
     // (#190 review).
-    let list = git(root, &["worktree", "list", "--porcelain"])?;
+    // `-z` separates fields with NUL, so a path holding a newline still
+    // parses (#190 review).
+    let list = git(root, &["worktree", "list", "--porcelain", "-z"])?;
     let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    for entry in list.split("\n\n") {
-        let mut lines = entry.lines();
+    for entry in list.split("\0\0") {
+        let mut lines = entry.split('\0').filter(|l| !l.is_empty());
         let Some(listed) = lines.next().and_then(|l| l.strip_prefix("worktree ")) else {
             continue;
         };

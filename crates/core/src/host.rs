@@ -3004,9 +3004,12 @@ impl Actor {
             .get(&(agent, channel))
             .map(|slot| slot.epoch)
             .unwrap_or(0);
-        // A repeat removal of a held checkout keeps the session it waits on.
+        let force = plan.force;
+        // A repeat removal of a held checkout keeps the session it waits on,
+        // but a forced repeat still allows ignored files (#190 review).
         self.pending_removals
             .entry((agent, channel))
+            .and_modify(|(_, held)| held.force |= force)
             .or_insert((epoch, plan));
     }
 
@@ -3039,12 +3042,14 @@ impl Actor {
                 let (reply, wait) = oneshot::channel();
                 let path = plan.path.clone();
                 let check: EngineFn = Box::new(move |engine, _| {
-                    let reselected = engine
-                        .store()
-                        .agent_worktree(agent, channel)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|w| same_dir(std::path::Path::new(w.path.as_ref()), &path));
+                    // A failed read keeps the checkout: it may have been
+                    // selected again (#190 review).
+                    let reselected = match engine.store().agent_worktree(agent, channel) {
+                        Ok(selected) => selected.is_some_and(|w| {
+                            same_dir(std::path::Path::new(w.path.as_ref()), &path)
+                        }),
+                        Err(_) => true,
+                    };
                     let _ = reply.send(reselected);
                 });
                 if tx.send(Cmd::Engine(check)).is_err() {
