@@ -498,20 +498,9 @@ pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, 
     })
 }
 
-/// Removes the worktree at `path`, refusing while it has uncommitted
-/// changes: removing is the agent's own tidy-up, never a way to lose
-/// work. The branch is kept either way. Tracked modifications and
-/// untracked files always refuse, including edits hidden from
-/// `git status` by assume-unchanged/skip-worktree, and the checkout
-/// must still be on its `chaos/<identity>` branch so detached work is
-/// never left unreachable. Ignored files (build output and the like)
-/// also refuse unless `force_ignored`, in which case they are discarded
-/// together with the checkout: keeping the branch cannot recover an
-/// ignored file's contents, so deleting one is an explicit choice,
-/// never a silent side effect. Git's own removal checks (a locked
-/// worktree, for instance) run first and can only refuse, never lose
-/// the ignored files.
-pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
+/// Runs every check [`remove`] makes before deleting anything, without
+/// deleting. Used to accept a removal that must wait for a running turn.
+pub fn check_removable(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
     if !exists(path) {
         return Err(format!("{} is not a worktree", path.display()));
     }
@@ -569,6 +558,24 @@ pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), Strin
             if n == 1 { "y" } else { "ies" }
         ));
     }
+    Ok(())
+}
+
+/// Removes the worktree at `path`, refusing while it has uncommitted
+/// changes: removing is the agent's own tidy-up, never a way to lose
+/// work. The branch is kept either way. Tracked modifications and
+/// untracked files always refuse, including edits hidden from
+/// `git status` by assume-unchanged/skip-worktree, and the checkout
+/// must still be on its `chaos/<identity>` branch so detached work is
+/// never left unreachable. Ignored files (build output and the like)
+/// also refuse unless `force_ignored`, in which case they are discarded
+/// together with the checkout: keeping the branch cannot recover an
+/// ignored file's contents, so deleting one is an explicit choice,
+/// never a silent side effect. Git's own removal checks (a locked
+/// worktree, for instance) run first and can only refuse, never lose
+/// the ignored files.
+pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
+    check_removable(root, path, force_ignored)?;
     // `git worktree remove` deletes the checkout (ignored files with it)
     // and checks for blockers such as a locked worktree before touching
     // anything. Do not pre-clean: a refusal must leave ignored files in
