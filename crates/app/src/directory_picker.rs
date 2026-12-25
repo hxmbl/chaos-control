@@ -38,6 +38,9 @@ pub struct DirectoryPicker {
     input: Entity<TextInput>,
     open: bool,
     opened_at: Option<Instant>,
+    /// Launch mode (STRM-947): confirming opens the folder as a project
+    /// instead of creating a chat, and the pane labels say so.
+    launch_mode: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,12 +65,30 @@ impl DirectoryPicker {
             input,
             open: false,
             opened_at: None,
+            launch_mode: false,
             _subscriptions: subscriptions,
         }
     }
 
     /// Opens with the given path prefilled and selected, ready to edit.
+    /// New Chat mode: confirming creates a chat in the folder.
     pub fn open(&mut self, prefill: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.launch_mode = false;
+        self.open_prefill(prefill, window, cx);
+    }
+
+    /// Opens in launch mode (STRM-947): confirming opens the folder as a
+    /// project instead of creating a chat.
+    pub fn open_for_launch(&mut self, prefill: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.launch_mode = true;
+        self.open_prefill(prefill, window, cx);
+    }
+
+    pub fn launch_mode(&self) -> bool {
+        self.launch_mode
+    }
+
+    fn open_prefill(&mut self, prefill: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open = true;
         self.opened_at = Some(Instant::now());
         let prefill_string: SharedString = prefill.to_string().into();
@@ -111,7 +132,11 @@ impl DirectoryPicker {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose a folder for the new chat".into()),
+            prompt: Some(if self.launch_mode {
+                "Choose a project folder".into()
+            } else {
+                "Choose a folder for the new chat".into()
+            }),
         };
         let receiver = cx.prompt_for_paths(options);
         let input = self.input.clone();
@@ -191,7 +216,11 @@ impl DirectoryPicker {
             .text_color(t.ink)
             .bg(t.selected)
             .hover(|s| s.bg(t.hover))
-            .child("Create chat")
+            .child(if self.launch_mode {
+                "Open project"
+            } else {
+                "Create chat"
+            })
             .on_click(cx.listener(|this, _, _window, cx| this.confirm(cx)));
 
         let cancel = div()
@@ -207,9 +236,11 @@ impl DirectoryPicker {
             .child("Cancel")
             .on_click(cx.listener(|this, _, _window, cx| this.close(cx)));
 
-        let hint = div().type_style(text::CAPTION).text_color(t.muted).child(
-            "The chat is created in this folder. Agents work here, not where the app was launched.",
-        );
+        let hint = div().type_style(text::CAPTION).text_color(t.muted).child(if self.launch_mode {
+            "The project opens in this folder. Agents work here, not where the app was launched."
+        } else {
+            "The chat is created in this folder. Agents work here, not where the app was launched."
+        });
 
         let actions_row = div()
             .flex()

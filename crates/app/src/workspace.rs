@@ -274,14 +274,30 @@ impl Workspace {
         // The directory picker draws in the pane layer; the sidebar's New
         // chat pill opens it (STRM-950).
         let directory_picker = cx.new(|cx| DirectoryPicker::new(store.clone(), window, cx));
+        // STRM-947: a standalone launch with no project open asks for a
+        // folder up front, so the user confirms the project — and with it
+        // the agents' directory — before anything starts.
+        if store.read(cx).launch_needs_picker() {
+            let prefill = store.read(cx).new_chat_prefill();
+            directory_picker.update(cx, |picker, cx| {
+                picker.open_for_launch(&prefill, window, cx);
+            });
+        }
         let directory_picker_changed = cx.observe(&directory_picker, |_, _, cx| cx.notify());
         let directory_picker_events = cx.subscribe_in(
             &directory_picker,
             window,
             |this, _, event, window, cx| match event {
                 DirectoryPickerEvent::Confirmed(path) => {
+                    // Launch mode (STRM-947) opens the folder as a project;
+                    // New Chat mode creates a chat in it (STRM-950).
+                    let launch = this.directory_picker.read(cx).launch_mode();
                     this.store.update(cx, |store, cx| {
-                        store.create_chat_in_folder(path.clone(), cx);
+                        if launch {
+                            store.open_folder_at_launch(path.clone(), cx);
+                        } else {
+                            store.create_chat_in_folder(path.clone(), cx);
+                        }
                     });
                     this.composer.update(cx, |c, cx| c.focus(window, cx))
                 }

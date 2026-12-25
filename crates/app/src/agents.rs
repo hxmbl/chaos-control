@@ -679,28 +679,17 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
         );
         return Ok(None);
     }
-    // STRM-949: the launch directory is never used. Restore the last active
-    // project's folder while it is still on disk; otherwise start with no
-    // project open (the catalog and New Chat take it from there).
-    let folder = rec
-        .last_active()
-        .filter(|p| !p.unavailable)
-        .and_then(|p| p.path.as_deref())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
-    match &folder {
-        Some(dir) => crate::debug::log(
-            crate::debug::Level::Info,
-            "runtime",
-            format!("restoring project folder {}", dir.display()),
-        ),
-        None => crate::debug::log(
-            crate::debug::Level::Info,
-            "runtime",
-            "no project to restore; starting with no project open",
-        ),
-    }
-    match start_with_in(config, found, path, data, folder) {
+    // STRM-949: the launch directory is never used. STRM-947: a standalone
+    // launch never auto-restores either — the directory picker opens at
+    // startup (prefilled with the last used folder) and the user confirms
+    // the folder before any project, and its agents, start. Core starts
+    // with no project open either way.
+    crate::debug::log(
+        crate::debug::Level::Info,
+        "runtime",
+        "starting with no project open; the launch picker asks for a folder",
+    );
+    match start_with_in(config, found, path, data, None) {
         Ok(link) => {
             let elapsed = start_time.elapsed();
             crate::debug::log(
