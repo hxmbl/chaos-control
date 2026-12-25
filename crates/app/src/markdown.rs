@@ -301,6 +301,76 @@ fn longest_unbroken_run(text: &str) -> usize {
     text.split_whitespace().map(|w| w.len()).max().unwrap_or(0)
 }
 
+/// A segment in the segmented inline rendering path. Text segments become
+/// flex items; newline segments become full-width spacers that force a row
+/// break (STRM-928).
+#[derive(Debug)]
+enum Segment<'a> {
+    Text {
+        text: &'a str,
+        start: usize,
+        end: usize,
+        style: InlineStyle,
+    },
+    Newline,
+}
+
+/// Splits paragraph spans into segments at mention boundaries and newline
+/// boundaries. Newlines become their own `Segment::Newline` so the renderer
+/// can insert a row-breaking spacer instead of embedding `\n` in a flex item
+/// (where it would not force a row break).
+fn compute_segments<'a>(
+    full: &'a str,
+    spans: &[Span],
+    mention_hits: &[mention_highlight::MentionHighlight],
+) -> Vec<Segment<'a>> {
+    let mut segments = Vec::new();
+    let mut offset = 0usize;
+    for span in spans {
+        let start = offset;
+        let end = offset + span.text.len();
+        offset = end;
+        if start >= end {
+            continue;
+        }
+        let mut cuts = vec![start, end];
+        for m in mention_hits {
+            if m.range.end <= start || m.range.start >= end {
+                continue;
+            }
+            cuts.push(m.range.start.max(start));
+            cuts.push(m.range.end.min(end));
+        }
+        for (i, ch) in full[start..end].char_indices() {
+            if ch == '\n' {
+                cuts.push(start + i);
+                cuts.push(start + i + 1);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            if a >= b || !full.is_char_boundary(a) || !full.is_char_boundary(b) {
+                continue;
+            }
+            let seg_text = &full[a..b];
+            if seg_text == "\n" {
+                segments.push(Segment::Newline);
+            } else {
+                segments.push(Segment::Text {
+                    text: seg_text,
+                    start: a,
+                    end: b,
+                    style: span.style.clone(),
+                });
+            }
+        }
+    }
+    segments
+}
+
 pub fn render_message_markdown_with_mentions(
     source: &str,
     known: &KnownMentions,
@@ -611,96 +681,77 @@ impl<'a> Renderer<'a> {
 
         // Segmented path: links and/or hoverable mentions need their own elements.
         container = container.flex().flex_wrap().items_baseline();
-        let mut offset = 0usize;
         let mut link_idx = 0usize;
-        for span in &spans {
-            let start = offset;
-            let end = offset + span.text.len();
-            if start >= end {
-                offset = end;
-                continue;
-            }
-            // Split this span by mention boundaries so mentions can be hover
-            // targets, and by newline boundaries so a standalone mention on
-            // its own line stays on its own row (STRM-928). A \n inside a flex
-            // item does not force a row break, so each newline becomes its own
-            // segment and is rendered as a full-width spacer.
-            let mut cuts = vec![start, end];
-            for m in &mention_hits {
-                if m.range.end <= start || m.range.start >= end {
-                    continue;
-                }
-                cuts.push(m.range.start.max(start));
-                cuts.push(m.range.end.min(end));
-            }
-            for (i, ch) in full[start..end].char_indices() {
-                if ch == '\n' {
-                    cuts.push(start + i);
-                    cuts.push(start + i + 1);
-                }
-            }
-            cuts.sort_unstable();
-            cuts.dedup();
-            for w in cuts.windows(2) {
-                let a = w[0];
-                let b = w[1];
-                if a >= b || !full.is_char_boundary(a) || !full.is_char_boundary(b) {
-                    continue;
-                }
-                let seg_text = &full[a..b];
-                if seg_text == "\n" {
+        for seg in compute_segments(&full, &spans, &mention_hits) {
+            match seg {
+                Segment::Newline => {
                     // A full-width zero-height spacer forces the flex container
-                    // to wrap, placing subsequent segments on a new row.
+                    // to wrap, placing subsequent segments on a new row (STRM-928).
                     container =
                         container.child(div().w_full().h(px(0.0)).flex_none().into_any_element());
-                    continue;
                 }
-                let mut runs: Vec<TextRun> = Vec::new();
-                self.push_styled_runs(
-                    &full,
-                    base_style,
-                    a,
-                    b,
-                    span.style.clone(),
-                    &mention_spans,
-                    &mut runs,
-                );
-                let styled =
-                    StyledText::new(SharedString::from(seg_text.to_string())).with_runs(runs);
-                let min_w_0 = segment_needs_min_w_0(span.style.is_link(), seg_text);
-                if let Some(dest) = &span.style.link_dest {
-                    let is_safe = is_safe_link_dest(dest);
-                    let id = ElementId::Name(format!("md-link-{a}-{link_idx}").into());
-                    link_idx += 1;
-                    let tip = dest.clone();
-                    let mut link_el = div().id(id).whitespace_normal().tooltip(Tooltip::text(tip));
-                    if min_w_0 {
-                        link_el = link_el.min_w_0();
-                    }
-                    if is_safe {
-                        let url = dest.clone();
-                        link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
-                            cx.open_url(&url);
-                        });
-                    }
-                    container = container.child(link_el.child(styled));
-                } else if let Some(hit) = mention_hits
-                    .iter()
-                    .find(|m| m.range.start == a && m.range.end == b)
-                {
-                    if let Some(info) = self.mention_info.as_ref().and_then(|f| f(&hit.identity)) {
-                        let id = ElementId::Name(
-                            format!("md-mention-{a}-{}-{}", hit.identity, link_idx).into(),
-                        );
+                Segment::Text {
+                    text: seg_text,
+                    start: a,
+                    end: b,
+                    style,
+                } => {
+                    let mut runs: Vec<TextRun> = Vec::new();
+                    self.push_styled_runs(
+                        &full,
+                        base_style,
+                        a,
+                        b,
+                        style.clone(),
+                        &mention_spans,
+                        &mut runs,
+                    );
+                    let styled =
+                        StyledText::new(SharedString::from(seg_text.to_string())).with_runs(runs);
+                    let min_w_0 = segment_needs_min_w_0(style.is_link(), seg_text);
+                    if let Some(dest) = &style.link_dest {
+                        let is_safe = is_safe_link_dest(dest);
+                        let id = ElementId::Name(format!("md-link-{a}-{link_idx}").into());
                         link_idx += 1;
-                        let mut mention_el = div()
-                            .id(id)
-                            .whitespace_normal()
-                            .tooltip(Tooltip::text(info));
+                        let tip = dest.clone();
+                        let mut link_el =
+                            div().id(id).whitespace_normal().tooltip(Tooltip::text(tip));
                         if min_w_0 {
-                            mention_el = mention_el.min_w_0();
+                            link_el = link_el.min_w_0();
                         }
-                        container = container.child(mention_el.child(styled));
+                        if is_safe {
+                            let url = dest.clone();
+                            link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
+                                cx.open_url(&url);
+                            });
+                        }
+                        container = container.child(link_el.child(styled));
+                    } else if let Some(hit) = mention_hits
+                        .iter()
+                        .find(|m| m.range.start == a && m.range.end == b)
+                    {
+                        if let Some(info) =
+                            self.mention_info.as_ref().and_then(|f| f(&hit.identity))
+                        {
+                            let id = ElementId::Name(
+                                format!("md-mention-{a}-{}-{}", hit.identity, link_idx).into(),
+                            );
+                            link_idx += 1;
+                            let mut mention_el = div()
+                                .id(id)
+                                .whitespace_normal()
+                                .tooltip(Tooltip::text(info));
+                            if min_w_0 {
+                                mention_el = mention_el.min_w_0();
+                            }
+                            container = container.child(mention_el.child(styled));
+                        } else {
+                            let mut seg = div().whitespace_normal();
+                            if min_w_0 {
+                                seg = seg.min_w_0();
+                            }
+                            container = container.child(seg.child(styled));
+                        }
                     } else {
                         let mut seg = div().whitespace_normal();
                         if min_w_0 {
@@ -708,15 +759,8 @@ impl<'a> Renderer<'a> {
                         }
                         container = container.child(seg.child(styled));
                     }
-                } else {
-                    let mut seg = div().whitespace_normal();
-                    if min_w_0 {
-                        seg = seg.min_w_0();
-                    }
-                    container = container.child(seg.child(styled));
                 }
             }
-            offset = end;
         }
         container.into_any_element()
     }
@@ -1788,37 +1832,79 @@ mod tests {
     }
 
     #[test]
-    fn standalone_mention_on_own_line_renders_without_joining_next_line() {
-        // STRM-928: a standalone @all on its own line must render as its own
-        // mention block, not inline with the following text. The segmented
-        // path splits at newline boundaries and inserts a full-width spacer
-        // so the flex container wraps.
-        let theme = ui::Theme::light();
+    fn standalone_mention_on_own_line_produces_newline_segment() {
+        // STRM-928: a standalone @all on its own line must produce a
+        // Segment::Newline in the segmented path, so the renderer inserts a
+        // full-width spacer that forces a flex row break. Without the fix,
+        // the \n stays embedded in a text segment and no row break occurs.
         let mut known = KnownMentions::new();
         known.insert_broadcasts();
-        let mention_info = |id: &str| (id == "all").then(|| SharedString::from("everyone"));
-        let _ = render_message_markdown_with_mentions(
-            "@all\nsome text after\n\nmore text",
-            &known,
-            Some(&mention_info),
-            theme.ink_soft,
-            &base_style(),
-            &theme,
-            "test",
+        let full = "@all\nsome text after\n\nmore text";
+        let mention_hits = mention_highlight::find_mentions(full, &known);
+        assert!(
+            !mention_hits.is_empty(),
+            "expected @all to be a known mention"
         );
-        // Also with a member mention (not just broadcast).
-        let mut known2 = KnownMentions::new();
-        known2.insert_member("alice", "alice", &[] as &[&str]);
-        let mention_info2 = |id: &str| (id == "alice").then(|| SharedString::from("Alice"));
-        let _ = render_message_markdown_with_mentions(
-            "@alice\nhello there",
-            &known2,
-            Some(&mention_info2),
-            theme.ink_soft,
-            &base_style(),
-            &theme,
-            "test",
+
+        let spans = vec![Span {
+            text: full.to_string(),
+            style: InlineStyle::default(),
+        }];
+        let segments = compute_segments(full, &spans, &mention_hits);
+
+        // The segments must include Newline markers at each \n position.
+        // "@all\nsome text after\n\nmore text" has three \n: after @all,
+        // after "some text after", and the blank-line \n.
+        let newline_count = segments
+            .iter()
+            .filter(|s| matches!(s, Segment::Newline))
+            .count();
+        assert_eq!(
+            newline_count, 3,
+            "expected 3 newline segments for \"@all\\nsome text after\\n\\nmore text\", got {segments:?}"
         );
+
+        // The first segment should be the @all mention text (not merged with \n).
+        match &segments[0] {
+            Segment::Text { text, .. } => assert_eq!(*text, "@all"),
+            Segment::Newline => panic!("first segment should be @all text, got Newline"),
+        }
+        // Second segment should be Newline.
+        assert!(
+            matches!(segments[1], Segment::Newline),
+            "second segment should be Newline, got {segments:?}"
+        );
+    }
+
+    #[test]
+    fn standalone_member_mention_on_own_line_produces_newline_segment() {
+        // Same as above but with a member mention (not a broadcast).
+        let mut known = KnownMentions::new();
+        known.insert_member("alice", "alice", &[] as &[&str]);
+        let full = "@alice\nhello there";
+        let mention_hits = mention_highlight::find_mentions(full, &known);
+        assert!(!mention_hits.is_empty());
+
+        let spans = vec![Span {
+            text: full.to_string(),
+            style: InlineStyle::default(),
+        }];
+        let segments = compute_segments(full, &spans, &mention_hits);
+
+        let newline_count = segments
+            .iter()
+            .filter(|s| matches!(s, Segment::Newline))
+            .count();
+        assert_eq!(
+            newline_count, 1,
+            "expected 1 newline segment, got {segments:?}"
+        );
+
+        match &segments[0] {
+            Segment::Text { text, .. } => assert_eq!(*text, "@alice"),
+            Segment::Newline => panic!("first segment should be @alice text"),
+        }
+        assert!(matches!(segments[1], Segment::Newline));
     }
 
     #[test]
