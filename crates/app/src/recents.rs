@@ -115,6 +115,14 @@ impl RecentsFile {
         }
     }
 
+    /// Clears the unavailable flag once the folder is back on disk
+    /// (#191 review: a temporarily absent folder must not stay locked out).
+    pub fn mark_available(&mut self, id: &str) {
+        if let Some(entry) = self.projects.iter_mut().find(|p| p.id == id) {
+            entry.unavailable = false;
+        }
+    }
+
     pub fn last_active(&self) -> Option<&RecentProject> {
         let id = self.last_active_project_id.as_deref()?;
         self.projects.iter().find(|p| p.id == id)
