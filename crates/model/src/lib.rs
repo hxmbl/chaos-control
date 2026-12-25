@@ -10,7 +10,8 @@ pub mod search;
 
 pub use pane::{
     ApprovalChoice, ApprovalQuestion, Attachment, PaneAction, PaneActionKind, PaneContent,
-    ProjectDeleteQuestion, ProjectQuestion, ProjectQuestionKind, ReplyRef, ReviewItem, Settings,
+    ProjectArchiveQuestion, ProjectDeleteQuestion, ProjectQuestion, ProjectQuestionKind, ReplyRef,
+    ReviewItem, Settings,
 };
 pub use sample::{demo_channels, demo_history, sample, sample_history};
 pub use search::{

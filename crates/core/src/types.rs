@@ -114,6 +114,9 @@ pub struct Project {
     /// The folder this project was last opened from, if any.
     pub root_path: Option<Arc<str>>,
     pub created_at: Millis,
+    /// When the project was archived (STRM-951): hidden from project lists,
+    /// full history kept in the DB. `None` while active.
+    pub archived_at: Option<Millis>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

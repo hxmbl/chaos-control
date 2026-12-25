@@ -1479,6 +1479,22 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Archives a project (STRM-951): hidden from project lists, full history
+    /// kept in the DB. No runtime teardown — the project's DB and channels
+    /// stay as they are. Returns whether a row changed.
+    pub async fn archive_project(&self, id: ProjectId) -> Result<bool, String> {
+        self.with_engine(move |e, now| crate::store::archive_project_row(e.conn(), &id, now))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Restores an archived project (STRM-951). Returns whether a row changed.
+    pub async fn unarchive_project(&self, id: ProjectId) -> Result<bool, String> {
+        self.with_engine(move |e, _| crate::store::unarchive_project_row(e.conn(), &id))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// Renames a project. Its id, channels and history stay.
     pub async fn rename_project(&self, id: ProjectId, name: &str) -> Result<(), String> {
         let name = name.to_string();
