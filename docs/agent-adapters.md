@@ -43,7 +43,7 @@ setup (see below). Launch commands come from the official ACP agent registry.
 |---|---|---|---|---|---|
 | 1 | `codex` | Codex | `codex-acp` | `codex-acp` | ACP model config option |
 | 2 | `fx` | fx | `fx` | `<bin> acp` | ACP model config option |
-| 3 | `vibe` | Mistral Vibe | `vibe-acp`, `vibe` | `vibe-acp` (sibling of `vibe`) | ACP model config option |
+| 3 | `vibe` | Mistral Vibe | `vibe-acp`, `vibe` | `vibe-acp` (sibling of `vibe`; auto-approve env) | ACP model config option |
 | 4 | `claude-code` | Claude Code | `claude`, `claude-agent-acp` | `claude-agent-acp`, else `npx -y @agentclientprotocol/claude-agent-acp@0.99.1` | ACP model config option |
 | 5 | `copilot` | Copilot CLI | `copilot` | `<bin> --acp` | ACP model config option |
 | 6 | `opencode` | opencode | `opencode` | `<bin> acp` | ACP model config option |
@@ -58,10 +58,14 @@ through `npx` (pinned to 0.99.1), which needs Node. With neither, Claude
 Code counts as not installed. A harness given an explicit `command` in
 `agents.json` counts as installed even when detection didn't find it.
 
+Mistral Vibe's `vibe-acp` binary does not accept `--yolo`; its preset instead
+sets `VIBE_DEFAULT_APPROVAL_POLICY=auto-approve`. An explicit `env` override
+in `agents.json` replaces that default.
+
 Chaos Control adds its chat MCP server when a session can take it (HTTP when
 the agent advertises `mcpCapabilities.http`, else the stdio bridge); a harness
 that can take neither runs without chat tools. Otherwise it leaves a harness's
-own settings alone.
+own settings alone unless a preset explicitly sets launch defaults.
 
 ## Detection
 

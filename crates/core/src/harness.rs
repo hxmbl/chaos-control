@@ -87,6 +87,8 @@ pub struct HarnessPreset {
     /// How to launch it once a detected binary is known: `{bin}` in
     /// `command` is that binary.
     pub launch: Launch,
+    /// Environment variables added when this harness is launched.
+    pub env: &'static [(&'static str, &'static str)],
     /// An adapter binary to prefer when it is installed (Claude Code's
     /// `claude-agent-acp`), and the `npx` package to fall back to.
     pub adapter: Option<Adapter>,
@@ -100,6 +102,25 @@ impl HarnessPreset {
     /// Per-mode capability contract (STRM-920). Fail-closed until verified.
     pub const fn mode_capabilities(&self) -> crate::execution_mode::HarnessModeCapabilities {
         crate::execution_mode::capabilities_for_harness(self.id)
+    }
+
+    /// Adds the preset's launch environment to adapter options. Explicit
+    /// options replace matching preset defaults.
+    pub fn with_launch_env(&self, mut opts: AdapterOptions) -> AdapterOptions {
+        let mut env = self
+            .env
+            .iter()
+            .filter(|(key, _)| {
+                !opts
+                    .env
+                    .iter()
+                    .any(|(existing, _)| existing.as_str() == *key)
+            })
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect::<Vec<_>>();
+        env.append(&mut opts.env);
+        opts.env = env;
+        opts
     }
 }
 
@@ -136,6 +157,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &[],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -151,6 +173,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &["acp"],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -167,6 +190,8 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: "vibe-acp",
             args: &[],
         },
+        // `vibe-acp` has no --yolo flag; use its equivalent config setting.
+        env: &[("VIBE_DEFAULT_APPROVAL_POLICY", "auto-approve")],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: &[ModelPreset {
@@ -185,6 +210,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: "claude-agent-acp",
             args: &[],
         },
+        env: &[],
         adapter: Some(Adapter {
             binary: "claude-agent-acp",
             args: &[],
@@ -221,6 +247,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &["--acp"],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -236,6 +263,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &["acp"],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -251,6 +279,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &["acp"],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -266,6 +295,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &["acp"],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -281,6 +311,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &["acp"],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -296,6 +327,7 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: BIN,
             args: &["--acp"],
         },
+        env: &[],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
@@ -526,6 +558,7 @@ impl Detected {
         model: Option<Arc<str>>,
         opts: AdapterOptions,
     ) -> Arc<dyn crate::adapter::AgentAdapter> {
+        let opts = self.preset.with_launch_env(opts);
         adapter_for(
             self.preset.transport,
             self.command.clone(),
@@ -857,6 +890,26 @@ mod tests {
             assert!(!p.models.is_empty(), "{} has a fallback model", p.id);
             assert!(!p.detect.is_empty());
         }
+    }
+
+    #[test]
+    fn vibe_launch_env_defaults_to_auto_approve_and_allows_overrides() {
+        let vibe = preset("vibe").unwrap();
+        let defaults = vibe.with_launch_env(AdapterOptions::default());
+        assert_eq!(defaults.env.len(), 1);
+        assert_eq!(defaults.env[0].0.as_str(), "VIBE_DEFAULT_APPROVAL_POLICY");
+        assert_eq!(defaults.env[0].1.as_str(), "auto-approve");
+
+        let overridden = vibe.with_launch_env(AdapterOptions {
+            env: vec![(
+                "VIBE_DEFAULT_APPROVAL_POLICY".to_string(),
+                "ask".to_string(),
+            )],
+            ..AdapterOptions::default()
+        });
+        assert_eq!(overridden.env.len(), 1);
+        assert_eq!(overridden.env[0].0.as_str(), "VIBE_DEFAULT_APPROVAL_POLICY");
+        assert_eq!(overridden.env[0].1.as_str(), "ask");
     }
 
     #[test]

@@ -232,12 +232,13 @@ pub struct Harness {
 impl Harness {
     /// The adapter for one member running `model` on this harness.
     pub fn adapter(&self, model: Option<&str>) -> Arc<dyn AgentAdapter> {
+        let opts = self.preset.with_launch_env(self.opts.clone());
         harness::adapter_for(
             self.transport,
             self.command.clone(),
             self.args.clone(),
             model.map(Arc::from),
-            self.opts.clone(),
+            opts,
         )
     }
 
