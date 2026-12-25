@@ -101,10 +101,10 @@ impl AcpTransport for SpawnTransport {
     }
 
     fn connect(&self) -> Result<DynConnectTo<Client>, AgentError> {
-        let mut config = acp::AcpAgentConfig::new(self.command.clone()).args(self.args.clone());
-        for (k, v) in &self.env {
-            config = config.env(k.clone(), v.clone());
-        }
+        let config = acp::AcpAgentConfig::new(self.command.clone())
+            .args(self.args.clone())
+            .envs(self.env.iter().cloned())
+            .envs(crate::proxy_env::loopback_exclusions(&self.env));
         let mut agent = acp::AcpAgent::new(config);
         if let Some(path) = self.record.clone() {
             let file = Arc::new(Mutex::new(

@@ -1282,6 +1282,7 @@ async fn start_server(
     }
     command
         .envs(config.env.iter().map(|(k, v)| (k, v)))
+        .envs(crate::proxy_env::loopback_exclusions(&config.env))
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

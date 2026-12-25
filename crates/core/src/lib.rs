@@ -37,6 +37,7 @@ pub mod notify;
 pub mod opencode_v2;
 pub mod permissions;
 pub mod policy;
+mod proxy_env;
 pub mod reaction;
 pub mod roster;
 pub mod store;
