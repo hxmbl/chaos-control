@@ -3637,7 +3637,18 @@ impl Actor {
             .map_err(|e| e.to_string())?;
         self.engine
             .set_agent_ping_answers(member.id, spec.ping_answers.clone());
-        let agent_cwd = spec.cwd.unwrap_or_else(|| self.default_cwd.clone());
+        // STRM-949: an agent works in the directory the chat chose — the
+        // project's root when it has one — never wherever the host process
+        // happened to be launched. The host default is the last resort.
+        let agent_cwd = spec.cwd.unwrap_or_else(|| {
+            self.engine
+                .store()
+                .project(&project)
+                .ok()
+                .flatten()
+                .and_then(|p| p.root_path.as_deref().map(PathBuf::from))
+                .unwrap_or_else(|| self.default_cwd.clone())
+        });
         let adapter = spec.adapter.clone();
         let previous = self.agents.insert(
             member.id,

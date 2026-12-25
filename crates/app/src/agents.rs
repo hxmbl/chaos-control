@@ -456,7 +456,9 @@ pub struct OpenProject {
 /// A running core plus what the app needs to talk to it.
 pub struct CoreLink {
     pub core: Core,
-    /// The launch folder (the project's root).
+    /// The folder the open project is anchored to: the restored project's
+    /// root, or the data dir when no project was restored (STRM-949). Never
+    /// the launch directory.
     pub folder: PathBuf,
     /// The open project, if any. `None` means core is running with no project opened.
     pub open: Option<OpenProject>,
@@ -550,8 +552,8 @@ pub fn parse_brand(name: Option<&str>) -> Brand {
 /// build: the app shows that instead of sample data.
 ///
 /// Marks the last-active recents entry unavailable if its recorded path is
-/// missing. This only stops that entry from being auto-restored; it must never
-/// stop the launch folder from opening.
+/// missing. This only stops that entry from being auto-restored at launch
+/// (STRM-949): startup then opens with no project instead of a folder.
 pub(crate) fn mark_unavailable_last_active(rec: &mut recents::RecentsFile, data_dir: &Path) {
     let Some(active) = rec.last_active().cloned() else {
         return;
@@ -638,12 +640,27 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
         );
         return Ok(None);
     }
-    let folder = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
-    crate::debug::log(
-        crate::debug::Level::Info,
-        "runtime",
-        format!("starting agent runtime (core) in {}", folder.display()),
-    );
+    // STRM-949: the launch directory is never used. Restore the last active
+    // project's folder while it is still on disk; otherwise start with no
+    // project open (the catalog and New Chat take it from there).
+    let folder = rec
+        .last_active()
+        .filter(|p| !p.unavailable)
+        .and_then(|p| p.path.as_deref())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    match &folder {
+        Some(dir) => crate::debug::log(
+            crate::debug::Level::Info,
+            "runtime",
+            format!("restoring project folder {}", dir.display()),
+        ),
+        None => crate::debug::log(
+            crate::debug::Level::Info,
+            "runtime",
+            "no project to restore; starting with no project open",
+        ),
+    }
     match start_with_in(config, found, path, data, folder) {
         Ok(link) => {
             let elapsed = start_time.elapsed();
@@ -748,7 +765,7 @@ pub(crate) fn start_with_in(
     harnesses: Vec<Harness>,
     agents_path: PathBuf,
     data: PathBuf,
-    folder: PathBuf,
+    folder: Option<PathBuf>,
 ) -> Result<CoreLink, StartError> {
     let start_time = std::time::Instant::now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -773,7 +790,10 @@ pub(crate) fn start_with_in(
     let host = HostConfig {
         db: Some(data.clone()),
         bridge,
-        default_cwd: std::env::current_dir().unwrap_or_else(|_| data.clone()),
+        // STRM-949: never the launch directory. The restored project's folder
+        // when there is one, else the data dir as a neutral default; agents
+        // prefer their project's root (see core host add_agent).
+        default_cwd: folder.clone().unwrap_or_else(|| data.clone()),
         ..HostConfig::default()
     };
     let model_cache_dir = model_cache::dir(&data);
@@ -985,16 +1005,28 @@ pub(crate) fn start_with_in(
                 Ok((Some(open), plan.confirm, Some(human), agents, dormant))
             }
 
-            let opened = open_cwd(
-                &core,
-                &folder,
-                &harnesses,
-                &agents_path,
-                &human_config,
-                &file_members,
-                plain_agents,
-            )
-            .await;
+            // STRM-949: with no folder to restore there is no project to
+            // open; core runs with `open: None` and the catalog is shown.
+            let opened = match &folder {
+                Some(folder) => {
+                    open_cwd(
+                        &core,
+                        folder,
+                        &harnesses,
+                        &agents_path,
+                        &human_config,
+                        &file_members,
+                        plain_agents,
+                    )
+                    .await
+                }
+                None => {
+                    let roster: Vec<MemberConfig> =
+                        file_members.clone().map(dedupe).unwrap_or_default();
+                    let (_specs, dormant) = split_installed(&harnesses, &roster);
+                    Ok((None, None, None, Vec::new(), dormant))
+                }
+            };
             let open_elapsed = open_start.elapsed();
             // Every adapter startup is going to build is registered now, so
             // release dispatches recovery held while the roster was empty
@@ -1003,14 +1035,16 @@ pub(crate) fn start_with_in(
             let _ = core.roster_ready().await;
             match opened {
                 Ok((open, confirm, human, agents, dormant)) => {
-                    crate::debug::log(
-                        crate::debug::Level::Debug,
-                        "startup",
-                        format!(
-                            "project open (open_cwd) completed in {:.0}ms",
-                            open_elapsed.as_millis()
-                        ),
-                    );
+                    if open.is_some() {
+                        crate::debug::log(
+                            crate::debug::Level::Debug,
+                            "startup",
+                            format!(
+                                "project open (open_cwd) completed in {:.0}ms",
+                                open_elapsed.as_millis()
+                            ),
+                        );
+                    }
                     let known = core.projects().await.unwrap_or_default();
                     Ok::<_, String>((core, events, open, known, confirm, human, agents, dormant))
                 }
@@ -1029,7 +1063,7 @@ pub(crate) fn start_with_in(
         })?;
     Ok(CoreLink {
         core,
-        folder,
+        folder: folder.unwrap_or_else(|| data.clone()),
         open,
         known_projects,
         confirm,
@@ -1633,7 +1667,7 @@ mod tests {
             vec![fx, codex],         // detected harnesses
             agents_path.clone(),
             data.clone(),
-            launch.clone(),
+            Some(launch.clone()),
         )
         .expect("core should start");
 
@@ -1671,7 +1705,7 @@ mod tests {
             ],
             agents_path,
             data.clone(),
-            launch.clone(),
+            Some(launch.clone()),
         )
         .expect("core should start again");
         assert!(link2.agents.is_empty());
@@ -1704,7 +1738,7 @@ mod tests {
             Vec::new(),
             agents_path.clone(),
             data.clone(),
-            launch.clone(),
+            Some(launch.clone()),
         )
         .expect("core should start and open launch folder");
         assert!(link.open.is_some(), "launch folder must open");
@@ -1733,7 +1767,7 @@ mod tests {
             Vec::new(),
             agents_path,
             data.clone(),
-            launch.clone(),
+            Some(launch.clone()),
         )
         .expect("core should start and open launch folder again");
         assert!(link2.open.is_some(), "next launch opens launch folder");
@@ -1747,5 +1781,28 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(data);
         let _ = std::fs::remove_dir_all(launch);
+    }
+
+    #[test]
+    fn start_without_folder_opens_no_project() {
+        // STRM-949: no folder (nothing restorable from recents) means core
+        // starts with no project open, never a launch-directory fallback.
+        let data = temp_data("no-folder");
+        let agents_path = data.join("agents.json");
+
+        let link = start_with_in(
+            AgentsConfig::default(),
+            Vec::new(),
+            agents_path,
+            data.clone(),
+            None,
+        )
+        .expect("core should start");
+
+        assert!(link.open.is_none(), "no folder must open no project");
+        assert!(link.known_projects.is_empty());
+        drop(link);
+
+        let _ = std::fs::remove_dir_all(data);
     }
 }
