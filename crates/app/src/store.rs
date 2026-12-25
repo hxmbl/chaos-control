@@ -6811,7 +6811,7 @@ mod apply_core_event_tests {
             Vec::new(),
             dir.join("agents.json"),
             dir.join("data"),
-            dir.clone(),
+            Some(dir.clone()),
         )
         .unwrap();
         let main = ct::Channel {

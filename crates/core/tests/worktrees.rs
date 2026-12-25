@@ -763,6 +763,148 @@ async fn session_cwd_follows_worktree_create_and_remove() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_cwd_follows_channel_project_across_switch() {
+    // #191 review: an agent reused across a project switch must open its
+    // sessions in the destination channel's project, not the project that
+    // registered it; an explicit cwd override still wins everywhere.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_a = std::env::temp_dir().join(format!("cc-cwd-switch-a-{nanos}"));
+    let root_b = std::env::temp_dir().join(format!("cc-cwd-switch-b-{nanos}"));
+    let explicit = std::env::temp_dir().join(format!("cc-cwd-switch-explicit-{nanos}"));
+    let data = std::env::temp_dir().join(format!("cc-cwd-switch-data-{nanos}"));
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::create_dir_all(&explicit).unwrap();
+
+    let (core, _events) = Core::start(
+        HostConfig {
+            db: Some(data.clone()),
+            ..HostConfig::default()
+        },
+        ManualClock::new(T0),
+    )
+    .await
+    .unwrap();
+    let project_a = project_id();
+    core.ensure_project(
+        project_a.clone(),
+        "Project A",
+        Some(root_a.to_str().unwrap()),
+    )
+    .await
+    .unwrap();
+    let channel_a = core.channel(&project_a, "main").await.unwrap().id;
+    let project_b =
+        chaos_core::types::ProjectId::parse("3f6b9c2e-7a41-4d58-b2e0-9c1f5a8d6e47").unwrap();
+    core.ensure_project(
+        project_b.clone(),
+        "Project B",
+        Some(root_b.to_str().unwrap()),
+    )
+    .await
+    .unwrap();
+    let channel_b = core.channel(&project_b, "main").await.unwrap().id;
+    let hx = core.human("hx", "Hx", channel_a).await.unwrap();
+
+    // An agent registered on project A with no explicit cwd.
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport("fake:cwd-switch".into(), move || {
+        fake::in_process(fake.clone())
+    })));
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "switch-bot".into(),
+                name: "Switch Bot".into(),
+                adapter: Arc::new(CwdCaptureAdapter {
+                    inner,
+                    cwds: cwds.clone(),
+                    deliveries: deliveries.clone(),
+                    opening_gate: None,
+                    delivery_gate: None,
+                }),
+                cwd: None,
+                ping_answers: None,
+            },
+            channel_a,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+
+    // An agent with an explicit cwd override, also registered on project A.
+    let cwds_explicit = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries_explicit = Arc::new(AtomicUsize::new(0));
+    let fake_explicit = FakeAgent::new(script(json!({"turns": []})));
+    let inner_explicit = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-switch-explicit".into(),
+        move || fake::in_process(fake_explicit.clone()),
+    )));
+    let explicit_bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "explicit-bot".into(),
+                name: "Explicit Bot".into(),
+                adapter: Arc::new(CwdCaptureAdapter {
+                    inner: inner_explicit,
+                    cwds: cwds_explicit.clone(),
+                    deliveries: deliveries_explicit.clone(),
+                    opening_gate: None,
+                    delivery_gate: None,
+                }),
+                cwd: Some(explicit.clone()),
+                ping_answers: None,
+            },
+            channel_a,
+        )
+        .await
+        .unwrap();
+    core.set_agent_lifecycle(explicit_bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+
+    // First sessions on A's channel: implicit cwd is A's root, explicit
+    // override is honored.
+    core.post(hx.id, channel_a, "hello A", None).await.unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    wait_cwd_captures(&cwds_explicit, 1).await;
+    assert_eq!(cwds.lock().unwrap()[0], root_a);
+    assert_eq!(cwds_explicit.lock().unwrap()[0], explicit);
+
+    // Switch to project B: the same agents (and the human) join B and its
+    // channel, the way a project switch reuses the roster.
+    core.join_project(&project_b, bot.id).await.unwrap();
+    core.join(bot.id, channel_b).await.unwrap();
+    core.join_project(&project_b, explicit_bot.id)
+        .await
+        .unwrap();
+    core.join(explicit_bot.id, channel_b).await.unwrap();
+    core.join_project(&project_b, hx.id).await.unwrap();
+    core.join(hx.id, channel_b).await.unwrap();
+
+    // Sessions on B's channel open in B's root — not A's — while the
+    // explicit override still wins.
+    core.post(hx.id, channel_b, "hello B", None).await.unwrap();
+    wait_cwd_captures(&cwds, 2).await;
+    wait_cwd_captures(&cwds_explicit, 2).await;
+    assert_eq!(cwds.lock().unwrap()[1], root_b);
+    assert_eq!(cwds_explicit.lock().unwrap()[1], explicit);
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root_a);
+    let _ = std::fs::remove_dir_all(root_b);
+    let _ = std::fs::remove_dir_all(explicit);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_change_revalidates_dispatch_queued_while_opening() {
     let (core, _member, channel, root, data) = worktree_fixture("cwd-opening-queue").await;
     let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));

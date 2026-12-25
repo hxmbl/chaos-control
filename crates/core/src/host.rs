@@ -2768,7 +2768,10 @@ impl Core {
 struct AgentEntry {
     handle: Arc<str>,
     adapter: Arc<dyn AgentAdapter>,
-    cwd: PathBuf,
+    /// The agent's explicit cwd override, if it has one. The implicit
+    /// directory is NOT stored here: it is resolved at session open from
+    /// the destination channel's project (STRM-949 review, #191).
+    cwd: Option<PathBuf>,
 }
 
 enum SlotState {
@@ -2945,6 +2948,26 @@ impl Actor {
         } else {
             Ok(None)
         }
+    }
+
+    /// The cwd for a session on `channel` when no per-channel worktree is
+    /// selected: the agent's explicit override when it has one, otherwise
+    /// the root of the channel's project, falling back to the host default
+    /// (STRM-949 review: resolved at session open so the implicit directory
+    /// follows the destination channel's project even when the same agents
+    /// are reused after a project switch).
+    fn session_cwd(&self, entry: &AgentEntry, channel: ChannelId) -> PathBuf {
+        if let Some(cwd) = &entry.cwd {
+            return cwd.clone();
+        }
+        self.engine
+            .store()
+            .channel(channel)
+            .ok()
+            .flatten()
+            .and_then(|c| self.engine.store().project(&c.project).ok().flatten())
+            .and_then(|p| p.root_path.as_deref().map(PathBuf::from))
+            .unwrap_or_else(|| self.default_cwd.clone())
     }
 
     /// Whether removing `plan`'s checkout now could pull the working
@@ -3637,14 +3660,18 @@ impl Actor {
             .map_err(|e| e.to_string())?;
         self.engine
             .set_agent_ping_answers(member.id, spec.ping_answers.clone());
-        let agent_cwd = spec.cwd.unwrap_or_else(|| self.default_cwd.clone());
+        // STRM-949: only an explicit cwd is stored here. The implicit
+        // directory (the channel's project root, then the host default) is
+        // resolved at session open so it follows the destination channel's
+        // project even when the same agents are reused after a project
+        // switch (#191 review).
         let adapter = spec.adapter.clone();
         let previous = self.agents.insert(
             member.id,
             AgentEntry {
                 handle: member.handle.clone(),
                 adapter: spec.adapter,
-                cwd: agent_cwd,
+                cwd: spec.cwd,
             },
         );
         // During startup a later registration can replace this agent's
@@ -3980,7 +4007,7 @@ impl Actor {
         // directory is gone.
         let cwd = match self.selected_worktree_cwd(agent, channel) {
             Ok(Some(cwd)) => cwd,
-            Ok(None) => entry.cwd.clone(),
+            Ok(None) => self.session_cwd(entry, channel),
             Err(error) => {
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
@@ -3988,7 +4015,7 @@ impl Actor {
                     format!("could not resolve selected worktree cwd: {error}"),
                     chaos_log::Context::new().agent(agent).channel(channel),
                 );
-                entry.cwd.clone()
+                self.session_cwd(entry, channel)
             }
         };
         let req = OpenSession {
