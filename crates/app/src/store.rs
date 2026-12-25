@@ -823,7 +823,12 @@ impl ChatStore {
     }
 
     pub fn new(workspace: Workspace) -> Self {
-        let selected = workspace.channels[0].id;
+        // Standalone launch has no project channels yet. Keep a sentinel
+        // selection until `show_project` installs the real #main channel.
+        let selected = workspace
+            .channels
+            .first()
+            .map_or(Id(0), |channel| channel.id);
         let logs = workspace
             .channels
             .iter()
@@ -956,14 +961,17 @@ impl ChatStore {
         self.selected
     }
 
-    pub fn selected_channel(&self) -> &model::Channel {
+    pub fn selected_channel(&self) -> Option<&model::Channel> {
         self.workspace
             .channel(self.selected)
-            .unwrap_or(&self.workspace.channels[0])
+            .or_else(|| self.workspace.channels.first())
     }
 
     /// Where a message sent in the selected channel would go.
     pub fn send_route(&self) -> SendRoute {
+        if self.selected_channel().is_none() {
+            return SendRoute::Unwired;
+        }
         send_route(self.core.as_ref().map(|a| a.channel), self.selected)
     }
 
@@ -5276,7 +5284,9 @@ impl ChatStore {
     }
 
     pub fn load_demo_history(&mut self, count: usize, cx: &mut Context<Self>) {
-        let main = self.workspace.channels[0].id;
+        let Some(main) = self.workspace.channels.first().map(|channel| channel.id) else {
+            return;
+        };
         self.append(main, model::demo_history(count).collect(), cx);
     }
 }
@@ -5919,6 +5929,16 @@ mod tests {
         assert!(text.contains("+after"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_workspace_has_no_channel_and_disables_sending() {
+        let mut workspace = model::sample();
+        workspace.channels.clear();
+        let store = ChatStore::new(workspace);
+
+        assert!(store.selected_channel().is_none());
+        assert_eq!(store.send_route(), SendRoute::Unwired);
     }
 
     #[test]

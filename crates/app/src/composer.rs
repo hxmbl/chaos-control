@@ -972,7 +972,10 @@ fn save_suggestion_usage(
 const MAX_LINES: usize = 8;
 
 fn placeholder(store: &ChatStore) -> String {
-    format!("Message #{}", store.selected_channel().name)
+    store.selected_channel().map_or_else(
+        || "Open a project to start chatting".to_string(),
+        |channel| format!("Message #{}", channel.name),
+    )
 }
 
 impl Composer {

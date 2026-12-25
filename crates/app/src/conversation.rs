@@ -1323,7 +1323,9 @@ impl Conversation {
         let pinned_strip = self.render_pinned_strip(window, cx);
         let t = *cx.theme();
         let store = self.store.read(cx);
-        let channel = store.selected_channel();
+        let Some(channel) = store.selected_channel() else {
+            return no_project_empty(&t);
+        };
 
         let body: AnyElement = if self.list.item_count() > 0 {
             let this = cx.entity().downgrade();
@@ -1485,6 +1487,38 @@ fn menu_item(
         .child(label)
 }
 
+fn no_project_empty(t: &ui::Theme) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(space::X6)
+        .child(
+            div()
+                .max_w(px(EMPTY_MAX_W))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(space::X2)
+                .text_center()
+                .child(
+                    div()
+                        .type_style(text::BODY)
+                        .font_weight(text::SEMIBOLD)
+                        .text_color(t.ink_soft)
+                        .child("No project open"),
+                )
+                .child(
+                    div()
+                        .type_style(text::SMALL)
+                        .text_color(t.muted)
+                        .child("Choose a project folder to start chatting."),
+                ),
+        )
+        .into_any_element()
+}
+
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(anim) = self.hover_anim {
@@ -1504,18 +1538,26 @@ impl Render for Conversation {
         }
         let t = *cx.theme();
         let store = self.store.read(cx);
-        let channel = store.selected_channel();
+        let Some(channel) = store.selected_channel() else {
+            return no_project_empty(&t);
+        };
         let header = header(channel, &store.workspace().project, &t);
         let body = self.render_body(window, cx);
         let menu = self.render_menu(cx);
-        div().size_full().flex().flex_col().child(header).child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(body)
-                .children(menu),
-        )
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .children(menu),
+            )
+            .into_any_element()
     }
 }
 
