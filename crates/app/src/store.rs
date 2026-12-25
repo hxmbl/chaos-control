@@ -48,6 +48,23 @@ const CORE_AGENT_BASE: u32 = 100_000;
 const CORE_CHANNEL_BASE: u32 = 0x2000_0000;
 const CORE_MESSAGE_BASE: u32 = 0x4000_0000;
 
+/// Expands a leading `~` or `~/` to `$HOME` (STRM-950, Assert review).
+/// `display_path` produces `~/…` for display, but the path must be a real
+/// absolute path before it can be opened.
+fn expand_tilde(path: &std::path::Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
+    if s == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home);
+    }
+    path.to_path_buf()
+}
 /// Shown in the composer where sending is off (see [`SendRoute::Unwired`]).
 pub const UNWIRED_NOTE: &str = "Only #main is live for now";
 
@@ -274,6 +291,9 @@ pub struct ChatStore {
     core: Option<Attached>,
     /// Core runtime running with no project opened.
     no_project_core: Option<CoreLink>,
+    /// True while a New Chat folder-open request is in flight (STRM-950).
+    /// Prevents concurrent confirmations from racing.
+    folder_open_inflight: bool,
     /// Recent non-allowed approval outcomes, newest first, for the sidebar.
     approval_notices: Vec<ApprovalNotice>,
     /// Per-chat working-tree baselines, parallel to `logs` (STRM-762).
@@ -806,6 +826,7 @@ impl ChatStore {
             project_generation: 0,
             core: None,
             no_project_core: None,
+            folder_open_inflight: false,
             approval_notices: Vec::new(),
             baselines: HashMap::new(),
             human_former_names: Vec::new(),
@@ -1268,14 +1289,41 @@ impl ChatStore {
     /// Agents in the new chat work in the chosen folder's root, never the
     /// launch directory (STRM-949 session_cwd).
     pub fn create_chat_in_folder(&mut self, folder: std::path::PathBuf, cx: &mut Context<Self>) {
-        // Grab the core link (attached or no-project) and the config needed
-        // to re-open a folder mid-session.
+        // Guard against concurrent folder-open requests (Assert #5).
+        if self.folder_open_inflight {
+            return;
+        }
+        self.folder_open_inflight = true;
+
+        // Expand ~ to $HOME (Assert #1): the prefill uses display_path
+        // which produces ~/…, but the path must be a real absolute path.
+        let folder = expand_tilde(&folder);
+
+        // Reject non-directory paths (Assert #2).
+        if !folder.is_dir() {
+            self.folder_open_inflight = false;
+            cx.emit(StoreEvent::NewChatFailed {
+                error: Arc::from(format!("Not a directory: {}", folder.display())),
+                prefill: self.new_chat_prefill(),
+            });
+            cx.notify();
+            return;
+        }
+
+        // Grab the core link (attached or no-project).
         let link = self
             .core
             .as_ref()
             .map(|a| &a.link)
             .or(self.no_project_core.as_ref());
         let Some(link) = link else {
+            // No core runtime available (Assert #3): surface the failure.
+            self.folder_open_inflight = false;
+            cx.emit(StoreEvent::NewChatFailed {
+                error: Arc::from("No core runtime available — cannot create a chat."),
+                prefill: self.new_chat_prefill(),
+            });
+            cx.notify();
             return;
         };
         let core = link.core.clone();
@@ -1320,7 +1368,8 @@ impl ChatStore {
                     (open, confirm, human, agents, dormant)
                 }
                 Ok((None, _, _, _, _)) => {
-                    let _ = this.update(cx, |_store, cx| {
+                    let _ = this.update(cx, |store, cx| {
+                        store.folder_open_inflight = false;
                         cx.emit(StoreEvent::NewChatFailed {
                             error: Arc::from("The folder did not produce an open project."),
                             prefill: prefill.clone(),
@@ -1331,7 +1380,8 @@ impl ChatStore {
                 }
                 Err(e) => {
                     let error = format!("Could not open the folder: {e}");
-                    let _ = this.update(cx, |_store, cx| {
+                    let _ = this.update(cx, |store, cx| {
+                        store.folder_open_inflight = false;
                         cx.emit(StoreEvent::NewChatFailed {
                             error: Arc::from(error),
                             prefill: prefill.clone(),
@@ -1345,27 +1395,79 @@ impl ChatStore {
             let human_handle: Arc<str> = Arc::from(human_config.handle.as_str());
             let human_name_arc: Arc<str> = Arc::from(human_config.name.as_str());
             let human_name_fallback: Arc<str> = Arc::from(config.human.name.as_str());
-            let opened = agents::OpenedFolder {
-                open,
-                confirm,
-                human,
-                agents,
-                dormant,
-                human_handle,
-                human_name: human_name_arc,
-                human_name_fallback,
-            };
 
             this.update(cx, |store, cx| {
+                store.folder_open_inflight = false;
+
+                // If there's an identity question (Assert #4), surface it
+                // via the pane and defer chat creation until it's answered.
+                if confirm.is_some() {
+                    if was_attached {
+                        if let Some(attached) = store.core.as_mut() {
+                            attached.link.apply_opened_folder(
+                                folder.clone(),
+                                agents::OpenedFolder {
+                                    open: open.clone(),
+                                    confirm,
+                                    human,
+                                    agents,
+                                    dormant,
+                                    human_handle,
+                                    human_name: human_name_arc,
+                                    human_name_fallback,
+                                },
+                            );
+                        }
+                    } else if let Some(mut link) = store.no_project_core.take() {
+                        link.apply_opened_folder(
+                            folder.clone(),
+                            agents::OpenedFolder {
+                                open: open.clone(),
+                                confirm,
+                                human,
+                                agents,
+                                dormant,
+                                human_handle,
+                                human_name: human_name_arc,
+                                human_name_fallback,
+                            },
+                        );
+                        store.no_project_core = Some(link);
+                    }
+                    // Surface the identity question via the pane.
+                    if let Some(content) = store.pending_identity() {
+                        cx.emit(StoreEvent::PaneRequested(content));
+                    }
+                    cx.notify();
+                    return;
+                }
+
+                let opened = agents::OpenedFolder {
+                    open,
+                    confirm: None,
+                    human,
+                    agents,
+                    dormant,
+                    human_handle,
+                    human_name: human_name_arc,
+                    human_name_fallback,
+                };
+
                 if was_attached {
                     // A project was already open: update the link in place,
-                    // then switch the UI to the newly opened project.
+                    // then switch the UI to the newly opened project (Assert #6:
+                    // load history after opening).
                     if let Some(attached) = store.core.as_mut() {
                         attached.link.apply_opened_folder(folder.clone(), opened);
                     }
                     let open_for_switch = store.core.as_ref().and_then(|a| a.link.open.clone());
                     if let Some(open) = open_for_switch {
-                        store.opened(open, cx);
+                        let (generation, main, project_id) = store.opened(open, cx);
+                        let core_clone = store.core.as_ref().map(|a| a.link.core.clone());
+                        if let Some(core_clone) = core_clone {
+                            store
+                                .load_project_history(core_clone, generation, main, project_id, cx);
+                        }
                         store.create_chat(cx);
                     }
                 } else {
