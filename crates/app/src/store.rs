@@ -259,6 +259,10 @@ pub enum StoreEvent {
     /// returned no open project (STRM-950). The workspace reopens the
     /// directory picker with `prefill` and shows a toast with `error`.
     NewChatFailed { error: Arc<str>, prefill: String },
+    /// Request to open a pane with the given content. Used by STRM-950
+    /// (identity question surfacing) and STRM-952 (delete confirm).
+    /// The workspace opens the pane host with this content.
+    PaneRequested(PaneContent),
 }
 
 /// Someone who has read up to a message (Slack/iMessage-style read marks).
