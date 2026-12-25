@@ -256,6 +256,29 @@ pub enum TurnOutcome {
     Other(Arc<str>),
 }
 
+/// Content-free classification for the CLI log. Provider titles, arbitrary
+/// names and arguments never cross this boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolActivity {
+    Read,
+    Edit,
+    Search,
+    Execute,
+    Other,
+}
+
+impl ToolActivity {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Search => "search",
+            Self::Execute => "execute",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Normalised events out of a session. No token deltas: text is collected by
 /// the adapter and handed over once, at turn end.
 #[derive(Clone, Debug)]
@@ -264,6 +287,8 @@ pub enum AgentEvent {
     Accepted { turn: BatchId },
     /// Coarse activity ("Running tests"). Presence only, never the chat.
     Activity { label: Arc<str> },
+    /// Observed tool activity, separate from free-form UI presence.
+    ToolActivity { turn: BatchId, kind: ToolActivity },
     /// The turn finished. `final_text` is the agent's last assistant text, a
     /// fallback-reply candidate; it is never posted on its own.
     TurnEnded {

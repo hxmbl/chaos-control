@@ -749,6 +749,7 @@ async fn v1_broker_answer(
     req: &v1::RequestPermissionRequest,
     agent: MemberId,
     channel: ChannelId,
+    turn: Option<BatchId>,
     broker: Arc<dyn ApprovalBroker>,
 ) -> v1::RequestPermissionResponse {
     let now = v1_now_ms();
@@ -760,7 +761,7 @@ async fn v1_broker_answer(
         session_id: req.session_id.0.clone(),
         agent,
         channel,
-        turn: None,
+        turn,
         operation: ApprovalOperation {
             action: Arc::from("acp_permission"),
             tool_name: None,
@@ -895,13 +896,14 @@ async fn answer_v1(
     req: &v1::RequestPermissionRequest,
     agent: MemberId,
     channel: ChannelId,
+    turn: Option<BatchId>,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
 ) -> v1::RequestPermissionResponse {
     if v1_is_read(req) {
         return select_allow_v1(req);
     }
     match approval_broker {
-        Some(broker) => v1_broker_answer(req, agent, channel, broker).await,
+        Some(broker) => v1_broker_answer(req, agent, channel, turn, broker).await,
         None => v1_cancelled(),
     }
 }
@@ -986,6 +988,17 @@ async fn run_v1(
                         }
                         v1::SessionUpdate::ToolCall(call) if t.turn.is_some() => {
                             t.text.clear();
+                            if let Some(turn) = t.turn {
+                                use crate::adapter::ToolActivity;
+                                let kind = match call.kind {
+                                    v1::ToolKind::Read => ToolActivity::Read,
+                                    v1::ToolKind::Edit => ToolActivity::Edit,
+                                    v1::ToolKind::Search => ToolActivity::Search,
+                                    v1::ToolKind::Execute => ToolActivity::Execute,
+                                    _ => ToolActivity::Other,
+                                };
+                                out.push(AgentEvent::ToolActivity { turn, kind });
+                            }
                             out.push(AgentEvent::Activity {
                                 label: Arc::from(call.title.as_str()),
                             });
@@ -1004,11 +1017,15 @@ async fn run_v1(
             {
                 let approval_broker = approval_broker.clone();
                 async move |r: v1::RequestPermissionRequest, responder, _cx| {
-                    let accepted = t_perm.lock().expect("lock").accept();
+                    let (turn, accepted) = {
+                        let mut tracker = t_perm.lock().expect("lock");
+                        (tracker.turn, tracker.accept())
+                    };
                     if let Some(e) = accepted {
                         ev_perm.emit(e);
                     }
-                    responder.respond(answer_v1(&r, agent, channel, approval_broker.clone()).await)
+                    responder
+                        .respond(answer_v1(&r, agent, channel, turn, approval_broker.clone()).await)
                 }
             },
             acp::on_receive_request!(),

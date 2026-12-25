@@ -218,7 +218,7 @@ The full list is in [ARCHITECTURE.md](../ARCHITECTURE.md#shortcuts).
 
 **The wrong project opened.** The project is the folder you launched from. Quit, `cd` to the right repo and launch again. If a copied `.chaos/project.toml` makes two folders look like the same project, Chaos Control asks you what to do instead of guessing.
 
-**I want more detail.** Launch with `--verbose`, or `--log-file path.log`, to see what each agent is doing.
+**What happened in a run?** Open the default log or select a file with `--log-file path.log`. `message routed` reports which agents were skipped and why. `turn dispatched` gives the wake reasons, and `turn started` means the agent accepted delivery. Search for the same `turn=<id>` to see tool categories, approvals and the outcome. Retried delivery keeps the turn ID and increments `attempt`. These lines do not include chat text, prompts, tool arguments or raw provider errors. Use `--verbose` if you need more diagnostic events.
 
 ## FAQ
 

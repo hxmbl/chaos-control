@@ -417,26 +417,8 @@ impl RuntimeApprovalBroker {
             chaos_log::log_with(
                 chaos_log::Level::Warn,
                 "chaos-core.approval",
-                format!(
-                    "approval resolved request={} provider={} session={} action={} tool={} resolution={:?} wait_ms={} agent={} channel={} turn={}",
-                    id.as_str(),
-                    request.provider.as_str(),
-                    request.session_id,
-                    request.operation.action,
-                    request.operation.tool_name.as_deref().unwrap_or("-"),
-                    resolution,
-                    wait_ms,
-                    request.agent,
-                    request.channel,
-                    request
-                        .turn
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                ),
-                chaos_log::Context::new()
-                    .agent(request.agent)
-                    .channel(request.channel)
-                    .request(id.as_str()),
+                format_args!("approval resolved outcome={resolution:?} wait_ms={wait_ms}"),
+                approval_log_context(&request),
             );
             decision
                 .send(ApprovalDecision {
@@ -477,23 +459,11 @@ impl RuntimeApprovalBroker {
         chaos_log::log_with(
             chaos_log::Level::Info,
             "chaos-core.approval",
-            format!(
-                "approval user decision request={} choice={} actor=- wait_ms={} agent={} channel={} turn={}",
-                id.as_str(),
-                choice,
-                decided_at.saturating_sub(entry.request.requested_at),
-                entry.request.agent,
-                entry.request.channel,
-                entry
-                    .request
-                    .turn
-                    .map(|t| t.to_string())
-                    .unwrap_or_else(|| "-".into()),
+            format_args!(
+                "approval decided outcome=selected wait_ms={}",
+                decided_at.saturating_sub(entry.request.requested_at)
             ),
-            chaos_log::Context::new()
-                .agent(entry.request.agent)
-                .channel(entry.request.channel)
-                .request(id.as_str()),
+            approval_log_context(&entry.request),
         );
         entry
             .decision
@@ -519,22 +489,11 @@ impl RuntimeApprovalBroker {
         chaos_log::log_with(
             chaos_log::Level::Warn,
             "chaos-core.approval",
-            format!(
-                "approval cancelled request={} wait_ms={} agent={} channel={} turn={}",
-                id.as_str(),
-                decided_at.saturating_sub(pending.request.requested_at),
-                pending.request.agent,
-                pending.request.channel,
-                pending
-                    .request
-                    .turn
-                    .map(|t| t.to_string())
-                    .unwrap_or_else(|| "-".into()),
+            format_args!(
+                "approval cancelled wait_ms={}",
+                decided_at.saturating_sub(pending.request.requested_at)
             ),
-            chaos_log::Context::new()
-                .agent(pending.request.agent)
-                .channel(pending.request.channel)
-                .request(id.as_str()),
+            approval_log_context(&pending.request),
         );
         pending
             .decision
@@ -550,6 +509,17 @@ impl RuntimeApprovalBroker {
     }
 }
 
+fn approval_log_context(request: &ApprovalRequest) -> chaos_log::Context {
+    let context = chaos_log::Context::new()
+        .agent(request.agent)
+        .channel(request.channel)
+        .request(request.cc_request_id.as_str());
+    match request.turn {
+        Some(turn) => context.turn(turn),
+        None => context,
+    }
+}
+
 impl ApprovalBroker for RuntimeApprovalBroker {
     fn request_decision(
         &self,
@@ -557,24 +527,8 @@ impl ApprovalBroker for RuntimeApprovalBroker {
     ) -> futures::future::BoxFuture<'_, Result<ApprovalDecision, ApprovalBrokerError>> {
         Box::pin(async move {
             let id = request.cc_request_id.clone();
-            let requested_at = request.requested_at;
-            let req_agent = request.agent;
-            let req_channel = request.channel;
-            let req_turn = request.turn;
-            let req_provider = request.provider.as_str().to_string();
-            let req_action = request.operation.action.to_string();
-            let req_tool = request
-                .operation
-                .tool_name
-                .as_deref()
-                .unwrap_or("-")
-                .to_string();
-            let req_summary = request
-                .operation
-                .summary
-                .as_deref()
-                .unwrap_or("-")
-                .to_string();
+            let context = approval_log_context(&request);
+            let provider = request.provider.as_str();
             let (decision, wait) = oneshot::channel();
             {
                 let mut pending = self
@@ -618,24 +572,8 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             chaos_log::log_with(
                 chaos_log::Level::Info,
                 "chaos-core.approval",
-                format!(
-                    "approval requested request={} provider={} session={} action={} tool={} summary={} agent={} channel={} turn={}",
-                    id.as_str(),
-                    req_provider,
-                    request.session_id,
-                    req_action,
-                    req_tool,
-                    req_summary,
-                    req_agent,
-                    req_channel,
-                    req_turn
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                ),
-                chaos_log::Context::new()
-                    .agent(req_agent)
-                    .channel(req_channel)
-                    .request(id.as_str()),
+                format_args!("approval requested provider={provider}"),
+                context,
             );
             if self
                 .events
@@ -653,39 +591,6 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             });
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&id);
-            }
-            if let Ok(ref decision) = result {
-                let wait_ms = decision.decided_at.saturating_sub(requested_at);
-                let (kind, choice) = match &decision.decision {
-                    ApprovalDecisionKind::Selected { choice } => ("selected", choice.as_ref()),
-                    ApprovalDecisionKind::NotResolved { resolution } => match resolution {
-                        ApprovalResolution::Lost => ("lost", "-"),
-                        ApprovalResolution::Timeout => ("timeout", "-"),
-                        ApprovalResolution::Disconnect => ("disconnect", "-"),
-                        ApprovalResolution::Cancelled => ("cancelled", "-"),
-                    },
-                };
-                chaos_log::log_with(
-                    chaos_log::Level::Info,
-                    "chaos-core.approval",
-                    format!(
-                        "approval decided request={} kind={} choice={} actor={} wait_ms={} agent={} channel={} turn={}",
-                        id.as_str(),
-                        kind,
-                        choice,
-                        decision.actor.as_deref().unwrap_or("-"),
-                        wait_ms,
-                        req_agent,
-                        req_channel,
-                        req_turn
-                            .map(|t| t.to_string())
-                            .unwrap_or_else(|| "-".into()),
-                    ),
-                    chaos_log::Context::new()
-                        .agent(req_agent)
-                        .channel(req_channel)
-                        .request(id.as_str()),
-                );
             }
             result
         })
@@ -724,12 +629,7 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 chaos_log::log_with(
                     chaos_log::Level::Error,
                     "chaos-core.approval",
-                    format!(
-                        "approval outcome persist failed request={} state={:?} error={}",
-                        outcome.cc_request_id.as_str(),
-                        outcome.state,
-                        error
-                    ),
+                    format_args!("approval outcome persist failed state={:?}", outcome.state),
                     chaos_log::Context::new().request(outcome.cc_request_id.as_str()),
                 );
                 // The decision may already have reached the provider, so keep
@@ -753,16 +653,7 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             chaos_log::log_with(
                 chaos_log::Level::Info,
                 "chaos-core.approval",
-                format!(
-                    "approval outcome recorded request={} state={:?}{}",
-                    outcome.cc_request_id.as_str(),
-                    outcome.state,
-                    outcome
-                        .error
-                        .as_ref()
-                        .map(|e| format!(" error={e}"))
-                        .unwrap_or_default(),
-                ),
+                format_args!("approval outcome recorded state={:?}", outcome.state),
                 chaos_log::Context::new().request(outcome.cc_request_id.as_str()),
             );
             if self
@@ -3109,15 +3000,15 @@ impl Actor {
                     return;
                 }
                 let result = tokio::task::spawn_blocking(move || plan.run_git()).await;
-                let error = match result {
+                let category = match result {
                     Ok(Ok(_)) => return,
-                    Ok(Err(error)) => error,
-                    Err(error) => format!("git task failed: {error}"),
+                    Ok(Err(_)) => "git",
+                    Err(_) => "background_task",
                 };
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
                     "chaos-core.host",
-                    format!("deferred worktree removal failed: {error}"),
+                    format_args!("deferred worktree removal failed kind={category}"),
                     chaos_log::Context::new().agent(agent).channel(channel),
                 );
             });
@@ -4035,12 +3926,15 @@ impl Actor {
         let cwd = match self.selected_worktree_cwd(agent, channel) {
             Ok(Some(cwd)) => cwd,
             Ok(None) => self.session_cwd(entry, channel),
-            Err(error) => {
+            Err(_) => {
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
                     "chaos-core.host",
-                    format!("could not resolve selected worktree cwd: {error}"),
-                    chaos_log::Context::new().agent(agent).channel(channel),
+                    "selected worktree could not be resolved; using default directory",
+                    chaos_log::Context::new()
+                        .agent(agent)
+                        .channel(channel)
+                        .turn(d.batch),
                 );
                 self.session_cwd(entry, channel)
             }

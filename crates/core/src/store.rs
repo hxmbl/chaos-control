@@ -2029,14 +2029,19 @@ impl Store {
                 // batch `accepted` so a later recovery retries it, and carry
                 // on with the other batches and projects (ARCHITECTURE.md:
                 // a broken project database doesn't stop the others).
-                if let Err(error) = self.note_interrupted_turn(&pid, b, agent, channel, now) {
-                    chaos_log::log(
+                let context = chaos_log::Context::new()
+                    .agent(agent)
+                    .channel(channel)
+                    .turn(b);
+                if self
+                    .note_interrupted_turn(&pid, b, agent, channel, now)
+                    .is_err()
+                {
+                    chaos_log::log_with(
                         chaos_log::Level::Warn,
                         "chaos-core.store",
-                        format!(
-                            "recovery: could not record interruption notice for batch {} in project {}: {}; leaving it accepted for a later recovery",
-                            b.0, pid, error
-                        ),
+                        "turn recovery failed kind=store error=interruption_notice_not_saved",
+                        context,
                     );
                     continue;
                 }
@@ -2052,6 +2057,12 @@ impl Store {
                     now,
                     Some("app restarted mid-turn"),
                 )?;
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "chaos-core.store",
+                    "turn ended outcome=interrupted source=startup_recovery",
+                    context,
+                );
             }
             let ag = self.project_agents(&pid)?;
             let dispatched: Vec<BatchId> = {

@@ -707,6 +707,16 @@ async fn question_reply_attempt<T>(
 /// `form.created` and the tool waits for a reply. CC has no question UI, so the
 /// form is cancelled with a message. The tool returns that message to the model
 /// as tool output, which lets the turn finish.
+fn session_log_context(inner: &SessionInner, turn: Option<BatchId>) -> chaos_log::Context {
+    let context = chaos_log::Context::new()
+        .agent(inner.agent)
+        .channel(inner.channel);
+    match turn {
+        Some(turn) => context.turn(turn),
+        None => context,
+    }
+}
+
 async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: serde_json::Value) {
     let data = value.get("data").unwrap_or(&value);
     let Some(form) = data.get("form") else {
@@ -718,17 +728,11 @@ async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: ser
     let Some(form_id) = form.get("id").and_then(|id| id.as_str()) else {
         return;
     };
-    // The form's title is provider text that may be private; log only ids.
     chaos_log::log_with(
-        chaos_log::Level::Warn,
+        chaos_log::Level::Info,
         "adapter.opencode_v2",
-        format!(
-            "opencode-v2: question form {form_id} in session {} cannot be shown; dismissing it so the turn can continue",
-            inner.session_id
-        ),
-        chaos_log::Context::new()
-            .agent(inner.agent)
-            .channel(inner.channel),
+        "question form received; dismissing because questions are not supported",
+        session_log_context(&inner, turn),
     );
     inner.events.emit(AgentEvent::Activity {
         label: Arc::from(QUESTION_ACTIVITY),
@@ -759,13 +763,11 @@ async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: ser
         chaos_log::log_with(
             chaos_log::Level::Warn,
             "adapter.opencode_v2",
-            format!(
-                "opencode-v2: could not dismiss question form {form_id} in session {} after {QUESTION_REPLY_ATTEMPTS} attempts: {}; failing the turn",
-                inner.session_id, error.message
+            format_args!(
+                "question dismissal failed kind={:?} attempts={QUESTION_REPLY_ATTEMPTS}",
+                error.kind
             ),
-            chaos_log::Context::new()
-                .agent(inner.agent)
-                .channel(inner.channel),
+            session_log_context(&inner, turn),
         );
         // The provider is still waiting on the form, so returning here would
         // leave the turn pending forever. Fail it visibly instead, and retire
@@ -783,7 +785,7 @@ async fn answer_form(inner: Arc<SessionInner>, turn: Option<BatchId>, value: ser
             ),
         );
         if failed {
-            retire_unanswered_session(&inner).await;
+            retire_unanswered_session(&inner, turn).await;
         }
     }
 }
@@ -877,28 +879,19 @@ async fn answer_permission(
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
                     "adapter.opencode_v2",
-                    format!(
-                        "opencode-v2: denied question permission {request} in session {} (questions are not supported here)",
-                        inner.session_id
-                    ),
-                    chaos_log::Context::new()
-                        .agent(inner.agent)
-                        .channel(inner.channel)
-                        .request(request),
+                    "question permission denied because questions are not supported",
+                    session_log_context(&inner, frame_turn),
                 );
             }
             Some(error) => {
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
                     "adapter.opencode_v2",
-                    format!(
-                        "opencode-v2: could not deny question permission {request} in session {} after {QUESTION_REPLY_ATTEMPTS} attempts: {}; failing the turn",
-                        inner.session_id, error.message
+                    format_args!(
+                        "question permission reply failed kind={:?} attempts={QUESTION_REPLY_ATTEMPTS}",
+                        error.kind
                     ),
-                    chaos_log::Context::new()
-                        .agent(inner.agent)
-                        .channel(inner.channel)
-                        .request(request),
+                    session_log_context(&inner, frame_turn),
                 );
                 // The question tool is still waiting: end the turn visibly
                 // rather than leaving it pending with an open event stream,
@@ -915,7 +908,7 @@ async fn answer_permission(
                     ),
                 );
                 if failed {
-                    retire_unanswered_session(&inner).await;
+                    retire_unanswered_session(&inner, frame_turn).await;
                 }
             }
         }
@@ -943,10 +936,11 @@ async fn answer_permission(
             "opencode-v2: approval broker unavailable — permission request {request} in session {} left unanswered (unverified, fail-closed)",
             inner.session_id
         );
-        chaos_log::log(
+        chaos_log::log_with(
             chaos_log::Level::Error,
             "adapter.opencode_v2",
-            reason.clone(),
+            "approval request left unanswered: approval broker unavailable",
+            session_log_context(&inner, turn),
         );
         inner.events.emit(AgentEvent::Activity {
             label: Arc::from(reason),
@@ -1174,7 +1168,7 @@ fn fail_turn(inner: &SessionInner, turn: Option<BatchId>, error: &AgentError) ->
 /// fails its pending approvals closed, asks the server to interrupt the stuck
 /// execution (which cancels the pending form or permission), and stops a
 /// server it started.
-async fn retire_unanswered_session(inner: &SessionInner) {
+async fn retire_unanswered_session(inner: &SessionInner, turn: Option<BatchId>) {
     inner
         .retired
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1199,13 +1193,11 @@ async fn retire_unanswered_session(inner: &SessionInner) {
         chaos_log::log_with(
             chaos_log::Level::Warn,
             "adapter.opencode_v2",
-            format!(
-                "opencode-v2: could not interrupt session {} after an unanswered question: {}",
-                inner.session_id, error.message
+            format_args!(
+                "session interrupt failed after unanswered question kind={:?}",
+                error.kind
             ),
-            chaos_log::Context::new()
-                .agent(inner.agent)
-                .channel(inner.channel),
+            session_log_context(inner, turn),
         );
     }
     // A server we started serves only this session.
@@ -1555,6 +1547,19 @@ impl EventMapper {
             "session.text.ended" => {
                 if let Some(text) = data.get("text").and_then(|t| t.as_str()) {
                     self.text = text.to_owned();
+                }
+            }
+            "session.tool.called" => {
+                if let Some(turn) = self.turn {
+                    use crate::adapter::ToolActivity;
+                    let kind = match data.get("tool").and_then(|v| v.as_str()) {
+                        Some("read") => ToolActivity::Read,
+                        Some("edit" | "write" | "apply_patch") => ToolActivity::Edit,
+                        Some("grep" | "glob" | "websearch") => ToolActivity::Search,
+                        Some("bash") => ToolActivity::Execute,
+                        _ => ToolActivity::Other,
+                    };
+                    out.push(AgentEvent::ToolActivity { turn, kind });
                 }
             }
             "session.execution.succeeded" => {

@@ -179,6 +179,7 @@ async fn v2_broker_answer(
     req: &v2::RequestPermissionRequest,
     agent: MemberId,
     channel: ChannelId,
+    turn: Option<BatchId>,
     broker: Arc<dyn ApprovalBroker>,
 ) -> v2::RequestPermissionResponse {
     let now = now_ms();
@@ -190,7 +191,7 @@ async fn v2_broker_answer(
         session_id: req.session_id.0.clone(),
         agent,
         channel,
-        turn: None,
+        turn,
         operation: ApprovalOperation {
             action: Arc::from("acp_permission"),
             tool_name: None,
@@ -325,13 +326,14 @@ async fn answer(
     req: &v2::RequestPermissionRequest,
     agent: MemberId,
     channel: ChannelId,
+    turn: Option<BatchId>,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
 ) -> v2::RequestPermissionResponse {
     if v2_is_read(req) {
         return select_allow_v2(req);
     }
     match approval_broker {
-        Some(broker) => v2_broker_answer(req, agent, channel, broker).await,
+        Some(broker) => v2_broker_answer(req, agent, channel, turn, broker).await,
         None => v2_cancelled(),
     }
 }
@@ -482,6 +484,25 @@ async fn run(
                         v2::SessionUpdate::ToolCallUpdate(call) if t.turn.is_some() => {
                             if t.calls.insert(call.tool_call_id.to_string()) {
                                 t.messages.clear();
+                                if let Some(turn) = t.turn {
+                                    use crate::adapter::ToolActivity;
+                                    let kind = match &call.kind {
+                                        MaybeUndefined::Value(v2::ToolKind::Read) => {
+                                            ToolActivity::Read
+                                        }
+                                        MaybeUndefined::Value(v2::ToolKind::Edit) => {
+                                            ToolActivity::Edit
+                                        }
+                                        MaybeUndefined::Value(v2::ToolKind::Search) => {
+                                            ToolActivity::Search
+                                        }
+                                        MaybeUndefined::Value(v2::ToolKind::Execute) => {
+                                            ToolActivity::Execute
+                                        }
+                                        _ => ToolActivity::Other,
+                                    };
+                                    out.push(AgentEvent::ToolActivity { turn, kind });
+                                }
                                 if let MaybeUndefined::Value(title) = &call.title {
                                     out.push(AgentEvent::Activity {
                                         label: Arc::from(title.as_str()),
@@ -545,10 +566,13 @@ async fn run(
         .on_receive_request(
             {
                 let approval_broker = approval_broker.clone();
+                let t_perm = tracker.clone();
                 async move |r: v2::RequestPermissionRequest,
                             responder,
                             _cx: V2ConnectionTo<Agent>| {
-                    responder.respond(answer(&r, agent, channel, approval_broker.clone()).await)
+                    let turn = t_perm.lock().expect("lock").turn;
+                    responder
+                        .respond(answer(&r, agent, channel, turn, approval_broker.clone()).await)
                 }
             },
             acp::on_receive_request!(),
