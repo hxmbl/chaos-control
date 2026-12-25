@@ -188,8 +188,8 @@ impl Workspace {
                 }
             }
         });
-        // Open a pane when the store requests one (STRM-950 identity
-        // question surfacing, STRM-952 delete confirm).
+        // STRM-952: open a pane when the store requests one (e.g. delete
+        // confirm). The store emits StoreEvent::PaneRequested(content).
         let pane_requested_events = cx.subscribe_in(&store, window, {
             let pane = pane.clone();
             move |_, _store, event, window, cx| {

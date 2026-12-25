@@ -1364,6 +1364,48 @@ impl Store {
         }
         Ok(gone)
     }
+
+    /// Deletes a project and all its data (STRM-952). Unlike
+    /// `forget_empty_project`, this does NOT require the project to be empty
+    /// or to have no root_path — it removes everything: core rows, the
+    /// `Projects/<id>/` DB directory, and in-memory indexes. The folder on
+    /// disk (`root_path`) and `.chaos/project.toml` are never touched.
+    ///
+    /// Fails if this is the last remaining project (last-project guard).
+    /// Returns `Ok(Some(channels))` when deleted, `Ok(None)` when the
+    /// project does not exist or the guard trips.
+    pub fn delete_project(&mut self, id: &ProjectId) -> Result<Option<Vec<ChannelId>>> {
+        // Last-project guard: never delete the final project.
+        let count: i64 = self
+            .core
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
+        if count <= 1 {
+            return Ok(None);
+        }
+        // Ensure the project exists.
+        if self.project(id)?.is_none() {
+            return Ok(None);
+        }
+        // Collect channel ids before deleting so the engine can clean up
+        // runtime state.
+        let channels: Vec<ChannelId> = self
+            .channels_in_project(id)?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        // Delete core rows (all tables that reference the project).
+        delete_project_core(&self.core, id)?;
+        // Remove in-memory indexes.
+        self.projects.remove(id);
+        self.channel_project.retain(|_, p| p != id);
+        self.message_project.retain(|_, (p, _)| p != id);
+        self.batch_project.retain(|_, p| p != id);
+        // Remove the on-disk Projects/<id>/ directory.
+        let dir = self.project_dir(id);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(Some(channels))
+    }
+
     pub fn rename_project(&mut self, id: &ProjectId, name: &str) -> Result<bool> {
         rename_project_row(&self.core, id, name)
     }
@@ -3659,6 +3701,49 @@ fn forget_empty_project_core(
     )?;
     core.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
     Ok(Some(_channels.to_vec()))
+}
+
+/// Deletes all core rows for a project (STRM-952). Unlike
+/// `forget_empty_project_core`, this has no `root_path IS NULL` or
+/// `unclaimed_import` guard and no message check — it deletes everything.
+/// The caller is responsible for the last-project guard and for removing
+/// the on-disk `Projects/<id>/` directory.
+fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
+    // Messages and everything hanging off them (mentions, reactions,
+    // triggers, obligations) live in the project's own DB which is removed
+    // separately. Here we clean the core catalog tables.
+    for table in ["sessions", "cursors", "batches", "memberships"] {
+        core.execute(
+            &format!(
+                "DELETE FROM {table} WHERE channel_id IN
+                 (SELECT id FROM channels WHERE project_id = ?1)"
+            ),
+            [project.as_str()],
+        )?;
+    }
+    core.execute(
+        "DELETE FROM channels WHERE project_id = ?1",
+        [project.as_str()],
+    )?;
+    for table in [
+        "project_members",
+        "project_settings",
+        "roster",
+        "roster_seeded",
+        "chat_members",
+    ] {
+        core.execute(
+            &format!("DELETE FROM {table} WHERE project_id = ?1"),
+            [project.as_str()],
+        )?;
+    }
+    // Clean up orphaned chats (chats with no members).
+    core.execute(
+        "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = chats.id)",
+        [],
+    )?;
+    core.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
+    Ok(())
 }
 
 fn ensure_channel_db(

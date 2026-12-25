@@ -378,6 +378,15 @@ impl PaneHost {
                     .update(cx, |store, cx| store.answer_identity(&kind, cx));
                 self.close(window, cx);
             }
+            (PaneActionKind::ConfirmDelete, Some(PaneContent::ProjectDelete(q))) => {
+                self.store.update(cx, |store, cx| {
+                    store.confirm_delete_project(&q.project_id, cx)
+                });
+                self.close(window, cx);
+            }
+            (PaneActionKind::CancelDelete, Some(PaneContent::ProjectDelete(_))) => {
+                self.close(window, cx);
+            }
             (PaneActionKind::ApprovalChoice(choice), Some(PaneContent::Approval(request))) => {
                 self.store.update(cx, |store, cx| {
                     store.answer_approval(&request.id, Some(choice), cx)
@@ -519,6 +528,7 @@ impl PaneHost {
             // Search draws its own pane (see `Search::render_pane`).
             PaneContent::Search { .. } => pane,
             PaneContent::ProjectIdentity(q) => pane.children(paragraphs(&identity_text(q))),
+            PaneContent::ProjectDelete(q) => pane.children(paragraphs(&delete_text(q))),
             PaneContent::Approval(q) => pane.children(paragraphs(&approval_text(q))),
             PaneContent::Diff { text, .. } => pane.children(diff_lines(text, cx.theme())),
         };
@@ -1059,6 +1069,23 @@ fn identity_text(q: &model::ProjectQuestion) -> String {
              in one folder only. Start fresh keeps this new project and stops asking here.",
             q.proposed
         ),
+    }
+}
+
+fn delete_text(q: &model::ProjectDeleteQuestion) -> String {
+    if q.is_last {
+        format!(
+            "\"{}\" is the last project. Chaos Control keeps at least one project, so it \
+             can't be deleted. Create another project first, then delete this one.",
+            q.name
+        )
+    } else {
+        format!(
+            "Delete \"{}\"? This removes its chat history and agent roster from Chaos Control. \
+             Your files on disk are not touched — the folder and its .chaos/project.toml stay \
+             exactly as they are. You can reopen the folder later to start a fresh project.",
+            q.name
+        )
     }
 }
 

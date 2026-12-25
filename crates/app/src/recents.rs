@@ -123,6 +123,17 @@ impl RecentsFile {
         }
     }
 
+    /// Removes a project entry entirely (STRM-952 delete). Clears
+    /// `last_active_project_id`/`last_active_channel` if they point at the
+    /// removed project, so relaunch falls back to the catalog.
+    pub fn remove(&mut self, id: &str) {
+        self.projects.retain(|p| p.id != id);
+        if self.last_active_project_id.as_deref() == Some(id) {
+            self.last_active_project_id = None;
+            self.last_active_channel = None;
+        }
+    }
+
     pub fn last_active(&self) -> Option<&RecentProject> {
         let id = self.last_active_project_id.as_deref()?;
         self.projects.iter().find(|p| p.id == id)

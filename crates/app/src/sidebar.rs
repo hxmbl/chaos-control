@@ -44,6 +44,8 @@ pub struct Sidebar {
     store: Entity<ChatStore>,
     pane: Entity<PaneHost>,
     directory_picker: Entity<DirectoryPicker>,
+    /// The chat/project row under the pointer (shows its delete button).
+    hovered_row: Option<usize>,
 }
 
 impl Sidebar {
@@ -58,6 +60,7 @@ impl Sidebar {
             store,
             pane,
             directory_picker,
+            hovered_row: None,
         }
     }
 
@@ -97,6 +100,35 @@ impl Sidebar {
             )
     }
 
+    /// Hover-revealed delete button on a project row (STRM-952): opens the
+    /// delete confirm pane for the row's project. The click stops
+    /// propagation so the row's open-chat action doesn't fire.
+    fn delete_project_button(
+        project_id: Arc<str>,
+        row: usize,
+        tooltip: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = *cx.theme();
+        div()
+            .id(("delete-project", row))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(size::CHIP)
+            .rounded(radius::SM)
+            .hover(|s| s.bg(t.selected))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.store.update(cx, |store, cx| {
+                    store.request_delete_project(&project_id, cx);
+                });
+            }))
+            .child(icon(IconName::Trash, icons::SM, t.ink_soft))
+    }
+
     /// One chat: its project badge, the channel name and the project it lives
     /// in. Unread is a dot on the right, never colour text (colour means
     /// status). A dashed circle marks a chat with an agent working right now
@@ -114,6 +146,15 @@ impl Sidebar {
         let channel = chat.channel;
         let project_id = project.id.clone();
         let key = row_key(&project.id, Some(channel));
+        let hovered = self.hovered_row == Some(key);
+        let delete_button = hovered.then(|| {
+            Self::delete_project_button(
+                project.id.clone(),
+                key,
+                SharedString::from(format!("Delete project {}", project.name)),
+                cx,
+            )
+        });
         let mark = project.mark.clone();
         let name = SharedString::from(chat.name.clone());
         let project_name = SharedString::from(project.name.clone());
@@ -146,6 +187,13 @@ impl Sidebar {
                 .pr(space::X2)
                 .when(selected, |p| p.bg(t.selected).font_weight(text::MEDIUM))
                 .tooltip(Tooltip::text(tooltip))
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let now = if *over { Some(key) } else { None };
+                    if *over || this.hovered_row == Some(key) {
+                        this.hovered_row = now;
+                        cx.notify();
+                    }
+                }))
                 .when(can_open, |p| {
                     p.on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |store, cx| {
@@ -198,7 +246,8 @@ impl Sidebar {
                                 t.accent
                             }),
                     )
-                }),
+                })
+                .children(delete_button),
         )
     }
 
@@ -213,6 +262,15 @@ impl Sidebar {
         let t = *cx.theme();
         let project_id = project.id.clone();
         let key = row_key(&project.id, None);
+        let hovered = self.hovered_row == Some(key);
+        let delete_button = hovered.then(|| {
+            Self::delete_project_button(
+                project.id.clone(),
+                key,
+                SharedString::from(format!("Delete project {}", project.name)),
+                cx,
+            )
+        });
         let mark = project.mark.clone();
         let project_name = SharedString::from(project.name.clone());
         let tooltip = if can_open {
@@ -229,6 +287,13 @@ impl Sidebar {
                 .gap(space::X2)
                 .px(space::X3)
                 .tooltip(Tooltip::text(tooltip))
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let now = if *over { Some(key) } else { None };
+                    if *over || this.hovered_row == Some(key) {
+                        this.hovered_row = now;
+                        cx.notify();
+                    }
+                }))
                 .when(can_open, |p| {
                     p.on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |store, cx| {
@@ -246,6 +311,7 @@ impl Sidebar {
                         .text_color(t.muted)
                         .child(truncated(project_name)),
                 )
+                .children(delete_button)
                 .child(icon(IconName::CaretRight, icons::SM, t.muted)),
         )
     }
