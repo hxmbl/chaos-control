@@ -166,6 +166,9 @@ pub enum PaneContent {
     /// Confirm deletion of a project (STRM-952). Only its chat DBs and core
     /// rows are removed — never the folder on disk.
     ProjectDelete(ProjectDeleteQuestion),
+    /// Confirm archiving of a project (STRM-951). It hides from project
+    /// lists; its full history stays in the DB and it can be unarchived.
+    ProjectArchive(ProjectArchiveQuestion),
     /// An agent is waiting for a provider permission decision.
     Approval(ApprovalQuestion),
     /// The working-tree changes in the open project, as a unified diff.
@@ -214,6 +217,15 @@ pub struct ProjectDeleteQuestion {
     pub is_last: bool,
 }
 
+/// What the project-archive confirm pane asks (STRM-951).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectArchiveQuestion {
+    /// The project's display name.
+    pub name: Arc<str>,
+    /// The project id, for the core archive call.
+    pub project_id: Arc<str>,
+}
+
 /// Which identity question it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectQuestionKind {
@@ -257,6 +269,10 @@ pub enum PaneActionKind {
     ConfirmDelete,
     /// Project delete: cancel deletion.
     CancelDelete,
+    /// Project archive: confirm archiving (STRM-951).
+    ConfirmArchive,
+    /// Project archive: cancel archiving.
+    CancelArchive,
     /// Resolve a provider permission with the supplied provider decision.
     ApprovalChoice(Arc<str>),
     /// Cancel a pending provider permission without replying to the provider.
@@ -308,6 +324,7 @@ impl PaneContent {
                 ProjectQuestionKind::Imported => "Earlier history found",
             }),
             PaneContent::ProjectDelete(q) => Arc::from(format!("Delete \"{}\"?", q.name)),
+            PaneContent::ProjectArchive(q) => Arc::from(format!("Archive \"{}\"?", q.name)),
             PaneContent::Approval(_) => Arc::from("Agent permission request"),
             PaneContent::Diff { title, .. } => title.clone(),
         }
@@ -360,6 +377,10 @@ impl PaneContent {
                     ]
                 }
             }
+            PaneContent::ProjectArchive(_) => vec![
+                PaneAction::new(ConfirmArchive, "Archive project"),
+                PaneAction::new(CancelArchive, "Cancel"),
+            ],
             PaneContent::Approval(q) => q
                 .choices
                 .iter()

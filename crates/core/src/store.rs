@@ -1406,6 +1406,21 @@ impl Store {
         Ok(Some(channels))
     }
 
+    /// Archives a project (STRM-951): hides it from project lists while its
+    /// full history stays in the DB. The project's DB stays open and its
+    /// channels/agents are untouched — archive is a listing state, not a
+    /// teardown. No-op when unknown or already archived; returns whether a
+    /// row changed.
+    pub fn archive_project(&self, id: &ProjectId, now: Millis) -> Result<bool> {
+        archive_project_row(&self.core, id, now)
+    }
+
+    /// Restores an archived project (STRM-951): clears `archived_at` so it
+    /// shows in lists again. Returns whether a row changed.
+    pub fn unarchive_project(&self, id: &ProjectId) -> Result<bool> {
+        unarchive_project_row(&self.core, id)
+    }
+
     pub fn rename_project(&mut self, id: &ProjectId, name: &str) -> Result<bool> {
         rename_project_row(&self.core, id, name)
     }
@@ -2862,6 +2877,11 @@ CREATE TABLE chat_member_lifecycle (
 -- broadcasts; an explicit ping and a user-forced sleep outrank it.
 ALTER TABLE model_members ADD COLUMN wake_normal_messages INTEGER NOT NULL DEFAULT 1;
 "#,
+    // Project archive (STRM-951). `archived_at` NULL = active; a timestamp
+    // hides the project from lists while its full history stays in the DB.
+    r#"
+ALTER TABLE projects ADD COLUMN archived_at INTEGER;
+"#,
 ];
 
 const WORKSPACE_MIGRATIONS: &[&str] = &[
@@ -4255,7 +4275,7 @@ fn record_session_db(
 
 // ---------- projects ----------
 
-const PROJECT_COLS: &str = "id, name, root_path, created_at";
+const PROJECT_COLS: &str = "id, name, root_path, created_at, archived_at";
 
 fn project_from_row(r: &Row<'_>) -> Result<Project> {
     let id: String = r.get(0)?;
@@ -4270,6 +4290,7 @@ fn project_from_row(r: &Row<'_>) -> Result<Project> {
         name: Arc::from(r.get::<_, String>(1)?),
         root_path: r.get::<_, Option<String>>(2)?.map(Arc::from),
         created_at: r.get::<_, i64>(3)? as Millis,
+        archived_at: r.get::<_, Option<i64>>(4)?.map(|v| v as Millis),
     })
 }
 
@@ -4326,6 +4347,27 @@ pub fn project_row(c: &Connection, id: &ProjectId) -> Result<Option<Project>> {
 /// The project last opened from `root`, if any.
 pub fn project_by_root(c: &Connection, root: &str) -> Result<Option<Project>> {
     project_by_root_row(c, root)
+}
+
+/// Archives a project (STRM-951): sets `archived_at`, hiding it from project
+/// lists while its full history stays in the DB. No-op when the project is
+/// unknown or already archived. Returns whether a row changed.
+pub fn archive_project_row(c: &Connection, id: &ProjectId, now: Millis) -> Result<bool> {
+    let changed = c.execute(
+        "UPDATE projects SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
+        params![id.as_str(), now as i64],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Restores an archived project (STRM-951): clears `archived_at` so it shows
+/// in lists again. Returns whether a row changed (i.e. it was archived).
+pub fn unarchive_project_row(c: &Connection, id: &ProjectId) -> Result<bool> {
+    let changed = c.execute(
+        "UPDATE projects SET archived_at = NULL WHERE id = ?1 AND archived_at IS NOT NULL",
+        params![id.as_str()],
+    )?;
+    Ok(changed > 0)
 }
 
 pub fn project_by_root_row(c: &Connection, root: &str) -> Result<Option<Project>> {
@@ -6685,6 +6727,38 @@ mod tests {
             assert_eq!(project_by_root(c, "/src/x")?.unwrap().id, pid(P2));
             assert_eq!(project(c, &pid(P1))?.unwrap().root_path, None);
             assert_eq!(projects(c)?.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn archiving_hides_a_project_and_unarchiving_restores_it() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.tx::<_, rusqlite::Error>(|c| {
+            ensure_project(c, &pid(P1), "Old", Some("/src/x"), 0)?;
+            ensure_project(c, &pid(P2), "New", Some("/src/y"), 1)?;
+            // Active projects carry no archive mark.
+            assert!(projects(c)?.iter().all(|p| p.archived_at.is_none()));
+
+            // Archive P1: the row and its history stay, with the mark set.
+            assert!(archive_project_row(c, &pid(P1), 100)?);
+            assert_eq!(project(c, &pid(P1))?.unwrap().archived_at, Some(100));
+            assert_eq!(projects(c)?.len(), 2);
+
+            // Archiving again is a no-op and keeps the first timestamp.
+            assert!(!archive_project_row(c, &pid(P1), 200)?);
+            assert_eq!(project(c, &pid(P1))?.unwrap().archived_at, Some(100));
+
+            // An unknown project changes nothing.
+            let unknown = pid("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a60");
+            assert!(!archive_project_row(c, &unknown, 300)?);
+
+            // Unarchive restores the project to active.
+            assert!(unarchive_project_row(c, &pid(P1))?);
+            assert!(project(c, &pid(P1))?.unwrap().archived_at.is_none());
+            // Unarchiving an active project is a no-op.
+            assert!(!unarchive_project_row(c, &pid(P1))?);
             Ok(())
         })
         .unwrap();

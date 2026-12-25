@@ -305,6 +305,8 @@ pub struct ChatStore {
     human_former_names: Vec<Arc<str>>,
     /// Every project with its chats, for the cross-project sidebar (STRM-737).
     chat_catalog: Vec<model::ChatProject>,
+    /// Archived projects (STRM-951), shown in the sidebar's Archived section.
+    archived_catalog: Vec<model::ChatProject>,
     /// Increments per catalogue request, so a slow answer cannot overwrite a
     /// newer one after a project switch.
     chat_catalog_seq: u64,
@@ -834,6 +836,7 @@ impl ChatStore {
             baselines: HashMap::new(),
             human_former_names: Vec::new(),
             chat_catalog: Vec::new(),
+            archived_catalog: Vec::new(),
             chat_catalog_seq: 0,
         }
     }
@@ -1039,6 +1042,11 @@ impl ChatStore {
         &self.chat_catalog
     }
 
+    /// Archived projects for the sidebar's Archived section (STRM-951).
+    pub fn archived_chats(&self) -> &[model::ChatProject] {
+        &self.archived_catalog
+    }
+
     /// Reloads the cross-project chat list in the background. Cheap to call:
     /// it only schedules core work and returns; a newer request wins over an
     /// older answer (STRM-737).
@@ -1105,6 +1113,7 @@ impl ChatStore {
             .map(|(p, c)| (p.id.to_string(), (p, c)))
             .collect();
         let mut sources: Vec<chats::CatalogSource> = Vec::new();
+        let mut archived_sources: Vec<chats::CatalogSource> = Vec::new();
         // Build a source per project, but prefer chat entities (v1 1:1).
         let mut project_chats: HashMap<String, Vec<chats::CatalogChat>> = HashMap::new();
         for chat in chats {
@@ -1132,7 +1141,7 @@ impl ChatStore {
                 .iter()
                 .find(|recent| recent.id == pid)
                 .map_or(0, |recent| recent.last_opened);
-            sources.push(chats::CatalogSource {
+            let source = chats::CatalogSource {
                 id: Arc::from(pid),
                 name: project.name.clone(),
                 path: project
@@ -1143,9 +1152,17 @@ impl ChatStore {
                     .remove(project.id.as_str())
                     .unwrap_or_default(),
                 last_opened,
-            });
+            };
+            // Archived projects (STRM-951) leave the main catalog and are
+            // shown in the sidebar's Archived section instead.
+            if project.archived_at.is_some() {
+                archived_sources.push(source);
+            } else {
+                sources.push(source);
+            }
         }
         self.chat_catalog = chats::build(current.as_deref(), sources, &unread, &unread_mentions);
+        self.archived_catalog = chats::build(None, archived_sources, &unread, &unread_mentions);
         cx.emit(StoreEvent::Chats);
         cx.notify();
     }
@@ -4005,6 +4022,108 @@ impl ChatStore {
         .detach();
     }
 
+    /// Surfaces the project-archive confirm pane (STRM-951). Called when the
+    /// user triggers an archive from the UI (sidebar project rows). On
+    /// confirm, calls `core.archive_project` and cleans up recents.
+    pub fn request_archive_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref() else {
+            return;
+        };
+        let Some(open) = attached.link.open.as_ref() else {
+            return;
+        };
+        // Find the project in the catalog.
+        let Some(project) = open.all.iter().find(|p| p.id.as_str() == project_id) else {
+            return;
+        };
+        let question = model::ProjectArchiveQuestion {
+            name: project.name.clone(),
+            project_id: Arc::from(project_id),
+        };
+        let pane = PaneContent::ProjectArchive(question);
+        cx.emit(StoreEvent::PaneRequested(pane));
+        cx.notify();
+    }
+
+    /// Confirms archiving of a project (STRM-951). Calls core.archive_project,
+    /// cleans up recents (an archived project is hidden, so it must not be
+    /// the one restored on next launch), and if the archived project was
+    /// open, transitions to the no-project state. The DB and its history
+    /// stay; the project returns via the Archived section or by reopening
+    /// its folder.
+    pub fn confirm_archive_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref() else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        let Some(project_id_owned) = ct::ProjectId::parse(project_id) else {
+            return;
+        };
+        let was_open = attached
+            .link
+            .open
+            .as_ref()
+            .is_some_and(|o| o.project.id.as_str() == project_id);
+        let data = agents::data_dir();
+        let project_id_owned_str: String = project_id.to_string();
+
+        cx.spawn(async move |this, cx| {
+            let result = core.archive_project(project_id_owned).await;
+            this.update(cx, |store, cx| {
+                if let Ok(true) = result {
+                    let mut rec = recents::load(&data);
+                    rec.remove(&project_id_owned_str);
+                    let _ = recents::save(&data, &rec);
+
+                    if was_open {
+                        // The archived project was open: re-attach as
+                        // no-project so the catalog is shown.
+                        if let Some(mut attached) = store.core.take() {
+                            attached.link.open = None;
+                            attached.link.confirm = None;
+                            attached.link.human = None;
+                            attached.link.agents = Vec::new();
+                            attached.link.dormant = Vec::new();
+                            store.attach_core(attached.link, cx);
+                        }
+                    }
+                    store.refresh_chats(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Unarchives a project (STRM-951): restores it to the project lists.
+    /// Called from the Archived section of the sidebar; no confirm needed.
+    pub fn unarchive_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let Some(link) = self
+            .core
+            .as_ref()
+            .map(|a| &a.link)
+            .or(self.no_project_core.as_ref())
+        else {
+            return;
+        };
+        let core = link.core.clone();
+        let Some(project_id_owned) = ct::ProjectId::parse(project_id) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = core.unarchive_project(project_id_owned).await;
+            this.update(cx, |store, cx| {
+                if let Ok(true) = result {
+                    store.refresh_chats(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Opens another project in this folder, then deletes `forget` (the
     /// project that was open) if the switch left it empty and folderless.
     fn switch_to(&mut self, how: Switch, forget: Option<String>, cx: &mut Context<Self>) {
@@ -4035,8 +4154,15 @@ impl ChatStore {
                         agents::forget_placeholder(&core, &id).await;
                     }
                     // The picker re-reads projects so a forgotten one is gone.
+                    // Archived projects (STRM-951) stay out of the picker.
                     let open = match core.projects().await {
-                        Ok(all) => OpenProject { all, ..open },
+                        Ok(all) => OpenProject {
+                            all: all
+                                .into_iter()
+                                .filter(|p| p.archived_at.is_none())
+                                .collect(),
+                            ..open
+                        },
                         Err(_) => open,
                     };
                     match this.update(cx, |store, cx| {
@@ -6790,6 +6916,7 @@ mod apply_core_event_tests {
                 name: Arc::from("B"),
                 root_path: None,
                 created_at: 0,
+                archived_at: None,
             },
             main: channel(4, "main"),
             channels: vec![channel(4, "main"), channel(5, "design")],
@@ -7163,6 +7290,7 @@ mod apply_core_event_tests {
                 name: Arc::from("A"),
                 root_path: None,
                 created_at: 0,
+                archived_at: None,
             },
             main: main.clone(),
             channels: vec![main],

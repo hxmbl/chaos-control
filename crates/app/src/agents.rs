@@ -818,7 +818,13 @@ pub(crate) async fn open_folder(
     String,
 > {
     let plan = plan_for(core, folder).await?;
-    let project = apply_plan(core, folder, &plan.open, plan.write_file).await?;
+    let mut project = apply_plan(core, folder, &plan.open, plan.write_file).await?;
+    // Opening a folder revives an archived project (STRM-951): it leaves the
+    // Archived section and shows in the project lists again.
+    if project.archived_at.is_some() {
+        core.unarchive_project(project.id.clone()).await?;
+        project.archived_at = None;
+    }
     let main = core.channel(&project.id, "main").await?.id;
     let human = core
         .human(&human_config.handle, &human_config.name, main)
@@ -1079,7 +1085,14 @@ pub(crate) fn start_with_in(
                             ),
                         );
                     }
-                    let known = core.projects().await.unwrap_or_default();
+                    // Archived projects (STRM-951) stay out of the picker.
+                    let known = core
+                        .projects()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| p.archived_at.is_none())
+                        .collect();
                     Ok::<_, String>((core, events, open, known, confirm, human, agents, dormant))
                 }
                 Err(e) => {
@@ -1088,7 +1101,14 @@ pub(crate) fn start_with_in(
                         "startup",
                         format!("could not open launch folder: {e}"),
                     );
-                    let known = core.projects().await.unwrap_or_default();
+                    // Archived projects (STRM-951) stay out of the picker.
+                    let known = core
+                        .projects()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| p.archived_at.is_none())
+                        .collect();
                     let roster: Vec<MemberConfig> = file_members.map(dedupe).unwrap_or_default();
                     let (_specs, dormant) = split_installed(&harnesses, &roster);
                     Ok((core, events, None, known, None, None, Vec::new(), dormant))
@@ -1248,7 +1268,13 @@ async fn apply_plan(
 async fn describe(core: &Core, project: Project) -> Result<OpenProject, String> {
     let main = core.channel(&project.id, "main").await?;
     let channels = core.channels(&project.id).await?;
-    let all = core.projects().await?;
+    // Archived projects (STRM-951) stay out of the picker list.
+    let all = core
+        .projects()
+        .await?
+        .into_iter()
+        .filter(|p| p.archived_at.is_none())
+        .collect();
     Ok(OpenProject {
         project,
         main,

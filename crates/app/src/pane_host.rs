@@ -387,6 +387,15 @@ impl PaneHost {
             (PaneActionKind::CancelDelete, Some(PaneContent::ProjectDelete(_))) => {
                 self.close(window, cx);
             }
+            (PaneActionKind::ConfirmArchive, Some(PaneContent::ProjectArchive(q))) => {
+                self.store.update(cx, |store, cx| {
+                    store.confirm_archive_project(&q.project_id, cx)
+                });
+                self.close(window, cx);
+            }
+            (PaneActionKind::CancelArchive, Some(PaneContent::ProjectArchive(_))) => {
+                self.close(window, cx);
+            }
             (PaneActionKind::ApprovalChoice(choice), Some(PaneContent::Approval(request))) => {
                 self.store.update(cx, |store, cx| {
                     store.answer_approval(&request.id, Some(choice), cx)
@@ -529,6 +538,7 @@ impl PaneHost {
             PaneContent::Search { .. } => pane,
             PaneContent::ProjectIdentity(q) => pane.children(paragraphs(&identity_text(q))),
             PaneContent::ProjectDelete(q) => pane.children(paragraphs(&delete_text(q))),
+            PaneContent::ProjectArchive(q) => pane.children(paragraphs(&archive_text(q))),
             PaneContent::Approval(q) => pane.children(paragraphs(&approval_text(q))),
             PaneContent::Diff { text, .. } => pane.children(diff_lines(text, cx.theme())),
         };
@@ -1070,6 +1080,16 @@ fn identity_text(q: &model::ProjectQuestion) -> String {
             q.proposed
         ),
     }
+}
+
+fn archive_text(q: &model::ProjectArchiveQuestion) -> String {
+    format!(
+        "Archive \"{}\"? It disappears from the project list, but its chat \
+         history and agent roster stay in the database. You can unarchive it \
+         anytime from the Archived section of the sidebar. Your files on disk \
+         are not touched.",
+        q.name
+    )
 }
 
 fn delete_text(q: &model::ProjectDeleteQuestion) -> String {

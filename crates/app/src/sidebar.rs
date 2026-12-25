@@ -129,6 +129,35 @@ impl Sidebar {
             .child(icon(IconName::Trash, icons::SM, t.ink_soft))
     }
 
+    /// Hover-revealed archive button on a project row (STRM-951): opens the
+    /// archive confirm pane for the row's project. The click stops
+    /// propagation so the row's open-chat action doesn't fire.
+    fn archive_project_button(
+        project_id: Arc<str>,
+        row: usize,
+        tooltip: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = *cx.theme();
+        div()
+            .id(("archive-project", row))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(size::CHIP)
+            .rounded(radius::SM)
+            .hover(|s| s.bg(t.selected))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.store.update(cx, |store, cx| {
+                    store.request_archive_project(&project_id, cx);
+                });
+            }))
+            .child(icon(IconName::Archive, icons::SM, t.ink_soft))
+    }
+
     /// One chat: its project badge, the channel name and the project it lives
     /// in. Unread is a dot on the right, never colour text (colour means
     /// status). A dashed circle marks a chat with an agent working right now
@@ -147,6 +176,14 @@ impl Sidebar {
         let project_id = project.id.clone();
         let key = row_key(&project.id, Some(channel));
         let hovered = self.hovered_row == Some(key);
+        let archive_button = hovered.then(|| {
+            Self::archive_project_button(
+                project.id.clone(),
+                key,
+                SharedString::from(format!("Archive project {}", project.name)),
+                cx,
+            )
+        });
         let delete_button = hovered.then(|| {
             Self::delete_project_button(
                 project.id.clone(),
@@ -247,7 +284,65 @@ impl Sidebar {
                             }),
                     )
                 })
+                .children(archive_button)
                 .children(delete_button),
+        )
+    }
+
+    /// One archived project row (STRM-951): the project badge and name plus
+    /// an unarchive button that restores it to the project lists. Archived
+    /// rows are not openable — only restorable.
+    fn render_archived_project(
+        &self,
+        project: &ChatProject,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = *cx.theme();
+        let project_id = project.id.clone();
+        let key = row_key(&project.id, None);
+        let mark = project.mark.clone();
+        let project_name = SharedString::from(project.name.clone());
+        div().h(px(CHAT_ROW)).pb(space::X1).child(
+            pill(("archived-project", key), cx)
+                .h(size::ROW_LG)
+                .gap(space::X2)
+                .px(space::X3)
+                .tooltip(Tooltip::text(SharedString::from(format!(
+                    "{} (archived)",
+                    project.name
+                ))))
+                .child(Self::project_badge(mark, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .ellipsis()
+                        .type_style(text::SMALL)
+                        .text_color(t.muted)
+                        .child(truncated(project_name)),
+                )
+                .child(
+                    div()
+                        .id(("unarchive-project", key))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(size::CHIP)
+                        .rounded(radius::SM)
+                        .hover(|s| s.bg(t.selected))
+                        .tooltip(Tooltip::text(SharedString::from(format!(
+                            "Unarchive project {}",
+                            project.name
+                        ))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.store.update(cx, |store, cx| {
+                                store.unarchive_project(&project_id, cx);
+                            });
+                        }))
+                        .child(icon(IconName::ArrowClockwise, icons::SM, t.ink_soft)),
+                ),
         )
     }
 
@@ -263,6 +358,14 @@ impl Sidebar {
         let project_id = project.id.clone();
         let key = row_key(&project.id, None);
         let hovered = self.hovered_row == Some(key);
+        let archive_button = hovered.then(|| {
+            Self::archive_project_button(
+                project.id.clone(),
+                key,
+                SharedString::from(format!("Archive project {}", project.name)),
+                cx,
+            )
+        });
         let delete_button = hovered.then(|| {
             Self::delete_project_button(
                 project.id.clone(),
@@ -311,6 +414,7 @@ impl Sidebar {
                         .text_color(t.muted)
                         .child(truncated(project_name)),
                 )
+                .children(archive_button)
                 .children(delete_button)
                 .child(icon(IconName::CaretRight, icons::SM, t.muted)),
         )
@@ -322,10 +426,11 @@ impl Render for Sidebar {
         let t = *cx.theme();
         // Clone the small catalogue so the store borrow ends before the rows
         // borrow `cx` mutably (listeners and tooltips).
-        let (catalog, selected, can_open, has_source, working) = {
+        let (catalog, archived, selected, can_open, has_source, working) = {
             let store = self.store.read(cx);
             (
                 store.chats().to_vec(),
+                store.archived_chats().to_vec(),
                 store.selected(),
                 store.has_core(),
                 store.has_chat_source(),
@@ -410,6 +515,12 @@ impl Render for Sidebar {
                             .into_any_element(),
                     );
                 }
+            }
+        }
+        if !archived.is_empty() {
+            rows.push(Self::section_label("Archived", cx).into_any_element());
+            for project in &archived {
+                rows.push(self.render_archived_project(project, cx).into_any_element());
             }
         }
         if !can_open && !catalog.is_empty() {
