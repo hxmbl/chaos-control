@@ -164,7 +164,7 @@ pub struct MemberConfig {
 }
 
 /// The original shape: one ACP command per agent.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AgentConfig {
     pub handle: String,
     pub name: Option<String>,
@@ -504,6 +504,36 @@ impl CoreLink {
     pub fn harness(&self, id: &str) -> Option<&Harness> {
         self.harnesses.iter().find(|h| h.preset.id == id)
     }
+
+    /// Updates this link with the result of opening a folder mid-session
+    /// (STRM-950 New Chat directory confirm). Keeps the core, runtime,
+    /// harnesses, agents_path, model cache and events receiver as they are;
+    /// replaces the project-scoped fields.
+    pub(crate) fn apply_opened_folder(&mut self, folder: PathBuf, opened: OpenedFolder) {
+        self.folder = folder;
+        self.known_projects = opened.open.all.clone();
+        self.open = Some(opened.open);
+        self.confirm = opened.confirm;
+        self.human = opened.human;
+        self.human_handle = Some(opened.human_handle);
+        self.human_name = opened.human_name;
+        self.human_name_fallback = opened.human_name_fallback;
+        self.agents = opened.agents;
+        self.dormant = opened.dormant;
+    }
+}
+
+/// The result of opening a folder mid-session (STRM-950), bundled so the
+/// caller doesn't pass ten separate values around.
+pub(crate) struct OpenedFolder {
+    pub open: OpenProject,
+    pub confirm: Option<Confirm>,
+    pub human: Option<MemberId>,
+    pub agents: Vec<LinkedAgent>,
+    pub dormant: Vec<DormantMember>,
+    pub human_handle: Arc<str>,
+    pub human_name: Arc<str>,
+    pub human_name_fallback: Arc<str>,
 }
 
 pub fn data_dir() -> PathBuf {

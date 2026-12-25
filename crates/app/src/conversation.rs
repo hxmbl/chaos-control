@@ -210,6 +210,8 @@ impl Conversation {
             | StoreEvent::ApprovalResolved
             | StoreEvent::Chats
             | StoreEvent::AliasNotSaved { .. }
+            | StoreEvent::NewChatFailed { .. }
+            | StoreEvent::PaneRequested(_)
             | StoreEvent::Ping { .. } => {}
         });
         Self {
