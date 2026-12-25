@@ -31,6 +31,7 @@ pub enum IconName {
     SidebarLeft,
     SidebarRight,
     Square,
+    Trash,
     Warning,
     X,
     XCircle,
@@ -51,7 +52,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 41] = [
+    pub const ALL: [IconName; 42] = [
         IconName::AppMark,
         IconName::Archive,
         IconName::ArrowBendUpLeft,
@@ -76,6 +77,7 @@ impl IconName {
         IconName::SidebarLeft,
         IconName::SidebarRight,
         IconName::Square,
+        IconName::Trash,
         IconName::Warning,
         IconName::X,
         IconName::XCircle,
@@ -122,6 +124,7 @@ impl IconName {
             // Phosphor's sidebar-simple, mirrored.
             IconName::SidebarRight => "icons/phosphor/sidebar-simple-right.svg",
             IconName::Square => "icons/phosphor/square.svg",
+            IconName::Trash => "icons/phosphor/trash.svg",
             IconName::Warning => "icons/phosphor/warning.svg",
             IconName::X => "icons/phosphor/x.svg",
             IconName::XCircle => "icons/phosphor/x-circle.svg",

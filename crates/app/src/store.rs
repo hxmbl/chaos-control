@@ -261,8 +261,6 @@ pub enum StoreEvent {
     NewChatFailed { error: Arc<str>, prefill: String },
     /// Request to open a pane with the given content (STRM-952 delete
     /// confirm). The workspace opens the pane host with this content.
-    /// TODO: wired up via request_delete_project once UI trigger exists.
-    #[allow(dead_code)]
     PaneRequested(PaneContent),
 }
 
@@ -3930,10 +3928,9 @@ impl ChatStore {
     }
 
     /// Surfaces the project-delete confirm pane (STRM-952). Called when the
-    /// user triggers a delete from the UI. Shows a confirm dialog; on
-    /// confirm, calls `core.delete_project` and cleans up recents.
-    /// TODO: wire up a UI trigger (delete button in sidebar project rows).
-    #[allow(dead_code)]
+    /// user triggers a delete from the UI (sidebar project rows). Shows a
+    /// confirm dialog; on confirm, calls `core.delete_project` and cleans up
+    /// recents.
     pub fn request_delete_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
         let Some(attached) = self.core.as_ref() else {
             return;
