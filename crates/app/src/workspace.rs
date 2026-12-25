@@ -295,6 +295,21 @@ impl Workspace {
                 toast::show(cx, toast::alias_not_saved(*refused, kept.clone(), handle));
             }
         });
+        // STRM-950: when the New Chat directory confirm fails (open_folder
+        // error or no open project), show a toast and reopen the picker with
+        // the same prefill so the user can try again.
+        let new_chat_failures = cx.subscribe_in(&store, window, |this, _, event, window, cx| {
+            if let StoreEvent::NewChatFailed { error, prefill } = event {
+                toast::show(
+                    cx,
+                    toast::Toast::new(toast::Severity::Error, "Could not create chat")
+                        .body(error.clone()),
+                );
+                this.directory_picker.update(cx, |picker, cx| {
+                    picker.open(prefill, window, cx);
+                });
+            }
+        });
         let picker_events =
             cx.subscribe_in(
                 &model_picker,
@@ -353,6 +368,7 @@ impl Workspace {
                 approval_events,
                 ping_alerts,
                 alias_notices,
+                new_chat_failures,
             ]
             .into_iter()
             .chain(focus_subscriptions)

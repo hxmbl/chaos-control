@@ -238,6 +238,10 @@ pub enum StoreEvent {
         kept: Option<Arc<str>>,
         handle: Arc<str>,
     },
+    /// The New Chat directory confirm failed: `open_folder` errored or
+    /// returned no open project (STRM-950). The workspace reopens the
+    /// directory picker with `prefill` and shows a toast with `error`.
+    NewChatFailed { error: Arc<str>, prefill: String },
 }
 
 /// Someone who has read up to a message (Slack/iMessage-style read marks).
@@ -1279,10 +1283,12 @@ impl ChatStore {
         let agents_path = link.agents_path.clone();
         let data = agents::data_dir();
         let was_attached = self.core.is_some();
+        let prefill = self.new_chat_prefill();
 
         cx.spawn(async move |this, cx| {
-            // Re-read agents.json for the human/members/agents config.
-            let config = std::fs::read_to_string(agents::agents_file())
+            // Re-read agents.json (from the link's path) for the
+            // human/members/agents config.
+            let config = std::fs::read_to_string(agents_path.as_ref())
                 .ok()
                 .and_then(|t| serde_json::from_str::<agents::AgentsConfig>(&t).ok())
                 .unwrap_or_default();
@@ -1309,11 +1315,31 @@ impl ChatStore {
             )
             .await;
 
-            let Ok((open, confirm, human, agents, dormant)) = result else {
-                return;
-            };
-            let Some(open) = open else {
-                return;
+            let (open, confirm, human, agents, dormant) = match result {
+                Ok((Some(open), confirm, human, agents, dormant)) => {
+                    (open, confirm, human, agents, dormant)
+                }
+                Ok((None, _, _, _, _)) => {
+                    let _ = this.update(cx, |_store, cx| {
+                        cx.emit(StoreEvent::NewChatFailed {
+                            error: Arc::from("The folder did not produce an open project."),
+                            prefill: prefill.clone(),
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(e) => {
+                    let error = format!("Could not open the folder: {e}");
+                    let _ = this.update(cx, |_store, cx| {
+                        cx.emit(StoreEvent::NewChatFailed {
+                            error: Arc::from(error),
+                            prefill: prefill.clone(),
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
             };
 
             let human_handle: Arc<str> = Arc::from(human_config.handle.as_str());
