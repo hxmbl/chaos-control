@@ -1236,6 +1236,15 @@ async fn run_worktree_operation(
     .map_err(|e| PostError::Worktree(format!("worktree operation task failed: {e}")))?
 }
 
+/// Whether two paths name the same directory, resolving symlinks when
+/// both exist and comparing them as given otherwise.
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 impl Core {
     /// Starts the runtime on the current tokio runtime. Returns the handle and
     /// the stream of UI events.
@@ -1317,6 +1326,8 @@ impl Core {
             revalidation_sequence: 0,
             revalidation_pending: false,
             revalidation_passes: 0,
+            worktree_operations: worktree_operations.clone(),
+            pending_removals: HashMap::new(),
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -2820,6 +2831,14 @@ struct Actor {
     revalidation_pending: bool,
     /// Revalidation passes run so far (see [`Core::revalidation_passes`]).
     revalidation_passes: u64,
+    /// Serializes worktree git steps with `chat_worktree` calls, shared
+    /// with [`Core`].
+    worktree_operations: Arc<tokio::sync::Mutex<()>>,
+    /// Worktree removals accepted while the checkout was the cwd of a
+    /// session with a turn in flight, keyed by agent x channel with the
+    /// epoch of that session. Each is deleted once that session is gone
+    /// (#189 review).
+    pending_removals: HashMap<(MemberId, ChannelId), (u64, crate::engine::WorktreePlan)>,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2911,10 +2930,147 @@ impl Actor {
             return Ok(None);
         };
         let path = PathBuf::from(worktree.path.as_ref());
-        if crate::worktree::in_root(std::path::Path::new(root.as_ref()), &path) && path.is_dir() {
+        // Resolve symlinks before the prefix check: a recorded checkout
+        // swapped for a symlink to an outside directory must not become
+        // the session cwd (#189 review). Fall back to the default cwd when
+        // either side cannot be resolved.
+        let root = std::path::Path::new(root.as_ref());
+        let worktrees = root.join(".chaos").join("worktrees");
+        let (Ok(real_path), Ok(real_worktrees)) = (path.canonicalize(), worktrees.canonicalize())
+        else {
+            return Ok(None);
+        };
+        if real_path.starts_with(&real_worktrees) && real_path.is_dir() {
             Ok(Some(path))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Whether removing `plan`'s checkout now could pull the working
+    /// directory out from under a turn (#189 review). That is the case
+    /// while a removal of the same checkout is already held, or while the
+    /// agent's session for this channel runs in that checkout and is
+    /// running a turn or still opening (its queued turn starts when the
+    /// open completes, and git runs off the actor). Such a removal is
+    /// checked now and deleted once that session is gone.
+    fn removal_must_wait(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        plan: &crate::engine::WorktreePlan,
+    ) -> Result<bool, PostError> {
+        if plan.action != crate::engine::WorktreeAction::Remove {
+            return Ok(false);
+        }
+        if self
+            .pending_removals
+            .get(&(agent, channel))
+            .is_some_and(|(_, held)| same_dir(&held.path, &plan.path))
+        {
+            return Ok(true);
+        }
+        let busy = match self.slots.get(&(agent, channel)).map(|slot| &slot.state) {
+            None => false,
+            // Its queued turn starts as soon as the open completes, which
+            // can happen while git deletes the checkout.
+            Some(SlotState::Opening { .. }) => true,
+            Some(SlotState::Ready { .. }) => self
+                .engine
+                .store()
+                .in_flight_batch(agent, channel)?
+                .is_some(),
+        };
+        if !busy {
+            return Ok(false);
+        }
+        let Some(cwd) = self.selected_worktree_cwd(agent, channel)? else {
+            return Ok(false);
+        };
+        Ok(same_dir(&cwd, &plan.path))
+    }
+
+    /// Records a removal accepted under [`Self::removal_must_wait`]
+    /// against the session running now. When no session is left (it
+    /// closed while git checked), it runs at the next sweep.
+    fn hold_removal(
+        &mut self,
+        agent: MemberId,
+        channel: ChannelId,
+        plan: crate::engine::WorktreePlan,
+    ) {
+        let epoch = self
+            .slots
+            .get(&(agent, channel))
+            .map(|slot| slot.epoch)
+            .unwrap_or(0);
+        let force = plan.force;
+        // A repeat removal of a held checkout keeps the session it waits on,
+        // but a forced repeat still allows ignored files (#190 review).
+        self.pending_removals
+            .entry((agent, channel))
+            .and_modify(|(_, held)| held.force |= force)
+            .or_insert((epoch, plan));
+    }
+
+    /// Deletes held worktrees whose session has closed or been replaced.
+    /// A checkout the agent selected again in the meantime is kept. The
+    /// git step runs off the actor under the worktree lock and repeats
+    /// every removal check, so work added after the request still refuses.
+    fn run_pending_removals(&mut self) {
+        if self.pending_removals.is_empty() {
+            return;
+        }
+        let ready: Vec<_> = self
+            .pending_removals
+            .iter()
+            .filter(|(key, (epoch, _))| self.slots.get(*key).map(|slot| slot.epoch) != Some(*epoch))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in ready {
+            let Some((_, mut plan)) = self.pending_removals.remove(&key) else {
+                continue;
+            };
+            plan.defer = false;
+            let operations = self.worktree_operations.clone();
+            let tx = self.tx.clone();
+            let (agent, channel) = key;
+            tokio::spawn(async move {
+                let _guard = operations.lock_owned().await;
+                // Re-read the selection under the lock: a create that held
+                // the lock may have chosen this checkout again.
+                let (reply, wait) = oneshot::channel();
+                let path = plan.path.clone();
+                let check: EngineFn = Box::new(move |engine, _| {
+                    // A failed read keeps the checkout: it may have been
+                    // selected again (#190 review).
+                    let reselected = match engine.store().agent_worktree(agent, channel) {
+                        Ok(selected) => selected.is_some_and(|w| {
+                            same_dir(std::path::Path::new(w.path.as_ref()), &path)
+                        }),
+                        Err(_) => true,
+                    };
+                    let _ = reply.send(reselected);
+                });
+                if tx.send(Cmd::Engine(check)).is_err() {
+                    return;
+                }
+                if wait.await.unwrap_or(true) {
+                    return;
+                }
+                let result = tokio::task::spawn_blocking(move || plan.run_git()).await;
+                let error = match result {
+                    Ok(Ok(_)) => return,
+                    Ok(Err(error)) => error,
+                    Err(error) => format!("git task failed: {error}"),
+                };
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "chaos-core.host",
+                    format!("deferred worktree removal failed: {error}"),
+                    chaos_log::Context::new().agent(agent).channel(channel),
+                );
+            });
         }
     }
 
@@ -3022,6 +3178,9 @@ impl Actor {
             }
 
             self.apply_effects();
+            // After effects, so a session closed by a timer (an idle close
+            // after an interrupt, say) also releases its held removal.
+            self.run_pending_removals();
         }
     }
 
@@ -3078,9 +3237,12 @@ impl Actor {
                 let r = if self.session_open(scope) {
                     (|| {
                         let before = self.worktree_selection(scope.agent, scope.channel)?;
-                        let plan =
+                        let mut plan =
                             self.engine
                                 .worktree_plan(scope.agent, scope.channel, remove, force);
+                        if let Ok(crate::engine::WorktreePlanOutcome::Planned(p)) = &mut plan {
+                            p.defer = self.removal_must_wait(scope.agent, scope.channel, p)?;
+                        }
                         let after = self.worktree_selection(scope.agent, scope.channel)?;
                         if before != after {
                             self.invalidate_worktree_session(scope.agent, scope.channel)?;
@@ -3113,6 +3275,9 @@ impl Actor {
                     let after = self.worktree_selection(scope.agent, scope.channel)?;
                     if before != after {
                         self.invalidate_worktree_session(scope.agent, scope.channel)?;
+                    }
+                    if plan.defer && outcome.is_ok() {
+                        self.hold_removal(scope.agent, scope.channel, plan.clone());
                     }
                     outcome
                 })();

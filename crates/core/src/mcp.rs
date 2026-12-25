@@ -456,6 +456,7 @@ pub(crate) fn worktree_tool_json(outcome: &crate::engine::WorktreeOutcome) -> Va
         })),
         "created": outcome.created,
         "removed": outcome.removed,
+        "removal_pending": outcome.removal_pending,
     })
 }
 

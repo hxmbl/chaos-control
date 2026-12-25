@@ -499,6 +499,11 @@ pub struct WorktreePlan {
     /// Removal may discard ignored files with the checkout (see
     /// `crate::worktree::remove`); tracked/untracked work always refuses.
     pub force: bool,
+    /// A removal whose checkout is the cwd of a session with a turn in
+    /// flight (#189 review). The git step only checks that the checkout
+    /// could be removed; the host deletes it once that turn has finished,
+    /// so the running agent keeps a usable working directory.
+    pub defer: bool,
 }
 
 impl WorktreePlan {
@@ -512,6 +517,10 @@ impl WorktreePlan {
             }
             WorktreeAction::Verify => {
                 crate::worktree::verify(&self.root, &self.path, &self.branch)?;
+                Ok(false)
+            }
+            WorktreeAction::Remove if self.defer => {
+                crate::worktree::check_removable(&self.root, &self.path, self.force)?;
                 Ok(false)
             }
             WorktreeAction::Remove => {
@@ -542,6 +551,9 @@ pub struct WorktreeOutcome {
     pub created: bool,
     /// This call removed the worktree directory (clean removals only).
     pub removed: bool,
+    /// The removal was accepted but waits for the session's running turn
+    /// to finish before the directory is deleted (#189 review).
+    pub removal_pending: bool,
 }
 
 /// What [`Engine::react`] did.
@@ -2060,6 +2072,7 @@ impl Engine {
                             branch: None,
                             created: false,
                             removed: false,
+                            removal_pending: false,
                         })
                     } else if crate::worktree::exists(&path) {
                         WorktreePlanOutcome::Planned(WorktreePlan {
@@ -2070,6 +2083,7 @@ impl Engine {
                             handle,
                             channel,
                             force,
+                            defer: false,
                         })
                     } else {
                         // Directory already gone: forget the choice;
@@ -2080,6 +2094,7 @@ impl Engine {
                             branch: None,
                             created: false,
                             removed: false,
+                            removal_pending: false,
                         })
                     }
                 }
@@ -2095,6 +2110,7 @@ impl Engine {
                             handle,
                             channel,
                             force,
+                            defer: false,
                         })
                     } else {
                         WorktreePlanOutcome::Done(WorktreeOutcome {
@@ -2102,6 +2118,7 @@ impl Engine {
                             branch: None,
                             created: false,
                             removed: false,
+                            removal_pending: false,
                         })
                     }
                 }
@@ -2128,6 +2145,7 @@ impl Engine {
                     handle,
                     channel,
                     force,
+                    defer: false,
                 }));
             } else {
                 // Stale row: the directory is gone, so forget it and recreate.
@@ -2142,6 +2160,7 @@ impl Engine {
             handle,
             channel,
             force,
+            defer: false,
         }))
     }
 
@@ -2195,6 +2214,7 @@ impl Engine {
                     branch: Some(branch),
                     created,
                     removed: false,
+                    removal_pending: false,
                 })
             }
             WorktreeAction::Verify => Ok(WorktreeOutcome {
@@ -2202,6 +2222,7 @@ impl Engine {
                 branch: Some(branch),
                 created: false,
                 removed: false,
+                removal_pending: false,
             }),
             WorktreeAction::Remove => {
                 self.store.delete_agent_worktree(agent, channel)?;
@@ -2209,7 +2230,8 @@ impl Engine {
                     path: Some(path),
                     branch: Some(branch),
                     created: false,
-                    removed: true,
+                    removed: !plan.defer,
+                    removal_pending: plan.defer,
                 })
             }
         }

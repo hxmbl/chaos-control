@@ -891,6 +891,84 @@ async fn worktree_change_retires_busy_session_after_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_busy_sessions_worktree_waits_for_its_turn() {
+    // #189 review: a session running in its worktree keeps that cwd until
+    // its turn finishes, even when the checkout is removed mid-turn.
+    let (core, _member, channel, root, data) = worktree_fixture("cwd-busy-remove").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(OpenGate::new());
+    let _release_on_drop = ReleaseOpenOnDrop(gate.clone());
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:cwd-busy-remove".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let adapter = CwdCaptureAdapter {
+        inner,
+        cwds: cwds.clone(),
+        deliveries: deliveries.clone(),
+        opening_gate: None,
+        delivery_gate: Some(gate.clone()),
+    };
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "busy-remove-bot".into(),
+                name: "Busy Remove Bot".into(),
+                adapter: Arc::new(adapter),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "turn in flight", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    assert_eq!(cwds.lock().unwrap()[0], worktree_path);
+    tokio::time::timeout(Duration::from_secs(15), gate.started.notified())
+        .await
+        .expect("timed out waiting for the in-flight delivery");
+
+    let removed = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(!removed.removed);
+    assert!(removed.removal_pending);
+    assert!(
+        worktree_path.exists(),
+        "the running turn's cwd must survive until the turn ends"
+    );
+    // A second removal finds no selection, only the checkout on disk,
+    // and must still wait for the same turn (#190 review).
+    let again = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(again.removal_pending);
+    assert!(worktree_path.exists());
+
+    gate.release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while worktree_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred removal never ran: {}",
+            worktree_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn planner_clears_old_selection_before_git_worktree_creation() {
     let (core, _member, channel, root, data) = worktree_fixture("cwd-plan-clear").await;
     let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));

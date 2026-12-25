@@ -498,26 +498,38 @@ pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, 
     })
 }
 
-/// Removes the worktree at `path`, refusing while it has uncommitted
-/// changes: removing is the agent's own tidy-up, never a way to lose
-/// work. The branch is kept either way. Tracked modifications and
-/// untracked files always refuse, including edits hidden from
-/// `git status` by assume-unchanged/skip-worktree, and the checkout
-/// must still be on its `chaos/<identity>` branch so detached work is
-/// never left unreachable. Ignored files (build output and the like)
-/// also refuse unless `force_ignored`, in which case they are discarded
-/// together with the checkout: keeping the branch cannot recover an
-/// ignored file's contents, so deleting one is an explicit choice,
-/// never a silent side effect. Git's own removal checks (a locked
-/// worktree, for instance) run first and can only refuse, never lose
-/// the ignored files.
-pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
+/// Runs every check [`remove`] makes before deleting anything, without
+/// deleting. Used to accept a removal that must wait for a running turn.
+pub fn check_removable(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
     if !exists(path) {
         return Err(format!("{} is not a worktree", path.display()));
     }
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Err(format!("{} has no worktree name", path.display()));
     };
+    // A locked worktree makes `git worktree remove` refuse. Check it here
+    // so a removal accepted now (and deleted later) fails up front instead
+    // (#190 review).
+    // `-z` separates fields with NUL, so a path holding a newline still
+    // parses (#190 review).
+    let list = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    for entry in list.split("\0\0") {
+        let mut lines = entry.split('\0').filter(|l| !l.is_empty());
+        let Some(listed) = lines.next().and_then(|l| l.strip_prefix("worktree ")) else {
+            continue;
+        };
+        let listed = Path::new(listed);
+        let listed = listed
+            .canonicalize()
+            .unwrap_or_else(|_| listed.to_path_buf());
+        if listed == target && lines.any(|l| l == "locked" || l.starts_with("locked ")) {
+            return Err(format!(
+                "{} is locked; unlock it with `git worktree unlock` before removing",
+                path.display()
+            ));
+        }
+    }
     // Require the checkout to still be on its agent branch. A detached
     // HEAD (or another branch) can hold commits no retained ref
     // protects, and removing the checkout would leave them unreachable;
@@ -569,6 +581,24 @@ pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), Strin
             if n == 1 { "y" } else { "ies" }
         ));
     }
+    Ok(())
+}
+
+/// Removes the worktree at `path`, refusing while it has uncommitted
+/// changes: removing is the agent's own tidy-up, never a way to lose
+/// work. The branch is kept either way. Tracked modifications and
+/// untracked files always refuse, including edits hidden from
+/// `git status` by assume-unchanged/skip-worktree, and the checkout
+/// must still be on its `chaos/<identity>` branch so detached work is
+/// never left unreachable. Ignored files (build output and the like)
+/// also refuse unless `force_ignored`, in which case they are discarded
+/// together with the checkout: keeping the branch cannot recover an
+/// ignored file's contents, so deleting one is an explicit choice,
+/// never a silent side effect. Git's own removal checks (a locked
+/// worktree, for instance) run first and can only refuse, never lose
+/// the ignored files.
+pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
+    check_removable(root, path, force_ignored)?;
     // `git worktree remove` deletes the checkout (ignored files with it)
     // and checks for blockers such as a locked worktree before touching
     // anything. Do not pre-clean: a refusal must leave ignored files in
@@ -709,6 +739,22 @@ mod tests {
         assert!(wt.path.exists(), "dirty worktree is kept");
 
         std::fs::remove_file(wt.path.join("scratch.txt")).unwrap();
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_removable_refuses_a_locked_worktree() {
+        let root = repo("locked");
+        let wt = ensure(&root, "bot", ChannelId(7)).unwrap();
+        git(&root, &["worktree", "lock", &wt.path.to_string_lossy()]).unwrap();
+        let err = check_removable(&root, &wt.path, false).unwrap_err();
+        assert!(err.contains("locked"), "error was: {err}");
+        assert!(wt.path.exists());
+
+        git(&root, &["worktree", "unlock", &wt.path.to_string_lossy()]).unwrap();
+        check_removable(&root, &wt.path, false).unwrap();
         remove(&root, &wt.path, false).unwrap();
         assert!(!wt.path.exists());
         let _ = std::fs::remove_dir_all(&root);
