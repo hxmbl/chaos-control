@@ -274,14 +274,30 @@ impl Workspace {
         // The directory picker draws in the pane layer; the sidebar's New
         // chat pill opens it (STRM-950).
         let directory_picker = cx.new(|cx| DirectoryPicker::new(store.clone(), window, cx));
+        // STRM-947: a standalone launch with no project open asks for a
+        // folder up front, so the user confirms the project — and with it
+        // the agents' directory — before anything starts.
+        if store.read(cx).launch_needs_picker() {
+            let prefill = store.read(cx).new_chat_prefill();
+            directory_picker.update(cx, |picker, cx| {
+                picker.open_for_launch(&prefill, window, cx);
+            });
+        }
         let directory_picker_changed = cx.observe(&directory_picker, |_, _, cx| cx.notify());
         let directory_picker_events = cx.subscribe_in(
             &directory_picker,
             window,
             |this, _, event, window, cx| match event {
                 DirectoryPickerEvent::Confirmed(path) => {
+                    // Launch mode (STRM-947) opens the folder as a project;
+                    // New Chat mode creates a chat in it (STRM-950).
+                    let launch = this.directory_picker.read(cx).launch_mode();
                     this.store.update(cx, |store, cx| {
-                        store.create_chat_in_folder(path.clone(), cx);
+                        if launch {
+                            store.open_folder_at_launch(path.clone(), cx);
+                        } else {
+                            store.create_chat_in_folder(path.clone(), cx);
+                        }
                     });
                     this.composer.update(cx, |c, cx| c.focus(window, cx))
                 }
@@ -306,18 +322,32 @@ impl Workspace {
                 toast::show(cx, toast::alias_not_saved(*refused, kept.clone(), handle));
             }
         });
-        // STRM-950: when the New Chat directory confirm fails (open_folder
-        // error or no open project), show a toast and reopen the picker with
-        // the same prefill so the user can try again.
+        // STRM-950/947: when the directory confirm fails (open_folder
+        // error or no open project), show a toast and reopen the picker
+        // with the same prefill AND the same mode, so a launch-mode retry
+        // keeps "Open project" instead of flipping to "Create chat".
         let new_chat_failures = cx.subscribe_in(&store, window, |this, _, event, window, cx| {
-            if let StoreEvent::NewChatFailed { error, prefill } = event {
+            if let StoreEvent::NewChatFailed {
+                error,
+                prefill,
+                launch,
+            } = event
+            {
+                let title = if *launch {
+                    "Could not open project"
+                } else {
+                    "Could not create chat"
+                };
                 toast::show(
                     cx,
-                    toast::Toast::new(toast::Severity::Error, "Could not create chat")
-                        .body(error.clone()),
+                    toast::Toast::new(toast::Severity::Error, title).body(error.clone()),
                 );
                 this.directory_picker.update(cx, |picker, cx| {
-                    picker.open(prefill, window, cx);
+                    if *launch {
+                        picker.open_for_launch(prefill, window, cx);
+                    } else {
+                        picker.open(prefill, window, cx);
+                    }
                 });
             }
         });

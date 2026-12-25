@@ -255,10 +255,17 @@ pub enum StoreEvent {
         kept: Option<Arc<str>>,
         handle: Arc<str>,
     },
-    /// The New Chat directory confirm failed: `open_folder` errored or
-    /// returned no open project (STRM-950). The workspace reopens the
-    /// directory picker with `prefill` and shows a toast with `error`.
-    NewChatFailed { error: Arc<str>, prefill: String },
+    /// The directory confirm failed: `open_folder` errored or returned no
+    /// open project (STRM-950 New Chat, STRM-947 launch). The workspace
+    /// reopens the directory picker with `prefill` in the same mode and
+    /// shows a toast with `error`. `launch` marks the launch-time picker
+    /// (STRM-947) so a retry keeps "Open project" instead of flipping to
+    /// "Create chat".
+    NewChatFailed {
+        error: Arc<str>,
+        prefill: String,
+        launch: bool,
+    },
     /// Request to open a pane with the given content (STRM-952 delete
     /// confirm). The workspace opens the pane host with this content.
     PaneRequested(PaneContent),
@@ -1278,6 +1285,17 @@ impl ChatStore {
     /// The folder to prefill the New Chat directory prompt with (STRM-950):
     /// the open project's root, else the most recently opened project from
     /// recents, else empty (the user must pick).
+    /// Whether a standalone launch should show the directory picker
+    /// (STRM-947): a core runtime exists but no project is open. Without a
+    /// core runtime the picker cannot open folders, so it stays silent.
+    pub fn launch_needs_picker(&self) -> bool {
+        match (&self.core, &self.no_project_core) {
+            (Some(attached), _) => attached.link.open.is_none(),
+            (None, Some(_)) => true,
+            (None, None) => false,
+        }
+    }
+
     pub fn new_chat_prefill(&self) -> String {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         if let Some(attached) = self.core.as_ref()
@@ -1288,27 +1306,47 @@ impl ChatStore {
             }
             return project::display_path(&attached.link.folder, home.as_deref());
         }
-        // No project open: use the most recent entry from recents.
+        // No project open: prefill the last used folder (STRM-947), falling
+        // back to the most recent recents entry.
         let data = agents::data_dir();
         let rec = recents::load(&data);
-        if let Some(last) = rec.projects.last()
-            && let Some(path) = &last.path
-            && !last.unavailable
-        {
-            return project::display_path(Path::new(path), home.as_deref());
+        for recent in rec.last_active().into_iter().chain(rec.projects.last()) {
+            if let Some(path) = &recent.path
+                && !recent.unavailable
+            {
+                return project::display_path(Path::new(path), home.as_deref());
+            }
         }
         String::new()
     }
 
     /// Creates a chat in the given folder (STRM-950). Called when the user
     /// confirms the directory in the New Chat picker.
-    ///
-    /// If no project is open (first-run), this opens the folder as a project
-    /// and promotes the no-project core to an attached one. If a project is
-    /// already open and the folder differs, it switches to that folder first.
-    /// Agents in the new chat work in the chosen folder's root, never the
-    /// launch directory (STRM-949 session_cwd).
     pub fn create_chat_in_folder(&mut self, folder: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.open_folder_flow(folder, false, cx);
+    }
+
+    /// Opens the given folder as a project without creating a chat
+    /// (STRM-947). Called when the user confirms the directory in the
+    /// launch-time picker: the project — and with it its agents — start in
+    /// the confirmed folder, and the window shows the project's #main.
+    pub fn open_folder_at_launch(&mut self, folder: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.open_folder_flow(folder, true, cx);
+    }
+
+    /// Shared folder-open flow (STRM-950 New Chat, STRM-947 launch). If no
+    /// project is open (first-run), this opens the folder as a project and
+    /// promotes the no-project core to an attached one. If a project is
+    /// already open and the folder differs, it switches to that folder
+    /// first. Agents work in the chosen folder's root, never the launch
+    /// directory (STRM-949 session_cwd). `launch` selects the goal: open the
+    /// project only, instead of also creating a chat in it.
+    fn open_folder_flow(
+        &mut self,
+        folder: std::path::PathBuf,
+        launch: bool,
+        cx: &mut Context<Self>,
+    ) {
         // Guard against concurrent folder-open requests (Assert #5).
         if self.folder_open_inflight {
             return;
@@ -1325,6 +1363,7 @@ impl ChatStore {
             cx.emit(StoreEvent::NewChatFailed {
                 error: Arc::from(format!("Not a directory: {}", folder.display())),
                 prefill: self.new_chat_prefill(),
+                launch,
             });
             cx.notify();
             return;
@@ -1340,8 +1379,13 @@ impl ChatStore {
             // No core runtime available (Assert #3): surface the failure.
             self.folder_open_inflight = false;
             cx.emit(StoreEvent::NewChatFailed {
-                error: Arc::from("No core runtime available — cannot create a chat."),
+                error: Arc::from(if launch {
+                    "No core runtime available — cannot open a project."
+                } else {
+                    "No core runtime available — cannot create a chat."
+                }),
                 prefill: self.new_chat_prefill(),
+                launch,
             });
             cx.notify();
             return;
@@ -1393,6 +1437,7 @@ impl ChatStore {
                         cx.emit(StoreEvent::NewChatFailed {
                             error: Arc::from("The folder did not produce an open project."),
                             prefill: prefill.clone(),
+                            launch,
                         });
                         cx.notify();
                     });
@@ -1405,6 +1450,7 @@ impl ChatStore {
                         cx.emit(StoreEvent::NewChatFailed {
                             error: Arc::from(error),
                             prefill: prefill.clone(),
+                            launch,
                         });
                         cx.notify();
                     });
@@ -1437,8 +1483,19 @@ impl ChatStore {
                                     human_name_fallback,
                                 },
                             );
+                            // pending_identity and answer_identity read
+                            // Attached.confirm, not link.confirm — move it
+                            // across the way attach_core does (STRM-947
+                            // review: the in-place path never surfaced the
+                            // pane).
+                            attached.confirm = attached.link.confirm.take();
                         }
                     } else if let Some(mut link) = store.no_project_core.take() {
+                        // First-run / launch (STRM-947): promote the link so
+                        // the identity question resolves against the attached
+                        // core — pending_identity and answer_identity read
+                        // self.core, and attach_core moves the confirm into
+                        // the attached state.
                         link.apply_opened_folder(
                             folder.clone(),
                             agents::OpenedFolder {
@@ -1452,7 +1509,7 @@ impl ChatStore {
                                 human_name_fallback,
                             },
                         );
-                        store.no_project_core = Some(link);
+                        store.attach_core(link, cx);
                     }
                     // Surface the identity question via the pane.
                     if let Some(content) = store.pending_identity() {
@@ -1488,7 +1545,9 @@ impl ChatStore {
                             store
                                 .load_project_history(core_clone, generation, main, project_id, cx);
                         }
-                        store.create_chat(cx);
+                        if !launch {
+                            store.create_chat(cx);
+                        }
                     }
                 } else {
                     // First-run: take the no-project link, update it, and
@@ -1496,7 +1555,9 @@ impl ChatStore {
                     if let Some(mut link) = store.no_project_core.take() {
                         link.apply_opened_folder(folder.clone(), opened);
                         store.attach_core(link, cx);
-                        store.create_chat(cx);
+                        if !launch {
+                            store.create_chat(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -7258,6 +7319,39 @@ mod apply_core_event_tests {
     /// Attach a real core link for `project` under `generation`. The async
     /// guard has two layers (project generation and attached core), so a test
     /// with `store.core == None` would pass even with both checks deleted.
+    #[test]
+    fn launch_picker_shows_only_when_core_has_no_project_open() {
+        // No core runtime at all: the picker cannot open folders, stays silent.
+        let store = store_with_main(Id(10));
+        assert!(!store.launch_needs_picker());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cc-launch-picker-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Core running with no project open: the launch picker shows.
+        let link = crate::agents::start_with_in(
+            crate::agents::AgentsConfig::default(),
+            Vec::new(),
+            dir.join("agents.json"),
+            dir.join("data"),
+            None,
+        )
+        .unwrap();
+        let mut store = store_with_main(Id(10));
+        store.no_project_core = Some(link);
+        assert!(store.launch_needs_picker());
+
+        // A project open in the attached core: no launch picker.
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let mut store = store_with_main(Id(10));
+        attach_core_for_project(&mut store, 1, Id(10), project);
+        assert!(!store.launch_needs_picker());
+    }
+
     fn attach_core_for_project(
         store: &mut ChatStore,
         generation: u64,
