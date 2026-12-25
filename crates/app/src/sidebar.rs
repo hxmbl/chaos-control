@@ -17,7 +17,7 @@ use ui::{
     truncated,
 };
 
-use crate::{pane_host::PaneHost, store::ChatStore};
+use crate::{directory_picker::DirectoryPicker, pane_host::PaneHost, store::ChatStore};
 
 /// One chat row: room for the name and the project caption, plus the gap
 /// below it.
@@ -43,12 +43,22 @@ fn row_key(project: &str, channel: Option<model::Id>) -> usize {
 pub struct Sidebar {
     store: Entity<ChatStore>,
     pane: Entity<PaneHost>,
+    directory_picker: Entity<DirectoryPicker>,
 }
 
 impl Sidebar {
-    pub fn new(store: Entity<ChatStore>, pane: Entity<PaneHost>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<ChatStore>,
+        pane: Entity<PaneHost>,
+        directory_picker: Entity<DirectoryPicker>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store, pane }
+        Self {
+            store,
+            pane,
+            directory_picker,
+        }
     }
 
     fn section_label(label: &'static str, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -369,13 +379,13 @@ impl Render for Sidebar {
                     .h(size::ROW)
                     .gap(space::X2)
                     .px(space::X3)
-                    .when(can_open, |p| {
-                        p.tooltip(Tooltip::text("Start a new chat in this project"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.update(cx, |store, cx| store.create_chat(cx));
-                            }))
-                    })
-                    .when(!can_open, |p| p.text_color(t.muted))
+                    .tooltip(Tooltip::text("Start a new chat — choose a folder first"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let prefill = this.store.read(cx).new_chat_prefill();
+                        this.directory_picker.update(cx, |picker, cx| {
+                            picker.open(&prefill, window, cx);
+                        });
+                    }))
                     .child(icon(IconName::Plus, icons::MD, t.ink_soft))
                     .child(
                         div()

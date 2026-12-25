@@ -7,6 +7,7 @@ mod chats;
 mod composer;
 mod conversation;
 mod debug;
+mod directory_picker;
 #[cfg(target_os = "macos")]
 mod dock;
 mod instance;
@@ -180,6 +181,11 @@ fn main() {
                     "escape",
                     model_picker::Dismiss,
                     Some(model_picker::KEY_CONTEXT),
+                ),
+                KeyBinding::new(
+                    "escape",
+                    directory_picker::Dismiss,
+                    Some(directory_picker::KEY_CONTEXT),
                 ),
             ]);
             cx.bind_keys(composer::bindings());

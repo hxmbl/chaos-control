@@ -16,6 +16,7 @@ use ui::{
 use crate::{
     composer::Composer,
     conversation::Conversation,
+    directory_picker::{DirectoryPicker, DirectoryPickerEvent},
     model_picker::{ModelPicker, ModelPickerEvent},
     pane_host::{PaneEvent, PaneHost, pane_frame},
     panels::{
@@ -103,6 +104,7 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     right_sidebar: Entity<RightSidebar>,
     model_picker: Entity<ModelPicker>,
+    directory_picker: Entity<DirectoryPicker>,
     conversation: Entity<Conversation>,
     composer: Entity<Composer>,
     /// Transient notifications, installed as the app-wide toast target.
@@ -258,6 +260,26 @@ impl Workspace {
         let model_picker = cx.new(|cx| ModelPicker::new(store.clone(), window, cx));
         let picker_changed = cx.observe(&model_picker, |_, _, cx| cx.notify());
 
+        // The directory picker draws in the pane layer; the sidebar's New
+        // chat pill opens it (STRM-950).
+        let directory_picker = cx.new(|cx| DirectoryPicker::new(store.clone(), window, cx));
+        let directory_picker_changed = cx.observe(&directory_picker, |_, _, cx| cx.notify());
+        let directory_picker_events = cx.subscribe_in(
+            &directory_picker,
+            window,
+            |this, _, event, window, cx| match event {
+                DirectoryPickerEvent::Confirmed(path) => {
+                    this.store.update(cx, |store, cx| {
+                        store.create_chat_in_folder(path.clone(), cx);
+                    });
+                    this.composer.update(cx, |c, cx| c.focus(window, cx))
+                }
+                DirectoryPickerEvent::Dismissed => {
+                    this.composer.update(cx, |c, cx| c.focus(window, cx))
+                }
+            },
+        );
+
         // Transient notifications live over the room and below the profile
         // editor and search; the store reports profile aliases that couldn't be
         // saved (STRM-833).
@@ -300,10 +322,12 @@ impl Workspace {
             titlebar: cx.new(|cx| Titlebar::new(panels.clone(), search.clone(), window, cx)),
             panels,
             search,
-            sidebar: cx.new(|cx| Sidebar::new(store.clone(), pane.clone(), cx)),
+            sidebar: cx
+                .new(|cx| Sidebar::new(store.clone(), pane.clone(), directory_picker.clone(), cx)),
             right_sidebar: cx
                 .new(|cx| RightSidebar::new(store.clone(), model_picker.clone(), pane.clone(), cx)),
             model_picker,
+            directory_picker,
             conversation: cx
                 .new(|cx| Conversation::new(store.clone(), pane.clone(), composer.clone(), cx)),
             pane,
@@ -324,6 +348,8 @@ impl Workspace {
                 pane_changed,
                 picker_changed,
                 picker_events,
+                directory_picker_changed,
+                directory_picker_events,
                 approval_events,
                 ping_alerts,
                 alias_notices,
@@ -569,6 +595,10 @@ impl Workspace {
         let pane = self
             .model_picker
             .update(cx, |p, cx| p.render_pane(max_width, window, cx))
+            .or_else(|| {
+                self.directory_picker
+                    .update(cx, |p, cx| p.render_pane(max_width, window, cx))
+            })
             .or_else(|| {
                 self.search
                     .update(cx, |s, cx| s.render_pane(max_width, window, cx))

@@ -1230,6 +1230,134 @@ impl ChatStore {
         .detach();
     }
 
+    /// The folder to prefill the New Chat directory prompt with (STRM-950):
+    /// the open project's root, else the most recently opened project from
+    /// recents, else empty (the user must pick).
+    pub fn new_chat_prefill(&self) -> String {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if let Some(attached) = self.core.as_ref()
+            && let Some(open) = attached.link.open.as_ref()
+        {
+            if let Some(root) = open.project.root_path.as_deref() {
+                return project::display_path(Path::new(root), home.as_deref());
+            }
+            return project::display_path(&attached.link.folder, home.as_deref());
+        }
+        // No project open: use the most recent entry from recents.
+        let data = agents::data_dir();
+        let rec = recents::load(&data);
+        if let Some(last) = rec.projects.last()
+            && let Some(path) = &last.path
+            && !last.unavailable
+        {
+            return project::display_path(Path::new(path), home.as_deref());
+        }
+        String::new()
+    }
+
+    /// Creates a chat in the given folder (STRM-950). Called when the user
+    /// confirms the directory in the New Chat picker.
+    ///
+    /// If no project is open (first-run), this opens the folder as a project
+    /// and promotes the no-project core to an attached one. If a project is
+    /// already open and the folder differs, it switches to that folder first.
+    /// Agents in the new chat work in the chosen folder's root, never the
+    /// launch directory (STRM-949 session_cwd).
+    pub fn create_chat_in_folder(&mut self, folder: std::path::PathBuf, cx: &mut Context<Self>) {
+        // Grab the core link (attached or no-project) and the config needed
+        // to re-open a folder mid-session.
+        let link = self
+            .core
+            .as_ref()
+            .map(|a| &a.link)
+            .or(self.no_project_core.as_ref());
+        let Some(link) = link else {
+            return;
+        };
+        let core = link.core.clone();
+        let harnesses = link.harnesses.clone();
+        let agents_path = link.agents_path.clone();
+        let data = agents::data_dir();
+        let was_attached = self.core.is_some();
+
+        cx.spawn(async move |this, cx| {
+            // Re-read agents.json for the human/members/agents config.
+            let config = std::fs::read_to_string(agents::agents_file())
+                .ok()
+                .and_then(|t| serde_json::from_str::<agents::AgentsConfig>(&t).ok())
+                .unwrap_or_default();
+            // The profile name wins over agents.json (STRM-644).
+            let profile_name = crate::profile::load(&data).name.trim().to_string();
+            let human_name = if profile_name.is_empty() {
+                config.human.name.clone()
+            } else {
+                profile_name
+            };
+            let human_config = agents::HumanConfig {
+                handle: config.human.handle.clone(),
+                name: human_name,
+            };
+
+            let result = agents::open_folder(
+                &core,
+                &folder,
+                &harnesses,
+                &agents_path,
+                &human_config,
+                &config.members,
+                config.agents.clone(),
+            )
+            .await;
+
+            let Ok((open, confirm, human, agents, dormant)) = result else {
+                return;
+            };
+            let Some(open) = open else {
+                return;
+            };
+
+            let human_handle: Arc<str> = Arc::from(human_config.handle.as_str());
+            let human_name_arc: Arc<str> = Arc::from(human_config.name.as_str());
+            let human_name_fallback: Arc<str> = Arc::from(config.human.name.as_str());
+            let opened = agents::OpenedFolder {
+                open,
+                confirm,
+                human,
+                agents,
+                dormant,
+                human_handle,
+                human_name: human_name_arc,
+                human_name_fallback,
+            };
+
+            this.update(cx, |store, cx| {
+                if was_attached {
+                    // A project was already open: update the link in place,
+                    // then switch the UI to the newly opened project.
+                    if let Some(attached) = store.core.as_mut() {
+                        attached.link.apply_opened_folder(folder.clone(), opened);
+                    }
+                    let open_for_switch = store.core.as_ref().and_then(|a| a.link.open.clone());
+                    if let Some(open) = open_for_switch {
+                        store.opened(open, cx);
+                        store.create_chat(cx);
+                    }
+                } else {
+                    // First-run: take the no-project link, update it, and
+                    // promote it to attached.
+                    if let Some(mut link) = store.no_project_core.take() {
+                        link.apply_opened_folder(folder.clone(), opened);
+                        store.attach_core(link, cx);
+                        store.create_chat(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Folds a newly created channel into the open project's views (STRM-750).
     /// Returns false if the project changed while core was working, so a stale
     /// answer cannot leak into a different project.
