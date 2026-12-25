@@ -620,7 +620,11 @@ impl<'a> Renderer<'a> {
                 offset = end;
                 continue;
             }
-            // Split this span by mention boundaries so mentions can be hover targets.
+            // Split this span by mention boundaries so mentions can be hover
+            // targets, and by newline boundaries so a standalone mention on
+            // its own line stays on its own row (STRM-928). A \n inside a flex
+            // item does not force a row break, so each newline becomes its own
+            // segment and is rendered as a full-width spacer.
             let mut cuts = vec![start, end];
             for m in &mention_hits {
                 if m.range.end <= start || m.range.start >= end {
@@ -628,6 +632,12 @@ impl<'a> Renderer<'a> {
                 }
                 cuts.push(m.range.start.max(start));
                 cuts.push(m.range.end.min(end));
+            }
+            for (i, ch) in full[start..end].char_indices() {
+                if ch == '\n' {
+                    cuts.push(start + i);
+                    cuts.push(start + i + 1);
+                }
             }
             cuts.sort_unstable();
             cuts.dedup();
@@ -638,6 +648,13 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let seg_text = &full[a..b];
+                if seg_text == "\n" {
+                    // A full-width zero-height spacer forces the flex container
+                    // to wrap, placing subsequent segments on a new row.
+                    container =
+                        container.child(div().w_full().h(px(0.0)).flex_none().into_any_element());
+                    continue;
+                }
                 let mut runs: Vec<TextRun> = Vec::new();
                 self.push_styled_runs(
                     &full,
@@ -1763,6 +1780,40 @@ mod tests {
             "Hey @alice check [this link](https://example.com) and keep wrapping normally.",
             &known,
             Some(&mention_info),
+            theme.ink_soft,
+            &base_style(),
+            &theme,
+            "test",
+        );
+    }
+
+    #[test]
+    fn standalone_mention_on_own_line_renders_without_joining_next_line() {
+        // STRM-928: a standalone @all on its own line must render as its own
+        // mention block, not inline with the following text. The segmented
+        // path splits at newline boundaries and inserts a full-width spacer
+        // so the flex container wraps.
+        let theme = ui::Theme::light();
+        let mut known = KnownMentions::new();
+        known.insert_broadcasts();
+        let mention_info = |id: &str| (id == "all").then(|| SharedString::from("everyone"));
+        let _ = render_message_markdown_with_mentions(
+            "@all\nsome text after\n\nmore text",
+            &known,
+            Some(&mention_info),
+            theme.ink_soft,
+            &base_style(),
+            &theme,
+            "test",
+        );
+        // Also with a member mention (not just broadcast).
+        let mut known2 = KnownMentions::new();
+        known2.insert_member("alice", "alice", &[] as &[&str]);
+        let mention_info2 = |id: &str| (id == "alice").then(|| SharedString::from("Alice"));
+        let _ = render_message_markdown_with_mentions(
+            "@alice\nhello there",
+            &known2,
+            Some(&mention_info2),
             theme.ink_soft,
             &base_style(),
             &theme,
