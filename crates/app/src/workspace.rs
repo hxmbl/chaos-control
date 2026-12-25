@@ -188,6 +188,17 @@ impl Workspace {
                 }
             }
         });
+        // STRM-952: open a pane when the store requests one (e.g. delete
+        // confirm). The store emits StoreEvent::PaneRequested(content).
+        let pane_requested_events = cx.subscribe_in(&store, window, {
+            let pane = pane.clone();
+            move |_, _store, event, window, cx| {
+                if let crate::store::StoreEvent::PaneRequested(content) = event {
+                    let content = content.clone();
+                    pane.update(cx, |pane, cx| pane.open(content, window, cx));
+                }
+            }
+        });
         // Mention and emoji usage, so suggestions remember picks across launches.
         let usage_path = crate::agents::data_dir().join("composer_suggestions.json");
         let composer = cx.new(|cx| Composer::new(store.clone(), window, cx, Some(usage_path)));
@@ -366,6 +377,7 @@ impl Workspace {
                 directory_picker_changed,
                 directory_picker_events,
                 approval_events,
+                pane_requested_events,
                 ping_alerts,
                 alias_notices,
                 new_chat_failures,

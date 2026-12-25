@@ -163,6 +163,9 @@ pub enum PaneContent {
     /// The launch folder's `.chaos/project.toml` disagrees with what the app
     /// remembers about the folder. Nothing switches until the user answers.
     ProjectIdentity(ProjectQuestion),
+    /// Confirm deletion of a project (STRM-952). Only its chat DBs and core
+    /// rows are removed — never the folder on disk.
+    ProjectDelete(ProjectDeleteQuestion),
     /// An agent is waiting for a provider permission decision.
     Approval(ApprovalQuestion),
     /// The working-tree changes in the open project, as a unified diff.
@@ -198,6 +201,17 @@ pub struct ProjectQuestion {
     /// What the file names, and its id.
     pub proposed: Arc<str>,
     pub proposed_id: Arc<str>,
+}
+
+/// What the project-delete confirm pane asks (STRM-952).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectDeleteQuestion {
+    /// The project's display name.
+    pub name: Arc<str>,
+    /// The project id, for the core delete call.
+    pub project_id: Arc<str>,
+    /// Whether this is the last project (the guard will block deletion).
+    pub is_last: bool,
 }
 
 /// Which identity question it is.
@@ -239,6 +253,10 @@ pub enum PaneActionKind {
     NewProject,
     /// Project identity: adopt the unclaimed pre-project history here.
     AdoptImported,
+    /// Project delete: confirm deletion (STRM-952).
+    ConfirmDelete,
+    /// Project delete: cancel deletion.
+    CancelDelete,
     /// Resolve a provider permission with the supplied provider decision.
     ApprovalChoice(Arc<str>),
     /// Cancel a pending provider permission without replying to the provider.
@@ -289,6 +307,7 @@ impl PaneContent {
                 ProjectQuestionKind::CopiedFrom(_) => "This folder looks like a copy",
                 ProjectQuestionKind::Imported => "Earlier history found",
             }),
+            PaneContent::ProjectDelete(q) => Arc::from(format!("Delete \"{}\"?", q.name)),
             PaneContent::Approval(_) => Arc::from("Agent permission request"),
             PaneContent::Diff { title, .. } => title.clone(),
         }
@@ -331,6 +350,16 @@ impl PaneContent {
                     PaneAction::new(KeepProject, "Start fresh"),
                 ],
             },
+            PaneContent::ProjectDelete(q) => {
+                if q.is_last {
+                    vec![PaneAction::new(CancelDelete, "Cancel")]
+                } else {
+                    vec![
+                        PaneAction::new(ConfirmDelete, "Delete project"),
+                        PaneAction::new(CancelDelete, "Cancel"),
+                    ]
+                }
+            }
             PaneContent::Approval(q) => q
                 .choices
                 .iter()

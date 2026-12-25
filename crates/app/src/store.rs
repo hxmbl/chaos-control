@@ -242,6 +242,11 @@ pub enum StoreEvent {
     /// returned no open project (STRM-950). The workspace reopens the
     /// directory picker with `prefill` and shows a toast with `error`.
     NewChatFailed { error: Arc<str>, prefill: String },
+    /// Request to open a pane with the given content (STRM-952 delete
+    /// confirm). The workspace opens the pane host with this content.
+    /// TODO: wired up via request_delete_project once UI trigger exists.
+    #[allow(dead_code)]
+    PaneRequested(PaneContent),
 }
 
 /// Someone who has read up to a message (Slack/iMessage-style read marks).
@@ -3820,6 +3825,85 @@ impl ChatStore {
             }
             _ => attached.confirm = Some(confirm),
         }
+    }
+
+    /// Surfaces the project-delete confirm pane (STRM-952). Called when the
+    /// user triggers a delete from the UI. Shows a confirm dialog; on
+    /// confirm, calls `core.delete_project` and cleans up recents.
+    /// TODO: wire up a UI trigger (delete button in sidebar project rows).
+    #[allow(dead_code)]
+    pub fn request_delete_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref() else {
+            return;
+        };
+        let Some(open) = attached.link.open.as_ref() else {
+            return;
+        };
+        // Find the project in the catalog.
+        let Some(project) = open.all.iter().find(|p| p.id.as_str() == project_id) else {
+            return;
+        };
+        // Count projects for the last-project guard.
+        let is_last = open.all.len() <= 1;
+        let question = model::ProjectDeleteQuestion {
+            name: project.name.clone(),
+            project_id: Arc::from(project_id),
+            is_last,
+        };
+        let pane = PaneContent::ProjectDelete(question);
+        cx.emit(StoreEvent::PaneRequested(pane));
+        cx.notify();
+    }
+
+    /// Confirms deletion of a project (STRM-952). Called from the confirm
+    /// pane's "Delete project" action. Calls core.delete_project, cleans up
+    /// recents, and if the deleted project was open, transitions to the
+    /// no-project state.
+    pub fn confirm_delete_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let Some(attached) = self.core.as_ref() else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        let Some(project_id_owned) = chaos_core::types::ProjectId::parse(project_id) else {
+            return;
+        };
+        let was_open = attached
+            .link
+            .open
+            .as_ref()
+            .is_some_and(|o| o.project.id.as_str() == project_id);
+        let data = agents::data_dir();
+        let project_id_owned_str: String = project_id.to_string();
+
+        cx.spawn(async move |this, cx| {
+            let result = core.delete_project(project_id_owned).await;
+            this.update(cx, |store, cx| {
+                if let Ok(true) = result {
+                    // Clean up recents.
+                    let mut rec = recents::load(&data);
+                    rec.remove(&project_id_owned_str);
+                    let _ = recents::save(&data, &rec);
+
+                    if was_open {
+                        // The deleted project was open: take the attached
+                        // link, clear its open project, and re-attach as
+                        // no-project so the catalog is shown.
+                        if let Some(mut attached) = store.core.take() {
+                            attached.link.open = None;
+                            attached.link.confirm = None;
+                            attached.link.human = None;
+                            attached.link.agents = Vec::new();
+                            attached.link.dormant = Vec::new();
+                            store.attach_core(attached.link, cx);
+                        }
+                    }
+                    store.refresh_chats(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Opens another project in this folder, then deletes `forget` (the
