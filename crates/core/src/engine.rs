@@ -653,6 +653,17 @@ impl Engine {
         Ok(true)
     }
 
+    /// Deletes a project and all its data (STRM-952). See
+    /// [`store::delete_project`]. Also drops any runtime state for the
+    /// deleted channels. Returns whether the project went.
+    pub fn delete_project(&mut self, id: &ProjectId) -> rusqlite::Result<bool> {
+        let Some(gone) = self.store.delete_project(id)? else {
+            return Ok(false);
+        };
+        self.rt.retain(|(_, ch), _| !gone.contains(ch));
+        Ok(true)
+    }
+
     /// The channel `name` in `project`, created if new. The project must exist.
     pub fn ensure_channel(
         &mut self,

@@ -1468,6 +1468,17 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Deletes a project and all its data (STRM-952). Unlike
+    /// `forget_empty_project`, this removes projects even with a folder or
+    /// messages. The folder on disk and `.chaos/project.toml` are never
+    /// touched. Fails if this is the last remaining project. Returns whether
+    /// it went.
+    pub async fn delete_project(&self, id: ProjectId) -> Result<bool, String> {
+        self.with_engine(move |e, _| e.delete_project(&id))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// Renames a project. Its id, channels and history stay.
     pub async fn rename_project(&self, id: ProjectId, name: &str) -> Result<(), String> {
         let name = name.to_string();
