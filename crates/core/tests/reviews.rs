@@ -435,3 +435,76 @@ async fn default_model_reviewer_approval_does_not_count() {
         .unwrap();
     assert!(done.completed);
 }
+
+/// STRM-940: a default-model member has no identified model until the session
+/// reports one. Once the harness reports the real model at session open, its
+/// approval counts toward the gate (and the reported model wins).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reported_session_model_counts_toward_gate() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    // No model id: runs the harness default until the session reports one.
+    let reviewer = add_model(&h, "vibe", "", "Vibe Reviewer").await;
+    let task = h.say("task: reported model").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    // Before the session reports a model, the approval does not count.
+    let before = h
+        .core
+        .review(reviewer.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(!before.counts_toward_gate);
+    assert_eq!(before.review.reviewer_model, None);
+
+    // The harness reports the real model when the session opens.
+    h.core
+        .with_engine(move |e, now| {
+            e.session_opened(
+                now,
+                reviewer.member.id,
+                h.main,
+                &chaos_core::adapter::SessionInfo {
+                    caps: chaos_core::adapter::Caps::empty(),
+                    protocol: Arc::from("acp/v1"),
+                    native_ref: Arc::from("sess-1"),
+                    agent_name: Some(Arc::from("vibe")),
+                    unused_extensions: Vec::new(),
+                    chat_tools: chaos_core::adapter::ChatToolsTransport::None,
+                    model: Some(Arc::from("devstral-small")),
+                    models: Vec::new(),
+                    model_note: None,
+                },
+            );
+        })
+        .await
+        .unwrap();
+
+    // A fresh approval after the report counts (different model).
+    let after = h
+        .core
+        .review(
+            reviewer.member.id,
+            task.id,
+            ReviewOutcome::Approve,
+            Some("re-reviewed after model reported"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        after.counts_toward_gate,
+        "reported session model should count"
+    );
+    assert_eq!(
+        after.review.reviewer_model.as_deref(),
+        Some("devstral-small")
+    );
+
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
+}

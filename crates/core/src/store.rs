@@ -604,6 +604,13 @@ CREATE TABLE message_revisions (
 );
 CREATE INDEX message_revisions_by_message ON message_revisions (message_id, id);
 "#,
+    // 21: the model a session actually reported at open (STRM-940). Identity
+    // stays (harness, model) — the requested/spec model — so re-registration
+    // from config is stable; the reported model is what the harness really
+    // ran (e.g. devin ignoring --model) and is preferred for review gating.
+    r#"
+ALTER TABLE model_members ADD COLUMN reported_model TEXT;
+"#,
 ];
 
 /// Per-project open databases (workspace + agents). A broken project must not
@@ -2892,6 +2899,13 @@ ALTER TABLE model_members ADD COLUMN wake_normal_messages INTEGER NOT NULL DEFAU
     // hides the project from lists while its full history stays in the DB.
     r#"
 ALTER TABLE projects ADD COLUMN archived_at INTEGER;
+"#,
+    // STRM-940: the model a session actually reported at open. Identity stays
+    // (harness, model) — the requested/spec model — so re-registration from
+    // config is stable; the reported model is what the harness really ran and
+    // is preferred for review gating.
+    r#"
+ALTER TABLE model_members ADD COLUMN reported_model TEXT;
 "#,
 ];
 
