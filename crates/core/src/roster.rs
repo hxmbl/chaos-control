@@ -31,20 +31,27 @@ pub struct ModelMember {
     pub model_name: Arc<str>,
     /// Whether this agent receives normal (non-ping) broadcast messages.
     pub wake_normal_messages: bool,
+    /// The model the session actually reported at open (STRM-940). Preferred
+    /// for review gating when present; `None` when never reported.
+    pub reported_model: Option<Arc<str>>,
 }
 
-const COLS: &str =
-    "m.id, m.kind, m.handle, m.name, x.harness, x.model, x.model_name, x.wake_normal_messages";
+const COLS: &str = "m.id, m.kind, m.handle, m.name, x.harness, x.model, x.model_name, x.wake_normal_messages, x.reported_model";
 
 fn from_row(r: &rusqlite::Row<'_>) -> Result<ModelMember> {
     let model: String = r.get(5)?;
     let wake_normal_messages: i64 = r.get(7)?;
+    let reported: Option<String> = r.get(8)?;
     Ok(ModelMember {
         member: member_from_row(r)?,
         harness: Arc::from(r.get::<_, String>(4)?),
         model: (!model.is_empty()).then(|| Arc::from(model)),
         model_name: Arc::from(r.get::<_, String>(6)?),
         wake_normal_messages: wake_normal_messages != 0,
+        reported_model: reported
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(Arc::from),
     })
 }
 
@@ -96,6 +103,16 @@ pub fn set_wake_normal_messages(c: &Connection, member: MemberId, enabled: bool)
     Ok(c.execute(
         "UPDATE model_members SET wake_normal_messages = ?2 WHERE member_id = ?1",
         params![member.0, enabled as i64],
+    )? == 1)
+}
+
+/// Records the model a session actually reported at open (STRM-940). Empty/None
+/// clears it. False when `member` is not a model member.
+pub fn set_reported_model(c: &Connection, member: MemberId, model: Option<&str>) -> Result<bool> {
+    let value = model.map(str::trim).filter(|s| !s.is_empty());
+    Ok(c.execute(
+        "UPDATE model_members SET reported_model = ?2 WHERE member_id = ?1",
+        params![member.0, value],
     )? == 1)
 }
 
