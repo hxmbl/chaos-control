@@ -344,7 +344,10 @@ async fn one_harness_hosts_two_members_and_removing_one_leaves_the_other() {
 
     h.core.remove_member(&project, a.member.id).await.unwrap();
     let roster = h.core.roster(&project).await.unwrap();
-    assert_eq!(roster, vec![b.clone()]);
+    let mut expected_b = b.clone();
+    // STRM-940: session open persists the reported model on the roster row.
+    expected_b.reported_model = Some(Arc::from("big-2"));
+    assert_eq!(roster, vec![expected_b]);
     let members = h.core.members(h.main).await.unwrap();
     assert!(!members.iter().any(|m| m.id == a.member.id));
     // Its history stays, and core still knows it was an agent (the app
