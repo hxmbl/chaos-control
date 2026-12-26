@@ -1373,14 +1373,16 @@ impl Store {
     ///
     /// Fails if this is the last remaining project (last-project guard).
     /// Returns `Ok(Some(channels))` when deleted, `Ok(None)` when the
-    /// project does not exist or the guard trips.
+    /// project does not exist.
     pub fn delete_project(&mut self, id: &ProjectId) -> Result<Option<Vec<ChannelId>>> {
         // Last-project guard: never delete the final project.
         let count: i64 = self
             .core
             .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
         if count <= 1 {
-            return Ok(None);
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                "last project cannot be deleted".into(),
+            ));
         }
         // Ensure the project exists.
         if self.project(id)?.is_none() {
@@ -1393,16 +1395,23 @@ impl Store {
             .into_iter()
             .map(|c| c.id)
             .collect();
+        // Drop open project DB connections before removing files.
+        self.projects.remove(id);
         // Delete core rows (all tables that reference the project).
         delete_project_core(&self.core, id)?;
         // Remove in-memory indexes.
-        self.projects.remove(id);
         self.channel_project.retain(|_, p| p != id);
         self.message_project.retain(|_, (p, _)| p != id);
         self.batch_project.retain(|_, p| p != id);
         // Remove the on-disk Projects/<id>/ directory.
         let dir = self.project_dir(id);
-        let _ = std::fs::remove_dir_all(dir);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(
+                    format!("failed to remove project data {}: {e}", dir.display()).into(),
+                )
+            })?;
+        }
         Ok(Some(channels))
     }
 
@@ -3734,6 +3743,20 @@ fn forget_empty_project_core(
     Ok(Some(_channels.to_vec()))
 }
 
+fn exec_ignore_missing_table(
+    core: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<()> {
+    match core.execute(sql, params) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Deletes all core rows for a project (STRM-952). Unlike
 /// `forget_empty_project_core`, this has no `root_path IS NULL` or
 /// `unclaimed_import` guard and no message check — it deletes everything.
@@ -3744,7 +3767,8 @@ fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
     // triggers, obligations) live in the project's own DB which is removed
     // separately. Here we clean the core catalog tables.
     for table in ["sessions", "cursors", "batches", "memberships"] {
-        core.execute(
+        exec_ignore_missing_table(
+            core,
             &format!(
                 "DELETE FROM {table} WHERE channel_id IN
                  (SELECT id FROM channels WHERE project_id = ?1)"
@@ -3752,7 +3776,8 @@ fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
             [project.as_str()],
         )?;
     }
-    core.execute(
+    exec_ignore_missing_table(
+        core,
         "DELETE FROM channels WHERE project_id = ?1",
         [project.as_str()],
     )?;
@@ -3763,17 +3788,23 @@ fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
         "roster_seeded",
         "chat_members",
     ] {
-        core.execute(
+        exec_ignore_missing_table(
+            core,
             &format!("DELETE FROM {table} WHERE project_id = ?1"),
             [project.as_str()],
         )?;
     }
     // Clean up orphaned chats (chats with no members).
-    core.execute(
+    exec_ignore_missing_table(
+        core,
         "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = chats.id)",
         [],
     )?;
-    core.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
+    exec_ignore_missing_table(
+        core,
+        "DELETE FROM projects WHERE id = ?1",
+        [project.as_str()],
+    )?;
     Ok(())
 }
 
