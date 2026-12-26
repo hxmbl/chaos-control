@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# STRM-996: packaged macOS app startup smoke test.
+#
+# Launches the bundled dev app with an isolated data directory and smoke-mode
+# environment (see crates/app/src/smoke.rs), then verifies the explicit
+# stdout markers and a clean exit for both picker scenarios: dismissing the
+# startup picker (stays in the no-project state) and confirming a valid
+# project folder. Crashes, panics, unsuccessful exits and failure to shut
+# down cleanly fail the test. A bounded wait is only a failure guard —
+# success is decided by the markers and the exit code, never the timeout.
+#
+# Usage: scripts/macos-smoke   (bundles the dev app first if needed;
+#       see README.md, "macOS startup smoke test")
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "scripts/macos-smoke only supports macOS." >&2
+  exit 1
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')}"
+APP_DIR="$TARGET_DIR/dev-app/Chaos Control (Dev).app"
+BIN="$APP_DIR/Contents/MacOS/chaos-control"
+
+if [[ ! -x "$BIN" ]]; then
+  echo "==> bundling dev app first (scripts/dev-app --no-launch)"
+  "$ROOT/scripts/dev-app" --no-launch
+fi
+
+# Portable bounded wait (macOS has no GNU timeout): success is still decided
+# by the markers and exit code below, this only guards against a hang.
+run_bounded() {
+  local seconds="$1"; shift
+  "$@" &
+  local pid=$!
+  local deadline=$((SECONDS + seconds))
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      kill "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null
+      return 124
+    fi
+    sleep 0.2
+  done
+  wait "$pid"
+}
+
+fail=0
+run_case() {
+  local name="$1" mode="$2"
+  local data out project picker code ok
+  data="$(mktemp -d "${TMPDIR:-/tmp}/cc-smoke-data.XXXXXX")"
+  out="$(mktemp "${TMPDIR:-/tmp}/cc-smoke-out.XXXXXX")"
+  project="$(mktemp -d "${TMPDIR:-/tmp}/cc-smoke-project.XXXXXX")"
+  # Deterministic agent runtime on any machine (including CI runners with no
+  # agent harnesses installed): detection off, one harness pinned to
+  # /usr/bin/true. No agent session opens during the smoke run, so the stub
+  # command is never meaningfully used; it only makes the startup directory
+  # picker appear, which requires a started runtime.
+  cat >"$data/agents.json" <<'JSON'
+{
+  "detect": false,
+  "harnesses": {
+    "vibe": { "command": "/usr/bin/true" }
+  }
+}
+JSON
+  picker="$mode"
+  if [[ "$mode" == confirm* ]]; then
+    picker="confirm:$project"
+  fi
+  echo "==> case: $name"
+  export CHAOS_CONTROL_DATA="$data"
+  export CHAOS_CONTROL_SMOKE=1
+  export CHAOS_CONTROL_SMOKE_PICKER="$picker"
+  set +e
+  run_bounded 90 "$BIN" >"$out" 2>&1
+  code=$?
+  set -e
+  unset CHAOS_CONTROL_DATA CHAOS_CONTROL_SMOKE CHAOS_CONTROL_SMOKE_PICKER
+
+  ok=1
+  if [[ $code -ne 0 ]]; then
+    echo "    FAIL: exit code $code (want 0; 124 = timeout guard, >128 = signal/crash)"
+    ok=0
+  fi
+  if ! grep -q "CHAOS_CONTROL_SMOKE: startup-window-opened" "$out"; then
+    echo "    FAIL: missing startup-window-opened marker"
+    ok=0
+  fi
+  if [[ "$mode" == dismiss ]]; then
+    if ! grep -q "CHAOS_CONTROL_SMOKE: picker-dismissed" "$out"; then
+      echo "    FAIL: missing picker-dismissed marker"
+      ok=0
+    fi
+  else
+    if ! grep -q "CHAOS_CONTROL_SMOKE: picker-confirmed:" "$out"; then
+      echo "    FAIL: missing picker-confirmed marker"
+      ok=0
+    fi
+  fi
+  if grep -qi "panicked at" "$out"; then
+    echo "    FAIL: panic in process output"
+    ok=0
+  fi
+
+  if [[ $ok -eq 1 ]]; then
+    echo "    PASS"
+  else
+    fail=1
+    echo "    --- process output ---"
+    cat "$out"
+    echo "    --- end output ---"
+  fi
+  rm -rf "$data" "$out" "$project"
+}
+
+run_case "dismissing the startup picker stays in the no-project state" dismiss
+run_case "confirming a valid folder opens it as a project" confirm
+
+if [[ $fail -ne 0 ]]; then
+  echo "macOS startup smoke: FAILURES" >&2
+  exit 1
+fi
+echo "macOS startup smoke: all cases passed"

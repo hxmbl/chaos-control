@@ -107,3 +107,5 @@ jobs:
       - run: cargo build --workspace --locked
       - name: Bundle dev app
         run: scripts/dev-app --no-launch
+      - name: macOS startup smoke (STRM-996)
+        run: scripts/macos-smoke

@@ -76,6 +76,7 @@ On macOS, Xcode (for the Metal shader compiler) is enough.
 cargo run                    # debug build
 cargo run --release          # what performance should be judged on
 ./scripts/dev-app            # macOS: build + bundle + launch a real .app (stable icon/bundle id)
+./scripts/macos-smoke        # macOS: packaged-app startup smoke test (STRM-996)
 CHAOS_DEMO_MESSAGES=100000 cargo run --release   # fill #main with synthetic history
 CHAOS_DEMO_CHANNELS=12 cargo run --release      # add sample channels to the sidebar
 ```
@@ -87,6 +88,25 @@ Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D
 After cloning, run `git config core.hooksPath .githooks` to enable the local hooks: pre-commit scans staged files for secrets and also runs fmt + clippy; pre-push runs fmt + clippy.
 
 Permission mediation is still being finished (STRM-612): native OpenCode v2 asks the user through a permission pane and records outcomes; on ACP, read/search/think requests are auto-allowed and other approval-required requests are surfaced to the user or denied. Coverage is listed in [docs/agents.md](docs/agents.md) ("Permission evidence matrix").
+
+### macOS startup smoke test (STRM-996)
+
+`scripts/macos-smoke` launches the bundled dev app with an isolated data
+directory and smoke mode, then verifies the explicit `CHAOS_CONTROL_SMOKE: …`
+stdout markers and a clean exit for both startup-picker scenarios: dismissing
+the picker (stays in the no-project state) and confirming a valid folder
+(opens it as a project). It bundles the dev app first if needed:
+
+```sh
+./scripts/macos-smoke
+```
+
+Smoke mode is env-gated and off by default (see `crates/app/src/smoke.rs`):
+`CHAOS_CONTROL_SMOKE=1` prints markers on stdout and quits cleanly after a
+few seconds; `CHAOS_CONTROL_SMOKE_PICKER=dismiss|confirm:<path>` drives the
+startup directory picker. CI runs it in the macOS Build job. If the app
+cannot open a window in your environment (headless session or missing
+permissions), run it from a normal logged-in macOS session.
 
 ### Layout
 
