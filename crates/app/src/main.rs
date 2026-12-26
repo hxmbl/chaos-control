@@ -129,10 +129,6 @@ fn main() {
             })
             .detach();
 
-            cx.on_action(|_: &Quit, cx| {
-                debug::log(debug::Level::Info, "shutdown", "quit requested");
-                cx.quit();
-            });
             cx.on_action(|_: &RevealLogFolder, _cx| reveal_log_folder());
             cx.on_action(|_: &CopyRecentLogs, cx| copy_recent_logs(cx));
             cx.set_menus(vec![gpui::Menu {
@@ -197,17 +193,6 @@ fn main() {
             // The menu bar item is disabled for now (see tray.rs).
             #[cfg(target_os = "macos")]
             dock::init();
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
-                    debug::log(
-                        debug::Level::Info,
-                        "shutdown",
-                        "last window closed; quitting",
-                    );
-                    cx.quit();
-                }
-            })
-            .detach();
 
             let core = match core {
                 Ok(core) => {
@@ -226,6 +211,8 @@ fn main() {
                 Err(e) => {
                     debug::log(debug::Level::Error, "startup", format!("{e}"));
                     refused::open(e.to_string().into(), cx);
+                    // No store exists on this path, so quit directly.
+                    cx.on_action(|_: &Quit, cx| cx.quit());
                     return;
                 }
             };
@@ -238,6 +225,28 @@ fn main() {
                 Some(link) => store.update(cx, |store, cx| store.attach_core(link, cx)),
                 None => store.update(cx, |store, cx| store.load_sample_history(cx)),
             }
+            // #207: quit runs the core's graceful shutdown first, so the
+            // per-step shutdown lines land between "quit requested" and
+            // "application quitting"; without a runtime it quits at once.
+            let quitting = std::rc::Rc::new(std::cell::Cell::new(false));
+            let quit_store = store.clone();
+            let quit_flag = quitting.clone();
+            cx.on_action(move |_: &Quit, cx| {
+                debug::log(debug::Level::Info, "shutdown", "quit requested");
+                quit_gracefully(&quit_store, &quit_flag, cx);
+            });
+            let quit_store = store.clone();
+            cx.on_window_closed(move |cx| {
+                if cx.windows().is_empty() {
+                    debug::log(
+                        debug::Level::Info,
+                        "shutdown",
+                        "last window closed; quitting",
+                    );
+                    quit_gracefully(&quit_store, &quitting, cx);
+                }
+            })
+            .detach();
             if let Some(count) = demo_count("CHAOS_DEMO_MESSAGES") {
                 store.update(cx, |store, cx| store.load_demo_history(count, cx));
             }
@@ -294,6 +303,32 @@ fn main() {
 /// `CHAOS_DEMO_MESSAGES=100000` fills #main with synthetic history, for checking
 /// that scrolling stays smooth with very large channels. `CHAOS_DEMO_CHANNELS=12`
 /// adds sample issue channels, for checking the sidebar's list as it grows.
+/// Quits through the core's graceful shutdown when a runtime is attached
+/// (#207): awaits `Core::shutdown` — whose per-step count lines land between
+/// "quit requested" and "application quitting" — before `cx.quit()`. Quitting
+/// then waits for session close and cleanup, bounded by the existing
+/// timeouts. Without a runtime it quits immediately, and repeated quit
+/// requests are ignored once one is in flight.
+fn quit_gracefully(
+    store: &gpui::Entity<store::ChatStore>,
+    quitting: &std::rc::Rc<std::cell::Cell<bool>>,
+    cx: &mut App,
+) {
+    if quitting.replace(true) {
+        return;
+    }
+    match store.read(cx).core_handle() {
+        Some(core) => {
+            cx.spawn(async move |cx| {
+                core.shutdown().await;
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
+        None => cx.quit(),
+    }
+}
+
 /// Menu/command: reveal the log folder in the OS file manager.
 fn reveal_log_folder() {
     match debug::log_dir() {

@@ -283,6 +283,9 @@ enum Cmd {
     RevalidationPasses {
         reply: oneshot::Sender<u64>,
     },
+    /// Stops the actor after closing sessions and finishing held removals.
+    /// Re-enters itself after each awaited stage so the actor keeps answering
+    /// engine checks; every stage logs its counts (#207).
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -1230,6 +1233,7 @@ impl Core {
             worktree_operations: worktree_operations.clone(),
             pending_removals: HashMap::new(),
             cleanup_handoffs: Vec::new(),
+            shutdown_step: ShutdownStep::Idle,
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -2778,6 +2782,23 @@ struct Actor {
     /// awaits them so their engine check and git step complete before the
     /// actor stops answering (STRM-981).
     cleanup_handoffs: Vec<tokio::task::JoinHandle<()>>,
+    /// Shutdown step machine (#207): which stage of Cmd::Shutdown ran last.
+    shutdown_step: ShutdownStep,
+}
+
+/// Shutdown step machine (#207): the Shutdown command re-enters itself after
+/// each awaited stage so the actor keeps answering engine checks, and every
+/// stage logs its counts before the next one begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShutdownStep {
+    /// No shutdown in progress; the run loop still releases held removals.
+    Idle,
+    /// Sessions drained and closing; the removals step comes next and always
+    /// logs its counts, even when all are zero.
+    SessionsClosing,
+    /// The removals step ran once; later entries log only when something
+    /// moved.
+    RemovalsWaiting,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2990,9 +3011,10 @@ impl Actor {
     /// checkout the agent selected again in the meantime is kept. The git
     /// step runs off the actor under the worktree lock and repeats every
     /// removal check, so work added after the request still refuses.
-    fn run_pending_removals(&mut self) {
+    /// Returns how many removals were handed to the background worker.
+    fn run_pending_removals(&mut self) -> usize {
         if !self.alive || self.pending_removals.is_empty() {
-            return;
+            return 0;
         }
         let ready: Vec<_> = self
             .pending_removals
@@ -3006,6 +3028,7 @@ impl Actor {
             })
             .map(|(key, _)| *key)
             .collect();
+        let handed = ready.len();
         for key in ready {
             let Some((_, mut plan)) = self.pending_removals.remove(&key) else {
                 continue;
@@ -3061,6 +3084,7 @@ impl Actor {
             });
             self.cleanup_handoffs.push(handle);
         }
+        handed
     }
 
     /// Invalidates a session after its selected worktree changes. Opening
@@ -3168,8 +3192,12 @@ impl Actor {
 
             self.apply_effects();
             // After effects, so a session closed by a timer (an idle close
-            // after an interrupt, say) also releases its held removal.
-            self.run_pending_removals();
+            // after an interrupt, say) also releases its held removal. During
+            // shutdown the Shutdown command runs them itself, so its step
+            // logs see every handoff (#207).
+            if self.shutdown_step == ShutdownStep::Idle {
+                self.run_pending_removals();
+            }
         }
     }
 
@@ -3568,63 +3596,135 @@ impl Actor {
                     let _ = reply.send(r);
                 });
             }
-            Cmd::Shutdown(reply) => {
+            Cmd::Shutdown(reply) => match self.shutdown_step {
                 // STRM-981 ordering: sessions close first, then deferred
                 // removals run, and only then does the actor stop. A live
                 // session still holding a checkout keeps its removal
                 // deferred, so no handoff exists yet; closing the sessions
                 // first releases that hold so run_pending_removals can hand
                 // the removal off instead of the pending entry being
-                // dropped when the actor stops.
-                let in_flight: Vec<String> = self
-                    .slots
-                    .iter()
-                    .map(|((a, c), slot)| {
-                        let state = match &slot.state {
-                            SlotState::Opening { .. } => "opening",
-                            SlotState::Ready { .. } => "ready",
-                        };
-                        format!("agent={a} channel={c} state={state}")
-                    })
-                    .collect();
-                chaos_log::log(
-                    chaos_log::Level::Info,
-                    "chaos-core.host",
-                    format!(
-                        "shutdown slots={} in_flight=[{}]",
-                        in_flight.len(),
-                        in_flight.join(", ")
-                    ),
-                );
-                for (_, slot) in self.slots.drain() {
-                    self.tokens.revoke(&slot.token);
-                    if let SlotState::Ready { session, .. } = slot.state {
-                        tokio::spawn(async move { session.close().await });
+                // dropped when the actor stops. Each stage logs its counts
+                // (#207) and re-enters this command once its tasks finish,
+                // so the actor keeps answering their engine checks.
+                ShutdownStep::Idle => {
+                    self.shutdown_step = ShutdownStep::SessionsClosing;
+                    let in_flight: Vec<String> = self
+                        .slots
+                        .iter()
+                        .map(|((a, c), slot)| {
+                            let state = match &slot.state {
+                                SlotState::Opening { .. } => "opening",
+                                SlotState::Ready { .. } => "ready",
+                            };
+                            format!("agent={a} channel={c} state={state}")
+                        })
+                        .collect();
+                    chaos_log::log(
+                        chaos_log::Level::Debug,
+                        "chaos-core.host",
+                        format!(
+                            "shutdown slots={} in_flight=[{}]",
+                            in_flight.len(),
+                            in_flight.join(", ")
+                        ),
+                    );
+                    let mut sessions = Vec::new();
+                    for (_, slot) in self.slots.drain() {
+                        self.tokens.revoke(&slot.token);
+                        if let SlotState::Ready { session, .. } = slot.state {
+                            sessions.push(session);
+                        }
                     }
-                }
-                // Release any ready held removals and wait for their
-                // background handoffs while the actor can still answer the
-                // engine checks they make. If more handoffs were spawned
-                // meanwhile, this command re-enters with the same reply
-                // once they finish.
-                self.run_pending_removals();
-                let handoffs = std::mem::take(&mut self.cleanup_handoffs);
-                if handoffs.is_empty() {
-                    self.finish_shutdown(reply);
-                } else {
+                    chaos_log::log(
+                        chaos_log::Level::Info,
+                        "chaos-core.host",
+                        format!("shutdown: sessions_to_close={}", sessions.len()),
+                    );
+                    // close() returns (), so a task that fails to finish is
+                    // the only observable close error.
+                    let closes: Vec<_> = sessions
+                        .into_iter()
+                        .map(|session| tokio::spawn(async move { session.close().await }))
+                        .collect();
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
-                        for handle in handoffs {
-                            let _ = handle.await;
+                        let mut closed = 0usize;
+                        let mut errors = 0usize;
+                        for handle in closes {
+                            match handle.await {
+                                Ok(()) => closed += 1,
+                                Err(error) => {
+                                    errors += 1;
+                                    chaos_log::log(
+                                        chaos_log::Level::Warn,
+                                        "chaos-core.host",
+                                        format!("shutdown: session close failed error={error}"),
+                                    );
+                                }
+                            }
                         }
+                        chaos_log::log(
+                            chaos_log::Level::Info,
+                            "chaos-core.host",
+                            format!("shutdown: sessions_closed={closed} errors={errors}"),
+                        );
                         let _ = tx.send(Cmd::Shutdown(reply));
                     });
                 }
-            }
+                ShutdownStep::SessionsClosing | ShutdownStep::RemovalsWaiting => {
+                    let first_removals_step = self.shutdown_step == ShutdownStep::SessionsClosing;
+                    self.shutdown_step = ShutdownStep::RemovalsWaiting;
+                    // Release any ready held removals and wait for their
+                    // background handoffs while the actor can still answer
+                    // the engine checks they make. If more handoffs were
+                    // spawned meanwhile, this command re-enters with the same
+                    // reply once they finish.
+                    let pending = self.pending_removals.len();
+                    let handed = self.run_pending_removals();
+                    let handoffs = std::mem::take(&mut self.cleanup_handoffs);
+                    // The first removals step always logs, even when every
+                    // count is zero: a silent skip and a silent success must
+                    // not look identical (#207). Later entries log only when
+                    // something moved.
+                    if first_removals_step || pending > 0 || handed > 0 || !handoffs.is_empty() {
+                        chaos_log::log(
+                            chaos_log::Level::Info,
+                            "chaos-core.host",
+                            format!("shutdown: pending_removals_found={pending}"),
+                        );
+                        chaos_log::log(
+                            chaos_log::Level::Info,
+                            "chaos-core.host",
+                            format!("shutdown: removals_handed_to_worker={handed}"),
+                        );
+                        chaos_log::log(
+                            chaos_log::Level::Info,
+                            "chaos-core.host",
+                            format!("shutdown: jobs_waited_on={}", handoffs.len()),
+                        );
+                    }
+                    if handoffs.is_empty() {
+                        self.finish_shutdown(reply);
+                    } else {
+                        let tx = self.tx.clone();
+                        tokio::spawn(async move {
+                            for handle in handoffs {
+                                let _ = handle.await;
+                            }
+                            let _ = tx.send(Cmd::Shutdown(reply));
+                        });
+                    }
+                }
+            },
         }
     }
 
     fn finish_shutdown(&mut self, reply: oneshot::Sender<()>) {
+        chaos_log::log(
+            chaos_log::Level::Info,
+            "chaos-core.host",
+            "shutdown: quitting",
+        );
         self.alive = false;
         let _ = reply.send(());
     }
