@@ -3569,11 +3569,44 @@ impl Actor {
                 });
             }
             Cmd::Shutdown(reply) => {
+                // STRM-981 ordering: sessions close first, then deferred
+                // removals run, and only then does the actor stop. A live
+                // session still holding a checkout keeps its removal
+                // deferred, so no handoff exists yet; closing the sessions
+                // first releases that hold so run_pending_removals can hand
+                // the removal off instead of the pending entry being
+                // dropped when the actor stops.
+                let in_flight: Vec<String> = self
+                    .slots
+                    .iter()
+                    .map(|((a, c), slot)| {
+                        let state = match &slot.state {
+                            SlotState::Opening { .. } => "opening",
+                            SlotState::Ready { .. } => "ready",
+                        };
+                        format!("agent={a} channel={c} state={state}")
+                    })
+                    .collect();
+                chaos_log::log(
+                    chaos_log::Level::Info,
+                    "chaos-core.host",
+                    format!(
+                        "shutdown slots={} in_flight=[{}]",
+                        in_flight.len(),
+                        in_flight.join(", ")
+                    ),
+                );
+                for (_, slot) in self.slots.drain() {
+                    self.tokens.revoke(&slot.token);
+                    if let SlotState::Ready { session, .. } = slot.state {
+                        tokio::spawn(async move { session.close().await });
+                    }
+                }
                 // Release any ready held removals and wait for their
                 // background handoffs while the actor can still answer the
-                // engine checks they make (STRM-981). If more handoffs were
-                // spawned meanwhile, this command re-enters with the same
-                // reply once they finish.
+                // engine checks they make. If more handoffs were spawned
+                // meanwhile, this command re-enters with the same reply
+                // once they finish.
                 self.run_pending_removals();
                 let handoffs = std::mem::take(&mut self.cleanup_handoffs);
                 if handoffs.is_empty() {
@@ -3592,32 +3625,6 @@ impl Actor {
     }
 
     fn finish_shutdown(&mut self, reply: oneshot::Sender<()>) {
-        let in_flight: Vec<String> = self
-            .slots
-            .iter()
-            .map(|((a, c), slot)| {
-                let state = match &slot.state {
-                    SlotState::Opening { .. } => "opening",
-                    SlotState::Ready { .. } => "ready",
-                };
-                format!("agent={a} channel={c} state={state}")
-            })
-            .collect();
-        chaos_log::log(
-            chaos_log::Level::Info,
-            "chaos-core.host",
-            format!(
-                "shutdown slots={} in_flight=[{}]",
-                in_flight.len(),
-                in_flight.join(", ")
-            ),
-        );
-        for (_, slot) in self.slots.drain() {
-            self.tokens.revoke(&slot.token);
-            if let SlotState::Ready { session, .. } = slot.state {
-                tokio::spawn(async move { session.close().await });
-            }
-        }
         self.alive = false;
         let _ = reply.send(());
     }

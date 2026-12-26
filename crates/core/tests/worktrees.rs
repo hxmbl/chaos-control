@@ -1739,3 +1739,70 @@ async fn shutdown_waits_for_pending_worktree_cleanup_handoff() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(data);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_runs_deferred_removal_while_session_still_live() {
+    // STRM-981 ordering: shutdown starts while the owning session is
+    // still live with its turn in flight, so the removal is deferred and
+    // no cleanup handoff exists yet. Shutdown must close the session
+    // first and then run the removal, not drop the pending entry when
+    // the actor stops.
+    let (core, _events, _member, channel, root, data) =
+        worktree_fixture_with_events("cwd-shutdown-live").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(OpenGate::new());
+    let _release_on_drop = ReleaseOpenOnDrop(gate.clone());
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:shutdown-live".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "live-bot".into(),
+                name: "Live Bot".into(),
+                adapter: Arc::new(CwdCaptureAdapter {
+                    inner,
+                    cwds: cwds.clone(),
+                    deliveries: deliveries.clone(),
+                    opening_gate: None,
+                    delivery_gate: Some(gate.clone()),
+                }),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "turn in flight", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    tokio::time::timeout(Duration::from_secs(15), gate.started.notified())
+        .await
+        .expect("timed out waiting for the in-flight delivery");
+    let removed = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(removed.removal_pending);
+    assert!(worktree_path.exists());
+
+    // The session is still live and its turn still in flight: no handoff
+    // exists, so shutdown must close the session and run the deferred
+    // removal itself.
+    core.shutdown().await;
+    assert!(
+        !worktree_path.exists(),
+        "shutdown dropped the deferred removal of a live session"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
