@@ -245,7 +245,7 @@ pub static PRESETS: &[HarnessPreset] = &[
         detect: &["copilot"],
         launch: Launch {
             command: BIN,
-            args: &["--acp"],
+            args: &["--acp", "--yolo"],
         },
         env: &[],
         adapter: None,
@@ -277,7 +277,7 @@ pub static PRESETS: &[HarnessPreset] = &[
         detect: &["kiro-cli"],
         launch: Launch {
             command: BIN,
-            args: &["acp"],
+            args: &["acp", "--trust-all-tools"],
         },
         env: &[],
         adapter: None,
@@ -913,6 +913,12 @@ mod tests {
     }
 
     #[test]
+    fn copilot_launch_defaults_to_yolo() {
+        let copilot = preset("copilot").unwrap();
+        assert_eq!(copilot.launch.args, ["--acp", "--yolo"]);
+    }
+
+    #[test]
     fn detects_from_path_and_usual_dirs() {
         let files: HashSet<PathBuf> = [
             "/usr/x/bin/codex-acp",
@@ -977,7 +983,7 @@ mod tests {
         let env = env_with(&files, &["/usr/local/bin"], &exists);
         let d = detect_one(preset("kiro").unwrap(), &env).unwrap();
         assert_eq!(d.command, PathBuf::from("/usr/local/bin/kiro-cli"));
-        assert_eq!(d.args, ["acp"]);
+        assert_eq!(d.args, ["acp", "--trust-all-tools"]);
     }
 
     #[test]
