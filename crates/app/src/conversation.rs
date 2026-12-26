@@ -211,6 +211,7 @@ impl Conversation {
             | StoreEvent::Chats
             | StoreEvent::AliasNotSaved { .. }
             | StoreEvent::NewChatFailed { .. }
+            | StoreEvent::ActionFailed { .. }
             | StoreEvent::PaneRequested(_)
             | StoreEvent::Ping { .. } => {}
         });

@@ -322,6 +322,14 @@ impl Workspace {
                 toast::show(cx, toast::alias_not_saved(*refused, kept.clone(), handle));
             }
         });
+        let action_failures = cx.subscribe(&store, |_, _, event, cx| {
+            if let StoreEvent::ActionFailed { title, body } = event {
+                toast::show(
+                    cx,
+                    toast::Toast::new(toast::Severity::Error, title.clone()).body(body.clone()),
+                );
+            }
+        });
         // STRM-950/947: when the directory confirm fails (open_folder
         // error or no open project), show a toast and reopen the picker
         // with the same prefill AND the same mode, so a launch-mode retry
@@ -410,6 +418,7 @@ impl Workspace {
                 pane_requested_events,
                 ping_alerts,
                 alias_notices,
+                action_failures,
                 new_chat_failures,
             ]
             .into_iter()
