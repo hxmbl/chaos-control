@@ -2329,6 +2329,17 @@ impl ChatStore {
         self.append(self.selected, vec![message], cx);
     }
 
+    /// The core handle for the quit path (#207): the quit action awaits
+    /// `Core::shutdown` before quitting, so the per-step shutdown logs appear
+    /// between "quit requested" and "application quitting". Covers both the
+    /// attached core and a core running with no project opened.
+    pub fn core_handle(&self) -> Option<chaos_core::host::Core> {
+        self.core
+            .as_ref()
+            .map(|attached| attached.link.core.clone())
+            .or_else(|| self.no_project_core.as_ref().map(|link| link.core.clone()))
+    }
+
     /// Puts core behind the launch project: its channels replace the sample
     /// ones (each project has its own #main), the picker lists core's
     /// projects, its agents join Agent Status, #main's history loads and its
