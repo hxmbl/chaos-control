@@ -1136,6 +1136,16 @@ fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Whether `cwd` is `checkout` or lies inside it, resolving symlinks when
+/// both exist (STRM-979). A session whose cwd is inside a checkout loses
+/// its working directory if that checkout is removed.
+fn cwd_in_checkout(cwd: &std::path::Path, checkout: &std::path::Path) -> bool {
+    match (cwd.canonicalize(), checkout.canonicalize()) {
+        (Ok(cwd), Ok(checkout)) => cwd.starts_with(checkout),
+        _ => cwd.starts_with(checkout),
+    }
+}
+
 impl Core {
     /// Starts the runtime on the current tokio runtime. Returns the handle and
     /// the stream of UI events.
@@ -1219,6 +1229,7 @@ impl Core {
             revalidation_passes: 0,
             worktree_operations: worktree_operations.clone(),
             pending_removals: HashMap::new(),
+            cleanup_handoffs: Vec::new(),
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -2705,6 +2716,9 @@ enum SlotState {
 struct Slot {
     epoch: u64,
     token: String,
+    /// The directory this session was opened in. Held removals must wait
+    /// for every session whose cwd is inside their checkout (STRM-979).
+    cwd: PathBuf,
     state: SlotState,
     /// Opened on an adapter that a later startup registration replaced
     /// (STRM-857). The turn it is running finishes there; the next dispatch
@@ -2760,6 +2774,10 @@ struct Actor {
     /// epoch of that session. Each is deleted once that session is gone
     /// (#189 review).
     pending_removals: HashMap<(MemberId, ChannelId), (u64, crate::engine::WorktreePlan)>,
+    /// In-flight background tasks that finish a held removal. Shutdown
+    /// awaits them so their engine check and git step complete before the
+    /// actor stops answering (STRM-981).
+    cleanup_handoffs: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Keeps a human's display name addressable as `@name` (STRM-644 follow-up).
@@ -2889,12 +2907,15 @@ impl Actor {
     }
 
     /// Whether removing `plan`'s checkout now could pull the working
-    /// directory out from under a turn (#189 review). That is the case
-    /// while a removal of the same checkout is already held, or while the
-    /// agent's session for this channel runs in that checkout and is
-    /// running a turn or still opening (its queued turn starts when the
-    /// open completes, and git runs off the actor). Such a removal is
-    /// checked now and deleted once that session is gone.
+    /// directory out from under a session (#189 review, STRM-979). That is
+    /// the case while a removal of the same checkout is already held, or
+    /// while any open session's cwd is inside that checkout: another
+    /// agent's `AgentSpec.cwd` override can point into it even when its own
+    /// selected worktree is elsewhere. An opening session counts too, since
+    /// its queued turn starts as soon as the open completes and git runs
+    /// off the actor. For the owning session, also consider its currently
+    /// selected worktree, which can be chosen after the session opened.
+    /// Such a removal is checked now and deleted once those sessions are gone.
     fn removal_must_wait(
         &self,
         agent: MemberId,
@@ -2911,24 +2932,34 @@ impl Actor {
         {
             return Ok(true);
         }
-        let busy = match self.slots.get(&(agent, channel)).map(|slot| &slot.state) {
-            None => false,
-            // Its queued turn starts as soon as the open completes, which
-            // can happen while git deletes the checkout.
-            Some(SlotState::Opening { .. }) => true,
-            Some(SlotState::Ready { .. }) => self
-                .engine
-                .store()
-                .in_flight_batch(agent, channel)?
-                .is_some(),
-        };
-        if !busy {
-            return Ok(false);
+        let owner_key = (agent, channel);
+        let owner_worktree_cwd = self.selected_worktree_cwd(agent, channel)?;
+        for (key, slot) in &self.slots {
+            let in_checkout = cwd_in_checkout(&slot.cwd, &plan.path)
+                || (*key == owner_key
+                    && owner_worktree_cwd
+                        .as_deref()
+                        .is_some_and(|cwd| cwd_in_checkout(cwd, &plan.path)));
+            if !in_checkout {
+                continue;
+            }
+            if *key == owner_key {
+                let busy = match &slot.state {
+                    SlotState::Opening { .. } => true,
+                    SlotState::Ready { .. } => self
+                        .engine
+                        .store()
+                        .in_flight_batch(agent, channel)?
+                        .is_some(),
+                };
+                if busy {
+                    return Ok(true);
+                }
+            } else {
+                return Ok(true);
+            }
         }
-        let Some(cwd) = self.selected_worktree_cwd(agent, channel)? else {
-            return Ok(false);
-        };
-        Ok(same_dir(&cwd, &plan.path))
+        Ok(false)
     }
 
     /// Records a removal accepted under [`Self::removal_must_wait`]
@@ -2954,18 +2985,25 @@ impl Actor {
             .or_insert((epoch, plan));
     }
 
-    /// Deletes held worktrees whose session has closed or been replaced.
-    /// A checkout the agent selected again in the meantime is kept. The
-    /// git step runs off the actor under the worktree lock and repeats
-    /// every removal check, so work added after the request still refuses.
+    /// Deletes held worktrees once their owning session is gone and no open
+    /// session's cwd is inside the checkout (#189 review, STRM-979). A
+    /// checkout the agent selected again in the meantime is kept. The git
+    /// step runs off the actor under the worktree lock and repeats every
+    /// removal check, so work added after the request still refuses.
     fn run_pending_removals(&mut self) {
-        if self.pending_removals.is_empty() {
+        if !self.alive || self.pending_removals.is_empty() {
             return;
         }
         let ready: Vec<_> = self
             .pending_removals
             .iter()
-            .filter(|(key, (epoch, _))| self.slots.get(*key).map(|slot| slot.epoch) != Some(*epoch))
+            .filter(|(key, (epoch, plan))| {
+                self.slots.get(*key).map(|slot| slot.epoch) != Some(*epoch)
+                    && !self
+                        .slots
+                        .values()
+                        .any(|slot| cwd_in_checkout(&slot.cwd, &plan.path))
+            })
             .map(|(key, _)| *key)
             .collect();
         for key in ready {
@@ -2976,7 +3014,8 @@ impl Actor {
             let operations = self.worktree_operations.clone();
             let tx = self.tx.clone();
             let (agent, channel) = key;
-            tokio::spawn(async move {
+            let display_path = plan.path.display().to_string();
+            let handle = tokio::spawn(async move {
                 let _guard = operations.lock_owned().await;
                 // Re-read the selection under the lock: a create that held
                 // the lock may have chosen this checkout again.
@@ -3000,18 +3039,27 @@ impl Actor {
                     return;
                 }
                 let result = tokio::task::spawn_blocking(move || plan.run_git()).await;
-                let category = match result {
+                let (category, error) = match result {
                     Ok(Ok(_)) => return,
-                    Ok(Err(_)) => "git",
-                    Err(_) => "background_task",
+                    Ok(Err(error)) => ("git", error),
+                    Err(error) => ("background_task", format!("git task failed: {error}")),
                 };
                 chaos_log::log_with(
                     chaos_log::Level::Warn,
                     "chaos-core.host",
-                    format_args!("deferred worktree removal failed kind={category}"),
+                    format_args!("deferred worktree removal failed kind={category} error={error}"),
                     chaos_log::Context::new().agent(agent).channel(channel),
                 );
+                // Surface the leftover checkout in the room, not just the
+                // warning log (STRM-980).
+                let note = format!(
+                    "Worktree cleanup failed for {display_path}: {error}. The checkout was left on disk."
+                );
+                let _ = tx.send(Cmd::Engine(Box::new(move |engine, now| {
+                    let _ = engine.system_note(now, channel, &note);
+                })));
             });
+            self.cleanup_handoffs.push(handle);
         }
     }
 
@@ -3521,36 +3569,57 @@ impl Actor {
                 });
             }
             Cmd::Shutdown(reply) => {
-                let in_flight: Vec<String> = self
-                    .slots
-                    .iter()
-                    .map(|((a, c), slot)| {
-                        let state = match &slot.state {
-                            SlotState::Opening { .. } => "opening",
-                            SlotState::Ready { .. } => "ready",
-                        };
-                        format!("agent={a} channel={c} state={state}")
-                    })
-                    .collect();
-                chaos_log::log(
-                    chaos_log::Level::Info,
-                    "chaos-core.host",
-                    format!(
-                        "shutdown slots={} in_flight=[{}]",
-                        in_flight.len(),
-                        in_flight.join(", ")
-                    ),
-                );
-                for (_, slot) in self.slots.drain() {
-                    self.tokens.revoke(&slot.token);
-                    if let SlotState::Ready { session, .. } = slot.state {
-                        tokio::spawn(async move { session.close().await });
-                    }
+                // Release any ready held removals and wait for their
+                // background handoffs while the actor can still answer the
+                // engine checks they make (STRM-981). If more handoffs were
+                // spawned meanwhile, this command re-enters with the same
+                // reply once they finish.
+                self.run_pending_removals();
+                let handoffs = std::mem::take(&mut self.cleanup_handoffs);
+                if handoffs.is_empty() {
+                    self.finish_shutdown(reply);
+                } else {
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        for handle in handoffs {
+                            let _ = handle.await;
+                        }
+                        let _ = tx.send(Cmd::Shutdown(reply));
+                    });
                 }
-                self.alive = false;
-                let _ = reply.send(());
             }
         }
+    }
+
+    fn finish_shutdown(&mut self, reply: oneshot::Sender<()>) {
+        let in_flight: Vec<String> = self
+            .slots
+            .iter()
+            .map(|((a, c), slot)| {
+                let state = match &slot.state {
+                    SlotState::Opening { .. } => "opening",
+                    SlotState::Ready { .. } => "ready",
+                };
+                format!("agent={a} channel={c} state={state}")
+            })
+            .collect();
+        chaos_log::log(
+            chaos_log::Level::Info,
+            "chaos-core.host",
+            format!(
+                "shutdown slots={} in_flight=[{}]",
+                in_flight.len(),
+                in_flight.join(", ")
+            ),
+        );
+        for (_, slot) in self.slots.drain() {
+            self.tokens.revoke(&slot.token);
+            if let SlotState::Ready { session, .. } = slot.state {
+                tokio::spawn(async move { session.close().await });
+            }
+        }
+        self.alive = false;
+        let _ = reply.send(());
     }
 
     fn add_agent(
@@ -3943,7 +4012,7 @@ impl Actor {
             agent,
             channel,
             handle: entry.handle.clone(),
-            cwd,
+            cwd: cwd.clone(),
             chat_tools: ChatToolsEndpoint {
                 url: self.mcp_url.clone(),
                 token: token.clone(),
@@ -3968,6 +4037,7 @@ impl Actor {
             Slot {
                 epoch,
                 token,
+                cwd,
                 state: SlotState::Opening { queued: Some(d) },
                 retire: false,
             },
