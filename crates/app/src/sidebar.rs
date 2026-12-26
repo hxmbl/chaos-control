@@ -184,14 +184,6 @@ impl Sidebar {
                 cx,
             )
         });
-        let delete_button = hovered.then(|| {
-            Self::delete_project_button(
-                project.id.clone(),
-                key,
-                SharedString::from(format!("Delete project {}", project.name)),
-                cx,
-            )
-        });
         let mark = project.mark.clone();
         let name = SharedString::from(chat.name.clone());
         let project_name = SharedString::from(project.name.clone());
@@ -284,8 +276,7 @@ impl Sidebar {
                             }),
                     )
                 })
-                .children(archive_button)
-                .children(delete_button),
+                .children(archive_button),
         )
     }
 
@@ -346,9 +337,9 @@ impl Sidebar {
         )
     }
 
-    /// A project with no channels: still a way to open it, since
-    /// `view_project` gives it a #main if it is somehow missing.
-    fn render_empty_project(
+    /// Project-level control row: opens the project and exposes project
+    /// actions (archive/delete) without tying deletion to a chat row.
+    fn render_project_header(
         &self,
         project: &ChatProject,
         can_open: bool,
@@ -468,12 +459,10 @@ impl Render for Sidebar {
         if !current.is_empty() {
             rows.push(Self::section_label("Active", cx).into_any_element());
             for project in &current {
-                if project.chats.is_empty() {
-                    rows.push(
-                        self.render_empty_project(project, can_open, cx)
-                            .into_any_element(),
-                    );
-                }
+                rows.push(
+                    self.render_project_header(project, can_open, cx)
+                        .into_any_element(),
+                );
                 for chat in &project.chats {
                     let is_selected = project.current && chat.channel == selected;
                     rows.push(
@@ -503,12 +492,10 @@ impl Render for Sidebar {
                 .into_any_element(),
             );
             for project in &others {
-                if project.chats.is_empty() {
-                    rows.push(
-                        self.render_empty_project(project, can_open, cx)
-                            .into_any_element(),
-                    );
-                }
+                rows.push(
+                    self.render_project_header(project, can_open, cx)
+                        .into_any_element(),
+                );
                 for chat in &project.chats {
                     rows.push(
                         self.render_chat(project, chat, false, false, can_open, cx)

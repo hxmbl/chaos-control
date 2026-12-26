@@ -266,6 +266,8 @@ pub enum StoreEvent {
         prefill: String,
         launch: bool,
     },
+    /// A user action failed; show a toast.
+    ActionFailed { title: Arc<str>, body: Arc<str> },
     /// Request to open a pane with the given content (STRM-952 delete
     /// confirm). The workspace opens the pane host with this content.
     PaneRequested(PaneContent),
@@ -4050,6 +4052,11 @@ impl ChatStore {
         };
         let core = attached.link.core.clone();
         let Some(project_id_owned) = chaos_core::types::ProjectId::parse(project_id) else {
+            cx.emit(StoreEvent::ActionFailed {
+                title: Arc::from("Could not delete project"),
+                body: Arc::from("Invalid project id."),
+            });
+            cx.notify();
             return;
         };
         let was_open = attached
@@ -4063,26 +4070,40 @@ impl ChatStore {
         cx.spawn(async move |this, cx| {
             let result = core.delete_project(project_id_owned).await;
             this.update(cx, |store, cx| {
-                if let Ok(true) = result {
-                    // Clean up recents.
-                    let mut rec = recents::load(&data);
-                    rec.remove(&project_id_owned_str);
-                    let _ = recents::save(&data, &rec);
+                match result {
+                    Ok(true) => {
+                        // Clean up recents.
+                        let mut rec = recents::load(&data);
+                        rec.remove(&project_id_owned_str);
+                        let _ = recents::save(&data, &rec);
 
-                    if was_open {
-                        // The deleted project was open: take the attached
-                        // link, clear its open project, and re-attach as
-                        // no-project so the catalog is shown.
-                        if let Some(mut attached) = store.core.take() {
-                            attached.link.open = None;
-                            attached.link.confirm = None;
-                            attached.link.human = None;
-                            attached.link.agents = Vec::new();
-                            attached.link.dormant = Vec::new();
-                            store.attach_core(attached.link, cx);
+                        if was_open {
+                            // The deleted project was open: take the attached
+                            // link, clear its open project, and re-attach as
+                            // no-project so the catalog is shown.
+                            if let Some(mut attached) = store.core.take() {
+                                attached.link.open = None;
+                                attached.link.confirm = None;
+                                attached.link.human = None;
+                                attached.link.agents = Vec::new();
+                                attached.link.dormant = Vec::new();
+                                store.attach_core(attached.link, cx);
+                            }
                         }
+                        store.refresh_chats(cx);
                     }
-                    store.refresh_chats(cx);
+                    Ok(false) => {
+                        cx.emit(StoreEvent::ActionFailed {
+                            title: Arc::from("Could not delete project"),
+                            body: Arc::from("Project was not found."),
+                        });
+                    }
+                    Err(err) => {
+                        cx.emit(StoreEvent::ActionFailed {
+                            title: Arc::from("Could not delete project"),
+                            body: Arc::from(err),
+                        });
+                    }
                 }
                 cx.notify();
             })

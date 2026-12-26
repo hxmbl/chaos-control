@@ -322,6 +322,14 @@ impl Workspace {
                 toast::show(cx, toast::alias_not_saved(*refused, kept.clone(), handle));
             }
         });
+        let action_failures = cx.subscribe(&store, |_, _, event, cx| {
+            if let StoreEvent::ActionFailed { title, body } = event {
+                toast::show(
+                    cx,
+                    toast::Toast::new(toast::Severity::Error, title.clone()).body(body.clone()),
+                );
+            }
+        });
         // STRM-950/947: when the directory confirm fails (open_folder
         // error or no open project), show a toast and reopen the picker
         // with the same prefill AND the same mode, so a launch-mode retry
@@ -410,6 +418,7 @@ impl Workspace {
                 pane_requested_events,
                 ping_alerts,
                 alias_notices,
+                action_failures,
                 new_chat_failures,
             ]
             .into_iter()
@@ -1218,5 +1227,45 @@ mod tests {
     fn column_widens_with_the_window_within_bounds() {
         assert_eq!(centre_column(px(800.), px(0.), px(0.)).2, COLUMN_MIN);
         assert_eq!(centre_column(px(3000.), px(0.), px(0.)).2, COLUMN_MAX);
+    }
+
+    #[gpui::test]
+    async fn no_project_startup_constructs_and_renders(cx: &mut gpui::TestAppContext) {
+        let data =
+            std::env::temp_dir().join(format!("cc-startup-no-project-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+
+        let link = crate::agents::start_with_in(
+            crate::agents::AgentsConfig::default(),
+            Vec::new(),
+            data.join("agents.json"),
+            data.clone(),
+            None,
+        )
+        .expect("core should start without a project");
+        assert!(link.open.is_none());
+
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        let store = cx.update(|cx| cx.new(|_| ChatStore::new(model::sample())));
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.attach_core(link, cx));
+        });
+
+        assert!(cx.read(|cx| store.read(cx).selected_channel().is_none()));
+        assert_eq!(
+            cx.read(|cx| store.read(cx).send_route()),
+            crate::store::SendRoute::Unwired
+        );
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(store.clone(), window, cx));
+        assert!(cx.debug_bounds("no-project-empty").is_some());
+
+        drop(workspace);
+        drop(store);
+        let _ = std::fs::remove_dir_all(data);
     }
 }

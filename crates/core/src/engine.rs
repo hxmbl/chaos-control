@@ -2274,11 +2274,13 @@ impl Engine {
     /// runs its harness's default model — a default names no model
     /// (the grouping key `default@<harness>` is not one), so it can
     /// never satisfy model diversity at the gate (STRM-342).
+    /// Prefers the session-reported model (STRM-940) when present,
+    /// since that is what the harness actually ran.
     fn model_key(&self, member: MemberId) -> Result<Option<Arc<str>>, PostError> {
         let mm = crate::roster::model_member(self.conn(), member)
             .map_err(|e| PostError::Store(e.to_string()))?;
         Ok(mm.and_then(|mm| {
-            let id = mm.model.as_deref()?;
+            let id = mm.reported_model.as_deref().or(mm.model.as_deref())?;
             let info = crate::harness::ModelInfo::new(Some(id), mm.model_name.as_ref());
             Some(Arc::from(crate::harness::model_key(&mm.harness, &info)))
         }))
@@ -3109,6 +3111,11 @@ impl Engine {
                     models: info.models.clone(),
                 })));
             }
+        }
+        if let Some(model) = info.model.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = self
+                .store
+                .tx(|c| crate::roster::set_reported_model(c, agent, Some(model)));
         }
         self.publish_status(agent, channel);
     }

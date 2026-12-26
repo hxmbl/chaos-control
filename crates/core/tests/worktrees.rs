@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chaos_core::{
     acp::{AcpAdapter, FnTransport},
-    engine::PostError,
+    engine::{CoreEvent, PostError},
     fake::{self, FakeAgent},
     host::{AgentSpec, Core, HostConfig, ManualClock},
     lifecycle::LifecycleState,
@@ -46,6 +46,20 @@ async fn worktree_fixture(
     std::path::PathBuf,
     std::path::PathBuf,
 ) {
+    let (core, _events, member, channel, root, data) = worktree_fixture_with_events(name).await;
+    (core, member, channel, root, data)
+}
+
+async fn worktree_fixture_with_events(
+    name: &str,
+) -> (
+    Core,
+    tokio::sync::mpsc::UnboundedReceiver<chaos_core::engine::CoreEvent>,
+    chaos_core::types::MemberId,
+    chaos_core::types::ChannelId,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -70,7 +84,7 @@ async fn worktree_fixture(
         ],
     );
 
-    let (core, _events) = Core::start(
+    let (core, events) = Core::start(
         HostConfig {
             db: Some(data.clone()),
             ..HostConfig::default()
@@ -84,7 +98,7 @@ async fn worktree_fixture(
         .unwrap();
     let channel = main_channel(&core).await.id;
     let human = core.human("bot", "Bot", channel).await.unwrap();
-    (core, human.id, channel, root, data)
+    (core, events, human.id, channel, root, data)
 }
 
 fn gate_worktree_git(root: &std::path::Path, started: &std::path::Path, release: &std::path::Path) {
@@ -1235,6 +1249,18 @@ async fn wait_deliveries(deliveries: &AtomicUsize, n: usize) {
     }
 }
 
+async fn wait_live_tokens(core: &Core, n: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while core.live_tokens() != n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {n} live tokens, got {}",
+            core.live_tokens()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_open_ignores_worktree_outside_current_project_root() {
     let (core, _member, channel, root, data) = worktree_fixture("cwd-moved-root").await;
@@ -1385,6 +1411,398 @@ async fn session_invalidates_when_planner_clears_stale_selection() {
     assert_eq!(cwds.lock().unwrap().len(), 3);
 
     core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_removal_waits_for_other_session_in_checkout() {
+    // STRM-979: an explicit cwd override into the held checkout keeps it
+    // alive even after the owning turn ends.
+    let (core, _events, _member, channel, root, data) =
+        worktree_fixture_with_events("cwd-other-session").await;
+    std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+    git(&root, &["add", ".gitignore"]);
+    git(&root, &["commit", "-qm", "ignore"]);
+
+    let make_adapter = |transport: &str,
+                        cwds: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+                        deliveries: Arc<AtomicUsize>,
+                        gate: Arc<OpenGate>| {
+        let fake = FakeAgent::new(script(json!({"turns": []})));
+        let inner = AcpAdapter::new(Arc::new(FnTransport(transport.into(), move || {
+            fake::in_process(fake.clone())
+        })));
+        CwdCaptureAdapter {
+            inner,
+            cwds,
+            deliveries,
+            opening_gate: None,
+            delivery_gate: Some(gate),
+        }
+    };
+
+    let cwds_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries_a = Arc::new(AtomicUsize::new(0));
+    let gate_a = Arc::new(OpenGate::new());
+    let _release_a = ReleaseOpenOnDrop(gate_a.clone());
+    let owner = core
+        .add_agent(
+            AgentSpec {
+                handle: "owner-bot".into(),
+                name: "Owner Bot".into(),
+                adapter: Arc::new(make_adapter(
+                    "fake:other-session-owner",
+                    cwds_a.clone(),
+                    deliveries_a.clone(),
+                    gate_a.clone(),
+                )),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let worktree = core
+        .worktree(owner.id, channel, false, false)
+        .await
+        .unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+    let subdir = worktree_path.join("ignored");
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let cwds_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries_b = Arc::new(AtomicUsize::new(0));
+    let gate_b = Arc::new(OpenGate::new());
+    let _release_b = ReleaseOpenOnDrop(gate_b.clone());
+    let other = core
+        .add_agent(
+            AgentSpec {
+                handle: "other-bot".into(),
+                name: "Other Bot".into(),
+                adapter: Arc::new(make_adapter(
+                    "fake:other-session-other",
+                    cwds_b.clone(),
+                    deliveries_b.clone(),
+                    gate_b.clone(),
+                )),
+                cwd: Some(subdir.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    for member in [owner.id, other.id] {
+        core.set_agent_lifecycle(member, LifecycleState::Active, false)
+            .await
+            .unwrap();
+    }
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "both go", None).await.unwrap();
+    wait_cwd_captures(&cwds_a, 1).await;
+    wait_cwd_captures(&cwds_b, 1).await;
+    assert_eq!(cwds_a.lock().unwrap()[0], worktree_path);
+    assert_eq!(cwds_b.lock().unwrap()[0], subdir);
+    tokio::time::timeout(Duration::from_secs(15), gate_a.started.notified())
+        .await
+        .expect("timed out waiting for owner delivery");
+    tokio::time::timeout(Duration::from_secs(15), gate_b.started.notified())
+        .await
+        .expect("timed out waiting for other delivery");
+
+    // `force` permits the ignored subdir; removal still has to wait.
+    let removed = core.worktree(owner.id, channel, true, true).await.unwrap();
+    assert!(!removed.removed);
+    assert!(removed.removal_pending);
+    assert!(worktree_path.exists());
+
+    gate_a.release.notify_one();
+    wait_live_tokens(&core, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        worktree_path.exists(),
+        "another session's cwd is inside this checkout"
+    );
+
+    // Give the other agent its own worktree so its busy session retires at
+    // the turn boundary, then let that turn finish.
+    core.worktree(other.id, channel, false, false)
+        .await
+        .unwrap();
+    gate_b.release.notify_one();
+    wait_live_tokens(&core, 0).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while worktree_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred removal never ran after the other session closed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_deferred_removal_is_surfaced_to_the_user() {
+    // STRM-980: a deferred removal that fails leaves a system note in the
+    // room, not just a Warn log.
+    let (core, mut events, _member, channel, root, data) =
+        worktree_fixture_with_events("cwd-failed-cleanup").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(OpenGate::new());
+    let _release_on_drop = ReleaseOpenOnDrop(gate.clone());
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:failed-cleanup".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "fail-cleanup-bot".into(),
+                name: "Fail Cleanup Bot".into(),
+                adapter: Arc::new(CwdCaptureAdapter {
+                    inner,
+                    cwds: cwds.clone(),
+                    deliveries: deliveries.clone(),
+                    opening_gate: None,
+                    delivery_gate: Some(gate.clone()),
+                }),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "turn in flight", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    tokio::time::timeout(Duration::from_secs(15), gate.started.notified())
+        .await
+        .expect("timed out waiting for the in-flight delivery");
+
+    let removed = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(removed.removal_pending);
+    // Make the checkout dirty while the removal is held so the deferred
+    // git step refuses it.
+    std::fs::write(worktree_path.join("README.md"), "dirty\n").unwrap();
+
+    gate.release.notify_one();
+    let path_text = worktree_path.display().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut surfaced = false;
+    loop {
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            events.recv(),
+        )
+        .await
+        {
+            Ok(Some(CoreEvent::Message(m)))
+                if m.body.contains("Worktree cleanup failed") && m.body.contains(&path_text) =>
+            {
+                surfaced = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        surfaced,
+        "failed deferred removal must post a system note naming the checkout"
+    );
+    assert!(
+        worktree_path.exists(),
+        "a failed removal keeps the checkout"
+    );
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_pending_worktree_cleanup_handoff() {
+    // STRM-981: shutdown must not stop the actor while a deferred-removal
+    // handoff still needs it for its engine check.
+    let (core, _events, _member, channel, root, data) =
+        worktree_fixture_with_events("cwd-shutdown-handoff").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(OpenGate::new());
+    let _release_on_drop = ReleaseOpenOnDrop(gate.clone());
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:shutdown-handoff".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "handoff-bot".into(),
+                name: "Handoff Bot".into(),
+                adapter: Arc::new(CwdCaptureAdapter {
+                    inner,
+                    cwds: cwds.clone(),
+                    deliveries: deliveries.clone(),
+                    opening_gate: None,
+                    delivery_gate: Some(gate.clone()),
+                }),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "turn in flight", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    tokio::time::timeout(Duration::from_secs(15), gate.started.notified())
+        .await
+        .expect("timed out waiting for the in-flight delivery");
+    let removed = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(removed.removal_pending);
+
+    // Gate a create so the shared worktree-operation lock is held when the
+    // held removal is released into its background handoff.
+    let other_fake = FakeAgent::new(script(json!({"turns": []})));
+    let other_inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:shutdown-other".into(),
+        move || fake::in_process(other_fake.clone()),
+    )));
+    let other = core
+        .add_agent(
+            AgentSpec {
+                handle: "handoff-other".into(),
+                name: "Handoff Other".into(),
+                adapter: Arc::new(CwdCaptureAdapter {
+                    inner: other_inner,
+                    cwds: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    deliveries: Arc::new(AtomicUsize::new(0)),
+                    opening_gate: None,
+                    delivery_gate: None,
+                }),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let started = root.join("create-started");
+    let release = root.join("release-create");
+    let mut release_hook = ReleaseHook::new(&release);
+    gate_worktree_git(&root, &started, &release);
+    let creating_core = core.clone();
+    let create = tokio::spawn(async move {
+        creating_core
+            .worktree(other.id, channel, false, false)
+            .await
+    });
+    wait_for_file(&started).await;
+
+    gate.release.notify_one();
+    wait_live_tokens(&core, 0).await;
+    assert!(worktree_path.exists());
+
+    release_hook.release();
+    core.shutdown().await;
+    assert!(
+        !worktree_path.exists(),
+        "shutdown dropped the pending cleanup handoff"
+    );
+    let _ = create.await;
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_runs_deferred_removal_while_session_still_live() {
+    // STRM-981 ordering: shutdown starts while the owning session is
+    // still live with its turn in flight, so the removal is deferred and
+    // no cleanup handoff exists yet. Shutdown must close the session
+    // first and then run the removal, not drop the pending entry when
+    // the actor stops.
+    let (core, _events, _member, channel, root, data) =
+        worktree_fixture_with_events("cwd-shutdown-live").await;
+    let cwds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(OpenGate::new());
+    let _release_on_drop = ReleaseOpenOnDrop(gate.clone());
+    let fake = FakeAgent::new(script(json!({"turns": []})));
+    let inner = AcpAdapter::new(Arc::new(FnTransport(
+        "fake:shutdown-live".into(),
+        move || fake::in_process(fake.clone()),
+    )));
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: "live-bot".into(),
+                name: "Live Bot".into(),
+                adapter: Arc::new(CwdCaptureAdapter {
+                    inner,
+                    cwds: cwds.clone(),
+                    deliveries: deliveries.clone(),
+                    opening_gate: None,
+                    delivery_gate: Some(gate.clone()),
+                }),
+                cwd: Some(root.clone()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    let worktree = core.worktree(bot.id, channel, false, false).await.unwrap();
+    let worktree_path = std::path::PathBuf::from(worktree.path.as_deref().unwrap());
+    core.set_agent_lifecycle(bot.id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    let hx = core.human("hx", "Hx", channel).await.unwrap();
+    core.post(hx.id, channel, "turn in flight", None)
+        .await
+        .unwrap();
+    wait_cwd_captures(&cwds, 1).await;
+    tokio::time::timeout(Duration::from_secs(15), gate.started.notified())
+        .await
+        .expect("timed out waiting for the in-flight delivery");
+    let removed = core.worktree(bot.id, channel, true, false).await.unwrap();
+    assert!(removed.removal_pending);
+    assert!(worktree_path.exists());
+
+    // The session is still live and its turn still in flight: no handoff
+    // exists, so shutdown must close the session and run the deferred
+    // removal itself.
+    core.shutdown().await;
+    assert!(
+        !worktree_path.exists(),
+        "shutdown dropped the deferred removal of a live session"
+    );
+
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(data);
 }
