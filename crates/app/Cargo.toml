@@ -28,6 +28,9 @@ uuid = { version = "1", features = ["v4"] }
 pulldown-cmark.workspace = true
 syntect.workspace = true
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 # Dock icon (src/dock.rs), macOS only. The menu bar item (src/tray.rs) is
 # disabled for now; re-add futures, image and tray-icon 0.24.2 to bring it back.
 [target.'cfg(target_os = "macos")'.dependencies]

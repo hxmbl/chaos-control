@@ -1489,6 +1489,7 @@ fn menu_item(
 
 fn no_project_empty(t: &ui::Theme) -> AnyElement {
     div()
+        .debug_selector(|| "no-project-empty".to_string())
         .size_full()
         .flex()
         .items_center()
