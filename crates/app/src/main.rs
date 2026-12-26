@@ -27,6 +27,7 @@ mod right_sidebar;
 mod search;
 mod settings;
 mod sidebar;
+mod smoke;
 mod store;
 mod terminal;
 mod titlebar;
@@ -104,6 +105,10 @@ fn main() {
     // The agent runtime, when a harness is installed or an agents.json
     // exists (see agents.rs).
     let core = agents::start();
+
+    // STRM-996: env-gated smoke mode for the packaged-app startup smoke
+    // test; off unless CHAOS_CONTROL_SMOKE=1.
+    let smoke = smoke::SmokeConfig::from_env();
 
     Application::new()
         .with_assets(ui::Assets)
@@ -262,6 +267,17 @@ fn main() {
                 Ok(_) => {
                     debug::log(debug::Level::Success, "startup", "window opened");
                     cx.activate(true);
+                    if let Some(smoke) = smoke {
+                        // STRM-996: explicit marker for the smoke harness,
+                        // then a clean self-quit after the picker action and
+                        // any project open have had time to settle.
+                        smoke::mark("startup-window-opened");
+                        cx.spawn(async move |cx| {
+                            cx.background_executor().timer(smoke.quit_delay).await;
+                            let _ = cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    }
                 }
                 Err(err) => {
                     debug::log(

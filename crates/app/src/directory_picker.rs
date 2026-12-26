@@ -102,6 +102,28 @@ impl DirectoryPicker {
         });
         window.focus(&self.input.focus_handle(cx));
         cx.notify();
+
+        // STRM-996: in smoke mode, drive the picker through its normal
+        // dismiss/confirm paths with no human at the keyboard.
+        if let Some(action) = crate::smoke::picker_action_from_env() {
+            match action {
+                crate::smoke::PickerAction::Dismiss => {
+                    self.close(cx);
+                    crate::smoke::mark("picker-dismissed");
+                }
+                crate::smoke::PickerAction::Confirm(path) => {
+                    // Fill the field the way Browse does, then confirm
+                    // through the normal path (validation included).
+                    self.input.update(cx, |input, cx| {
+                        input.clear(cx);
+                        let text: SharedString = path.to_string_lossy().to_string().into();
+                        input.restore_draft_state(text, 0..0, false, cx);
+                    });
+                    self.confirm(cx);
+                    crate::smoke::mark(&format!("picker-confirmed:{}", path.display()));
+                }
+            }
+        }
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
