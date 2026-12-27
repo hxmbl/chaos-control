@@ -62,11 +62,12 @@ use crate::approval::{
     ApprovalOutcomeState, ApprovalProvider, ApprovalRequest, ApprovalResolution, ApprovalScope,
     ProviderOption, next_request_id,
 };
+use crate::execution_mode::OperationKind;
 use crate::harness::ModelInfo;
 use crate::protected_paths::{
     self, PathClassification, PathMatchContext, ProtectedPathsHandle, operation_from_acp_kind,
 };
-use crate::types::{BatchId, ChannelId, MemberId};
+use crate::types::{BatchId, ChannelId, MemberId, ProjectId};
 
 /// How to reach the agent process.
 pub trait AcpTransport: Send + Sync {
@@ -961,6 +962,10 @@ fn v1_now_ms() -> u64 {
 /// Surfaces an approval-required request to the user via [`ApprovalBroker`] and
 /// answers with the option the user picked. Fails closed when no user decision
 /// is available, so nothing approval-required is ever auto-allowed.
+/// `kind` is the harness's operation kind (never the title) and `project` the
+/// session's project; both ride in the request context so the broker can apply
+/// the execution mode (STRM-920 slice 1).
+#[allow(clippy::too_many_arguments)]
 async fn v1_broker_answer(
     req: &v1::RequestPermissionRequest,
     agent: MemberId,
@@ -968,6 +973,8 @@ async fn v1_broker_answer(
     turn: Option<BatchId>,
     broker: Arc<dyn ApprovalBroker>,
     classification: &PathClassification,
+    kind: OperationKind,
+    project: Option<ProjectId>,
 ) -> v1::RequestPermissionResponse {
     let now = v1_now_ms();
     let cc_request_id = next_request_id("acp-v1", req.session_id.0.as_ref());
@@ -1005,7 +1012,11 @@ async fn v1_broker_answer(
                 .collect(),
         },
         requested_at: now,
-        context: Some(serde_json::json!({ "path_policy": classification })),
+        context: Some(serde_json::json!({
+            "path_policy": classification,
+            "operation_kind": kind.as_str(),
+            "project": project.as_ref().map(|p| p.as_str()),
+        })),
         grantable: false,
     };
     let decision = match broker.request_decision(request).await {
@@ -1120,6 +1131,7 @@ async fn answer_v1(
     policy: &ProtectedPathsHandle,
     cwd: &std::path::Path,
     tracked: Option<&TrackedToolCall>,
+    project: Option<ProjectId>,
 ) -> v1::RequestPermissionResponse {
     if let Some(allow) = v1_chat_tool_allow(req) {
         return allow;
@@ -1130,7 +1142,20 @@ async fn answer_v1(
         return select_allow_v1(req);
     }
     match approval_broker {
-        Some(broker) => v1_broker_answer(req, agent, channel, turn, broker, &classification).await,
+        Some(broker) => {
+            let kind = v1_operation(req, tracked);
+            v1_broker_answer(
+                req,
+                agent,
+                channel,
+                turn,
+                broker,
+                &classification,
+                kind,
+                project,
+            )
+            .await
+        }
         None => v1_cancelled(),
     }
 }
@@ -1197,6 +1222,7 @@ async fn run_v1(
     let t_main = tracker.clone();
     let session_cwd = req.cwd.clone();
     let protected_paths = req.protected_paths.clone();
+    let project = req.project.clone();
 
     let result = Client
         .builder()
@@ -1251,6 +1277,7 @@ async fn run_v1(
                 let approval_broker = approval_broker.clone();
                 let session_cwd = session_cwd.clone();
                 let protected_paths = protected_paths.clone();
+                let project = project.clone();
                 async move |r: v1::RequestPermissionRequest, responder, _cx| {
                     let (turn, accepted, tracked) = {
                         let mut tracker = t_perm.lock().expect("lock");
@@ -1270,6 +1297,7 @@ async fn run_v1(
                             &protected_paths,
                             &session_cwd,
                             tracked.as_ref(),
+                            project.clone(),
                         )
                         .await,
                     )

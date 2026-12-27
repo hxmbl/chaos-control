@@ -570,9 +570,15 @@ answer").
 Permission mediation is being finished incrementally under STRM-612. Chaos
 Control owns request identity, the decision and the recorded outcome; adapters
 preserve the provider's own choice semantics and do not invent options.
-There is no permission-mode API: `ask-all` and `accept-edits` are
-**unsupported/unverified**, are not offered, and no provider callback is
-auto-answered to imitate a mode.
+Execution modes (STRM-920 slice 1, presets per STRM-1010) are wired into the
+approval broker: `ask-all` (default), `accept-edits` and `yolo` decide whether
+a grantable permission request is auto-allowed or surfaced as a card. Modes
+only ever loosen the baseline for operations the 922/923/925 hard edges
+already consider safe — a hard edge always asks in every mode, stored rules
+win in every mode, and unknown operation kinds fail closed. Chaos Control
+still never calls `session/set_mode` or any provider mode endpoint: the
+hybrid adapter enforces CC's policy on top of the harness's own permission
+asks (STRM-921 decision, 2026-12-16).
 
 The approval broker persists an outcome before publishing it. A failed store
 write keeps the request ID blocked for replay in that process (the decision may
@@ -701,6 +707,38 @@ cannot overwrite it.
   requests record the rule in `approval_rule_hits` (`cc_request_id`,
   `rule_id`, `action`) and the log, and count as resolved for the replay
   guard. Tests: `approval_rules.rs` unit tests, `tests/approval_grants.rs`.
+- **Execution modes (STRM-920 slice 1 / STRM-1010).** Modes are stored as
+  overrides in `core.db` (`execution_mode_overrides`) at four scopes —
+  per-model default (per model member), workspace, project and chat — and
+  resolved most-specific first: chat > project > workspace > model default >
+  ask-all. The mode in effect is resolved per request, so a change applies to
+  new requests only and never approves queued work. Changes are human-only:
+  the Settings pane ("Execution mode", `mode ask-all|accept-edits|yolo`,
+  `mode default` to clear, project scope) and the Core API
+  (`Core::set_execution_mode`) are the only write paths — no MCP tool, no
+  agent chat path, and a future `/yolo` must route through the same gate.
+  Every change is audited in `execution_mode_changes` (who, when, scope, old
+  and new mode). The broker auto-allows a grantable request when the resolved
+  mode's verdict allows its operation kind: `accept-edits` allows
+  edits/deletes/moves (commands still ask — the command queue is STRM-926,
+  out of slice 1); `yolo` allows every known kind. Hard edges decided earlier
+  by `grants_apply_to`/`hard_edges_clear` (protected paths 922, side-effect
+  chat gates 923, delegation 744, missing or protected path classification)
+  always ask, and an unclassified operation (command/fetch/unknown kind) with
+  no exposed target path also always asks — `matched.is_empty()` alone does
+  not prove exposure. Stored allow/ask/deny rules are evaluated first and win
+  in every mode. Providers with no live-verified mode contract (the
+  `HostConfig::mode_verified_providers` list, default
+  `execution_mode::LIVE_VERIFIED_PROVIDERS`, currently empty) fail closed:
+  modes have no effect on their requests until a harness and protocol version
+  are verified live. Tests: `execution_mode.rs` unit tests,
+  `tests/execution_modes.rs` (pins the ACP v1 provider through the host
+  config); live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in)
+  **verified** with its session mode pinned to `read-only`
+  (`INITIAL_AGENT_MODE=read-only` / `session/set_mode`) — asks carry kind +
+  rawInput and the allow round trip works; without the pin it emits no asks
+  and auto-runs (unsupported as configured). Enabling modes is pending the
+  per-harness vs per-provider pinning decision (PR #224).
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,
@@ -737,7 +775,7 @@ not real-orchestrator evidence.
 | Approval grants and rules (`approval_rules.rs`, `host.rs`, STRM-925/1012) | `request_decision` computes `grantable` (not chat_mcp, not delegated, path classification present, no protected targets/reason, concrete command for unclassified ops, provider allow-once exists); stored allow/ask/deny rules evaluate only when grantable; card grants `grant:once/session/always` and provider `always` map to a one-time allow plus a stored rule in `approval_rules`; grants never apply to protected paths (922), side-effect gates (923) or delegated contexts (744) | Auto-decided: `Selected` allow-once/reject with `actor=rule:<id>`; card grants: `Selected` provider one-time choice plus `approval_rules` row; outcomes recorded by adapters as before; hit recorded in `approval_rule_hits` | `approval_rules.rs` unit tests (segments, glob, precedence, protected/delegated exemption, input parsing); `tests/approval_grants.rs` (session grant answered once then reused without a card, protected paths always ask and refuse grant tokens, command pattern allow/deny/revoke, agent-scoped always grant + protected still asks, chat_mcp gate never grantable) |
 | Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
-| `ask-all` / `accept-edits` | No mode handling or `session/set_mode`/mode-config mutation in product code; no permission-mode API in adapters | Supported by adapter/code+test evidence; no mode API used, no auto-answer | n/a | Scope decision 2026-11-20; `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` asserts no `session/set_mode` sent on ACP replay; `tests/opencode_v2_approval.rs` `v2_no_mode_setting_requests_sent` asserts no mode endpoint is called, and `v2_permission_not_auto_answered_without_user_decision` asserts no auto-reply/outcome without a user decision. Real V2 probe (opencode v2.3.2 local `serve`): `/api/session/mode` and `/api/session/set_mode` exist (400 missing `sessionID`, not 404); CC never calls them. Hx signed off on this evidence bar for STRM-612 slice (4) on 2026-11-21. |
+| `ask-all` / `accept-edits` / `yolo` modes (STRM-920 slice 1) | No `session/set_mode`/mode-config mutation in product code (unchanged); modes are enforced CC-side in the broker: a grantable request is auto-allowed when the resolved mode's verdict allows its operation kind, else surfaced as a card. Hard edges (`hard_edges_clear`), unknown kinds, unexposed-path unclassified ops and stored rules behave identically in every mode | CC-mediated auto-decision (`actor=mode:<mode>`) for verified providers; card otherwise | Auto-decided outcomes recorded like rule decisions; `approval_rule_hits` only for rules | Slice 1 wired and fake-tested (`tests/execution_modes.rs`, pins ACP v1 via `HostConfig::mode_verified_providers`); `LIVE_VERIFIED_PROVIDERS` is empty until live verification, so modes are unsupported (no effect) on every provider until then. Live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in) **verified** when spawned with its session mode pinned to `read-only` (`INITIAL_AGENT_MODE=read-only` or `session/set_mode`) — it emits `session/request_permission` with kind + rawInput (protocol-exposed) and the allow-answer round trip works; without the pin (default `agent`/auto-review) it emits no asks and auto-runs even `rm`, so it is unsupported as configured. Enabling modes raises the per-harness vs per-provider pinning question (the gate checks the provider string only) — see PR #224. Scope decision 2026-11-20 stands: `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` and `tests/opencode_v2_approval.rs` still assert no mode endpoint is called — CC never calls provider mode APIs (pinning the harness's own session mode via ACP is the adapter contract, STRM-920 item 3, not a provider mode API). |
 
 ### Retained ACP guarantees
 

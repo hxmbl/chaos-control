@@ -29,6 +29,7 @@ use crate::{
         AgentStatus, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError, PostRequest,
         Reacted, StanceRequest,
     },
+    execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope, OperationKind},
     lifecycle::{
         ContextRefresh, ControlOutcome, DeliveryDecision, InterruptOutcome, LifecycleScope,
         LifecycleState, MembershipState, RefreshOutcome, SleepApplied,
@@ -107,6 +108,11 @@ pub struct HostConfig {
     pub bridge: Option<BridgeCommand>,
     /// Working directory for agents that don't set their own.
     pub default_cwd: PathBuf,
+    /// Providers with a live-verified execution-mode contract (STRM-920
+    /// slice 1). Defaults to [`crate::execution_mode::LIVE_VERIFIED_PROVIDERS`]
+    /// (empty until a harness and protocol version are verified live);
+    /// anything not listed fails closed and modes have no effect on it.
+    pub mode_verified_providers: Vec<String>,
 }
 
 impl Default for HostConfig {
@@ -117,6 +123,10 @@ impl Default for HostConfig {
             mcp_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             bridge: None,
             default_cwd: std::env::temp_dir(),
+            mode_verified_providers: crate::execution_mode::LIVE_VERIFIED_PROVIDERS
+                .iter()
+                .map(|p| p.to_string())
+                .collect(),
         }
     }
 }
@@ -404,6 +414,22 @@ pub(crate) struct RuntimeApprovalBroker {
     /// CC-owned approval rules (STRM-925), loaded from the store at start and
     /// kept in step with every add/remove/session retirement.
     rules: std::sync::Mutex<Vec<ApprovalRule>>,
+    /// Execution-mode overrides (STRM-920 slice 1), loaded from the store at
+    /// start and kept in step with every human mode change. Read per request
+    /// so a mode change applies to new requests only.
+    mode_overrides: std::sync::Mutex<Vec<ModeOverride>>,
+    /// Providers with a live-verified mode contract (STRM-920 slice 1), from
+    /// the host config. Anything not listed fails closed: modes have no
+    /// effect on its requests.
+    mode_verified_providers: Vec<String>,
+}
+
+/// What auto-decided an approval request: a stored rule (STRM-925) or the
+/// execution mode (STRM-920 slice 1). Rules keep their decision in every
+/// mode; the mode only auto-allows grantable requests no rule decided.
+enum AutoDecision {
+    Rule(Box<ApprovalRule>),
+    Mode(ExecutionMode),
 }
 
 /// State protected by `RuntimeApprovalBroker::outcomes`.
@@ -463,6 +489,11 @@ impl RuntimeApprovalBroker {
                 auto_resolved: HashSet::new(),
             }),
             rules: std::sync::Mutex::new(Vec::new()),
+            mode_overrides: std::sync::Mutex::new(Vec::new()),
+            mode_verified_providers: crate::execution_mode::LIVE_VERIFIED_PROVIDERS
+                .iter()
+                .map(|p| p.to_string())
+                .collect(),
         }
     }
 
@@ -477,6 +508,68 @@ impl RuntimeApprovalBroker {
         if let Ok(mut current) = self.rules.lock() {
             *current = rules;
         }
+    }
+
+    fn mode_overrides_snapshot(&self) -> Vec<ModeOverride> {
+        self.mode_overrides
+            .lock()
+            .map(|overrides| overrides.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn replace_mode_overrides(&self, overrides: Vec<ModeOverride>) {
+        if let Ok(mut current) = self.mode_overrides.lock() {
+            *current = overrides;
+        }
+    }
+
+    pub(crate) fn replace_mode_verified_providers(&mut self, providers: Vec<String>) {
+        self.mode_verified_providers = providers;
+    }
+
+    /// The execution mode in effect for one request, and the harness's
+    /// operation kind it carries. `None` when the provider has no
+    /// live-verified mode contract (fail closed: modes have no effect), the
+    /// request carries no kind, or an unclassified operation (command/fetch/
+    /// unknown kind) exposed no target path at all — 922 cannot prove such an
+    /// operation safe, so it keeps asking in every mode. Hard edges themselves
+    /// are excluded earlier by `grants_apply_to`.
+    fn mode_for_request(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Option<(ExecutionMode, OperationKind)> {
+        if !self
+            .mode_verified_providers
+            .iter()
+            .any(|p| p == request.provider.as_str())
+        {
+            return None;
+        }
+        let context = request.context.as_ref()?;
+        let kind = context
+            .get("operation_kind")
+            .and_then(|v| v.as_str())
+            .and_then(OperationKind::parse)?;
+        if let Some(classification) = approval_rules::path_classification(request)
+            && matches!(
+                classification.reason,
+                Some(crate::protected_paths::PathApprovalReason::UnclassifiedOperation)
+            )
+            && classification.targets.is_empty()
+        {
+            return None;
+        }
+        let project = context
+            .get("project")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let mode = crate::execution_mode::resolve_mode(
+            request.agent.0,
+            request.channel.0,
+            project.as_deref(),
+            &self.mode_overrides_snapshot(),
+        );
+        Some((mode, kind))
     }
 
     /// Sends a persist of one card-created rule to the engine. Returns an
@@ -1000,7 +1093,7 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             // answer the harness with.
             request.grantable = approval_rules::grants_apply_to(&request)
                 && request.choices.allow_once_choice().is_some();
-            let mut auto: Option<(ApprovalRule, Arc<str>)> = None;
+            let mut auto: Option<(AutoDecision, Arc<str>)> = None;
             let retired = {
                 let mut pending_state = self
                     .pending
@@ -1047,30 +1140,51 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                         match approval_rules::evaluate(&rules, &request) {
                             RuleDecision::Allow(rule) => {
                                 if let Some(choice) = request.choices.allow_once_choice() {
-                                    auto = Some((rule, choice));
+                                    auto = Some((AutoDecision::Rule(Box::new(rule)), choice));
                                 }
                             }
                             RuleDecision::Deny(rule) => {
                                 if let Some(choice) = request.choices.reject_choice() {
-                                    auto = Some((rule, choice));
+                                    auto = Some((AutoDecision::Rule(Box::new(rule)), choice));
                                 }
                             }
                             RuleDecision::Ask { .. } => {}
                         }
+                        // STRM-920 slice 1: when no stored rule decided the
+                        // request, the execution mode may auto-allow it. Rules
+                        // win in every mode — an explicit ask rule still asks,
+                        // and deny/allow rules keep their decision — and the
+                        // mode only ever auto-allows requests `grants_apply_to`
+                        // has already cleared of every hard edge (protected
+                        // paths, side-effect chat gates, delegated work).
+                        if auto.is_none()
+                            && let Some((mode, kind)) = self.mode_for_request(&request)
+                            && crate::execution_mode::mode_verdict(mode, kind)
+                                == crate::execution_mode::ModeVerdict::Allow
+                            && let Some(choice) = request.choices.allow_once_choice()
+                        {
+                            auto = Some((AutoDecision::Mode(mode), choice));
+                        }
                     }
-                    if let Some((rule, _)) = &auto {
+                    if let Some((source, _)) = &auto {
                         // The adapter records the provider outcome after
                         // replying (first recorder wins); `auto_resolved` keeps
                         // the replay guard closed in this process and the hit
-                        // row persists which rule decided it.
-                        chaos_log::log_with(
-                            chaos_log::Level::Info,
-                            "chaos-core.approval",
-                            format_args!(
+                        // row persists which rule decided it (rules only).
+                        let log = match source {
+                            AutoDecision::Rule(rule) => format!(
                                 "approval auto-decided rule={} action={}",
                                 rule.id,
                                 rule.action.as_str()
                             ),
+                            AutoDecision::Mode(mode) => {
+                                format!("approval auto-decided mode={}", mode.as_str())
+                            }
+                        };
+                        chaos_log::log_with(
+                            chaos_log::Level::Info,
+                            "chaos-core.approval",
+                            format_args!("{log}"),
                             approval_log_context(&request),
                         );
                         let mut outcomes = self.outcomes.lock().map_err(|_| {
@@ -1112,19 +1226,25 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 );
                 return Err(ApprovalBrokerError::new(error));
             }
-            if let Some((rule, choice)) = auto {
+            if let Some((source, choice)) = auto {
                 let decided_at = self.clock.now();
-                self.queue_rule_hit(RuleHit {
-                    cc_request_id: id.as_str().to_string(),
-                    rule_id: rule.id.clone(),
-                    action: rule.action,
-                    decided_at,
-                });
+                let actor = match &source {
+                    AutoDecision::Rule(rule) => {
+                        self.queue_rule_hit(RuleHit {
+                            cc_request_id: id.as_str().to_string(),
+                            rule_id: rule.id.clone(),
+                            action: rule.action,
+                            decided_at,
+                        });
+                        format!("rule:{}", rule.id)
+                    }
+                    AutoDecision::Mode(mode) => format!("mode:{}", mode.as_str()),
+                };
                 return Ok(ApprovalDecision {
                     cc_request_id: id,
                     decision: ApprovalDecisionKind::Selected { choice },
                     decided_at,
-                    actor: Some(Arc::from(format!("rule:{}", rule.id))),
+                    actor: Some(Arc::from(actor)),
                 });
             }
             chaos_log::log_with(
@@ -2313,13 +2433,19 @@ impl Core {
         let approval_rules = engine
             .approval_rules()
             .map_err(|e| format!("recover approval rules: {e}"))?;
-        let approvals = Arc::new(RuntimeApprovalBroker::new(
+        let mode_overrides = engine
+            .mode_overrides()
+            .map_err(|e| format!("recover execution mode overrides: {e}"))?;
+        let mut broker = RuntimeApprovalBroker::new(
             events_tx.clone(),
             Some(tx.clone()),
             clock.clone(),
             approval_outcomes,
-        ));
+        );
+        broker.replace_mode_verified_providers(config.mode_verified_providers.clone());
+        let approvals = Arc::new(broker);
         approvals.replace_rules(approval_rules);
+        approvals.replace_mode_overrides(mode_overrides);
         let tokens = Arc::new(Tokens::default());
         let caller_tx = tx.clone();
         let worktree_operations = Arc::new(tokio::sync::Mutex::new(()));
@@ -2461,6 +2587,57 @@ impl Core {
     pub async fn approval_rule_hits(&self) -> Result<Vec<RuleHit>, String> {
         self.with_engine(|engine, _| engine.approval_rule_hits().map_err(|e| e.to_string()))
             .await?
+    }
+
+    // ---------- execution modes (STRM-920 slice 1) ----------
+
+    /// The mode overrides now in effect, any scope.
+    pub async fn mode_overrides(&self) -> Result<Vec<ModeOverride>, String> {
+        self.with_engine(|engine, _| engine.mode_overrides().map_err(|e| e.to_string()))
+            .await?
+    }
+
+    /// The mode-change audit log, oldest first (who, when, scope, old/new).
+    pub async fn mode_changes(&self) -> Result<Vec<ModeChange>, String> {
+        self.with_engine(|engine, _| engine.mode_changes().map_err(|e| e.to_string()))
+            .await?
+    }
+
+    /// The mode in effect for one (member, channel) request.
+    pub async fn execution_mode(
+        &self,
+        member: MemberId,
+        channel: ChannelId,
+    ) -> Result<ExecutionMode, String> {
+        self.with_engine(move |engine, _| {
+            engine
+                .execution_mode(member, channel)
+                .map_err(|e| e.to_string())
+        })
+        .await?
+    }
+
+    /// Sets or clears the mode override at one scope. Human-only surface: the
+    /// app calls this; no MCP tool or agent chat path exists for modes, and a
+    /// future `/yolo` must route through here too. Every change is audited.
+    pub async fn set_execution_mode(
+        &self,
+        scope: ModeScope,
+        scope_id: &str,
+        mode: Option<ExecutionMode>,
+        actor: &str,
+    ) -> Result<Vec<ModeOverride>, String> {
+        let scope_id = scope_id.to_string();
+        let actor = actor.to_string();
+        let overrides = self
+            .with_engine(move |engine, now| {
+                engine
+                    .set_execution_mode(now, scope, &scope_id, mode, &actor)
+                    .map_err(|e| e.to_string())
+            })
+            .await??;
+        self.approvals.replace_mode_overrides(overrides.clone());
+        Ok(overrides)
     }
 
     /// Most recently recorded handling outcome for a provider permission.
@@ -5480,6 +5657,7 @@ impl Actor {
         let handle = entry.handle.clone();
         let adapter = entry.adapter.clone();
         let protected_paths = self.protected_paths_for_channel(channel);
+        let project = self.engine.store().project_for_channel(channel);
         let req = OpenSession {
             agent,
             channel,
@@ -5493,6 +5671,7 @@ impl Actor {
             events: sink,
             approval_broker: Some(self.approvals.clone()),
             protected_paths,
+            project,
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {

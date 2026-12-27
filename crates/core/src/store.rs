@@ -37,6 +37,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::{
     approval::{ApprovalId, ApprovalOutcome, ApprovalOutcomeState},
     approval_rules::{ApprovalRule, RuleAction, RuleHit, RuleScope},
+    execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope},
     lifecycle::{LifecycleState, MembershipState},
     types::*,
 };
@@ -1157,6 +1158,108 @@ impl Store {
                 rule_id,
                 action: RuleAction::parse(&action).unwrap_or(RuleAction::Ask),
                 decided_at: decided_at.max(0) as Millis,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// All stored execution-mode overrides (STRM-920 slice 1).
+    pub fn mode_overrides(&self) -> rusqlite::Result<Vec<ModeOverride>> {
+        let mut stmt = self.core.prepare(
+            "SELECT scope, scope_id, mode, updated_by, updated_at
+             FROM execution_mode_overrides ORDER BY scope, scope_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scope: String = row.get(0)?;
+            let mode: String = row.get(2)?;
+            Ok(ModeOverride {
+                scope: ModeScope::parse(&scope).unwrap_or(ModeScope::Model),
+                scope_id: row.get(1)?,
+                mode: ExecutionMode::parse(&mode).unwrap_or_default(),
+                updated_by: row.get(3)?,
+                updated_at: row.get::<_, i64>(4)?.max(0) as Millis,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Sets or clears (None) the mode override at one scope.
+    pub fn set_mode_override(
+        &mut self,
+        scope: ModeScope,
+        scope_id: &str,
+        mode: Option<ExecutionMode>,
+        updated_by: &str,
+        updated_at: Millis,
+    ) -> rusqlite::Result<()> {
+        self.tx(|conn| -> rusqlite::Result<()> {
+            match mode {
+                Some(mode) => {
+                    conn.execute(
+                        "INSERT INTO execution_mode_overrides
+                         (scope, scope_id, mode, updated_by, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(scope, scope_id) DO UPDATE SET
+                         mode = excluded.mode, updated_by = excluded.updated_by,
+                         updated_at = excluded.updated_at",
+                        params![
+                            scope.as_str(),
+                            scope_id,
+                            mode.as_str(),
+                            updated_by,
+                            updated_at as i64
+                        ],
+                    )?;
+                }
+                None => {
+                    conn.execute(
+                        "DELETE FROM execution_mode_overrides WHERE scope = ?1 AND scope_id = ?2",
+                        params![scope.as_str(), scope_id],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Appends one audited mode change (STRM-920 item 8).
+    pub fn record_mode_change(&mut self, change: &ModeChange) -> rusqlite::Result<()> {
+        self.tx(|conn| {
+            conn.execute(
+                "INSERT INTO execution_mode_changes
+                 (scope, scope_id, old_mode, new_mode, actor, changed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    change.scope.as_str(),
+                    change.scope_id,
+                    change.old_mode.map(|m| m.as_str()),
+                    change.new_mode.map(|m| m.as_str()),
+                    change.actor,
+                    change.changed_at as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The mode-change audit log, oldest first.
+    pub fn mode_changes(&self) -> rusqlite::Result<Vec<ModeChange>> {
+        let mut stmt = self.core.prepare(
+            "SELECT id, scope, scope_id, old_mode, new_mode, actor, changed_at
+             FROM execution_mode_changes ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scope: String = row.get(1)?;
+            let old_mode: Option<String> = row.get(3)?;
+            let new_mode: Option<String> = row.get(4)?;
+            Ok(ModeChange {
+                id: row.get(0)?,
+                scope: ModeScope::parse(&scope).unwrap_or(ModeScope::Model),
+                scope_id: row.get(2)?,
+                old_mode: old_mode.as_deref().and_then(ExecutionMode::parse),
+                new_mode: new_mode.as_deref().and_then(ExecutionMode::parse),
+                actor: row.get(5)?,
+                changed_at: row.get::<_, i64>(6)?.max(0) as Millis,
             })
         })?;
         rows.collect()
@@ -3054,6 +3157,29 @@ CREATE TABLE approval_rule_hits (
     rule_id       TEXT NOT NULL,
     action        TEXT NOT NULL,
     decided_at    INTEGER NOT NULL
+);
+"#,
+    // STRM-920 slice 1: execution-mode overrides at model/workspace/project/
+    // chat scopes, plus the audit log of every mode change (who, when, scope,
+    // old and new mode). Mode changes are human-only; there is no MCP tool or
+    // agent path that writes these tables.
+    r#"
+CREATE TABLE execution_mode_overrides (
+    scope      TEXT NOT NULL CHECK (scope IN ('model', 'workspace', 'project', 'chat')),
+    scope_id   TEXT NOT NULL,
+    mode       TEXT NOT NULL CHECK (mode IN ('ask-all', 'accept-edits', 'yolo')),
+    updated_by TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope, scope_id)
+);
+CREATE TABLE execution_mode_changes (
+    id         INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    scope_id   TEXT NOT NULL,
+    old_mode   TEXT,
+    new_mode   TEXT,
+    actor      TEXT NOT NULL,
+    changed_at INTEGER NOT NULL
 );
 "#,
 ];
@@ -6512,6 +6638,77 @@ mod tests {
         assert_eq!(store.approval_rules().unwrap(), vec![rule.clone()]);
         assert!(store.delete_approval_rule(&rule.id).unwrap());
         assert!(store.approval_rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mode_overrides_and_changes_round_trip_through_store() {
+        let mut store = Store::open_in_memory().unwrap();
+        let chat = ModeOverride {
+            scope: ModeScope::Chat,
+            scope_id: "2".into(),
+            mode: ExecutionMode::Yolo,
+            updated_by: "hx".into(),
+            updated_at: 100,
+        };
+        store
+            .set_mode_override(
+                chat.scope,
+                &chat.scope_id,
+                Some(chat.mode),
+                &chat.updated_by,
+                chat.updated_at,
+            )
+            .unwrap();
+        assert_eq!(store.mode_overrides().unwrap(), vec![chat.clone()]);
+        // Upsert replaces in place.
+        store
+            .set_mode_override(
+                ModeScope::Chat,
+                "2",
+                Some(ExecutionMode::AcceptEdits),
+                "hx",
+                200,
+            )
+            .unwrap();
+        let updated = store.mode_overrides().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].mode, ExecutionMode::AcceptEdits);
+        assert_eq!(updated[0].updated_at, 200);
+        // Clearing removes the row.
+        store
+            .set_mode_override(ModeScope::Chat, "2", None, "hx", 300)
+            .unwrap();
+        assert!(store.mode_overrides().unwrap().is_empty());
+        // Audit rows keep old and new mode; a cleared override audits new=None.
+        let change = ModeChange {
+            id: 0,
+            scope: ModeScope::Project,
+            scope_id: "p1".into(),
+            old_mode: Some(ExecutionMode::AskAll),
+            new_mode: Some(ExecutionMode::Yolo),
+            actor: "hx".into(),
+            changed_at: 400,
+        };
+        store.record_mode_change(&change).unwrap();
+        let changes = store.mode_changes().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].scope, ModeScope::Project);
+        assert_eq!(changes[0].old_mode, Some(ExecutionMode::AskAll));
+        assert_eq!(changes[0].new_mode, Some(ExecutionMode::Yolo));
+        assert_eq!(changes[0].actor, "hx");
+        let cleared = ModeChange {
+            id: 0,
+            scope: ModeScope::Project,
+            scope_id: "p1".into(),
+            old_mode: Some(ExecutionMode::Yolo),
+            new_mode: None,
+            actor: "hx".into(),
+            changed_at: 500,
+        };
+        store.record_mode_change(&cleared).unwrap();
+        let changes = store.mode_changes().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[1].new_mode, None);
     }
 
     #[test]

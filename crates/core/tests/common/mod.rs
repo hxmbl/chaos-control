@@ -83,8 +83,12 @@ pub async fn main_channel(core: &Core) -> Channel {
 
 impl Harness {
     pub async fn new() -> Self {
+        Self::new_with_config(HostConfig::default()).await
+    }
+
+    pub async fn new_with_config(config: HostConfig) -> Self {
         let clock = ManualClock::new(T0);
-        let (core, events) = Core::start(HostConfig::default(), clock.clone())
+        let (core, events) = Core::start(config, clock.clone())
             .await
             .expect("core starts");
         let main = main_channel(&core).await.id;

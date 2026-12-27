@@ -16,6 +16,7 @@ use crate::{
     adapter::{AgentError, AgentErrorKind, AgentEvent, Probe, SessionInfo, TurnOutcome},
     approval::{ApprovalOutcome, ApprovalRequest},
     approval_rules::{self, ApprovalRule, ParsedRuleInput, RuleHit, RuleScope, RuleSpec},
+    execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope},
     lifecycle::{
         self, ContextRefresh, DeliveryDecision, LifecycleState, MembershipState, delivery_decision,
     },
@@ -233,6 +234,8 @@ pub enum SettingError {
     UnknownAgent,
     /// An approval rule was rejected (bad shape or scope).
     InvalidApprovalRule(String),
+    /// An execution-mode override was rejected (bad scope or scope id).
+    InvalidModeScope(String),
     Store(String),
 }
 
@@ -247,6 +250,7 @@ impl std::fmt::Display for SettingError {
             ),
             SettingError::UnknownAgent => f.write_str("no such agent or chat membership"),
             SettingError::InvalidApprovalRule(e) => write!(f, "invalid approval rule: {e}"),
+            SettingError::InvalidModeScope(e) => write!(f, "invalid mode scope: {e}"),
             SettingError::Store(e) => write!(f, "store error: {e}"),
         }
     }
@@ -723,6 +727,108 @@ impl Engine {
 
     pub fn approval_rule_hits(&self) -> rusqlite::Result<Vec<RuleHit>> {
         self.store.approval_rule_hits()
+    }
+
+    // ---------- execution modes (STRM-920 slice 1) ----------
+
+    /// The mode overrides now in effect, any scope.
+    pub fn mode_overrides(&self) -> rusqlite::Result<Vec<ModeOverride>> {
+        self.store.mode_overrides()
+    }
+
+    /// The mode-change audit log, oldest first.
+    pub fn mode_changes(&self) -> rusqlite::Result<Vec<ModeChange>> {
+        self.store.mode_changes()
+    }
+
+    /// The mode in effect for one (member, channel) request.
+    pub fn execution_mode(
+        &self,
+        member: MemberId,
+        channel: ChannelId,
+    ) -> rusqlite::Result<ExecutionMode> {
+        let overrides = self.store.mode_overrides()?;
+        let project = self.store.project_for_channel(channel);
+        Ok(crate::execution_mode::resolve_mode(
+            member.0,
+            channel.0,
+            project.as_ref().map(|p| p.as_str()),
+            &overrides,
+        ))
+    }
+
+    /// Sets or clears the mode override at one scope and records the audited
+    /// change (who, when, scope, old and new). This is the single write path
+    /// for modes: it is exposed to the app (human) only — no MCP tool, no
+    /// agent chat path, and a future `/yolo` must route through it too.
+    pub fn set_execution_mode(
+        &mut self,
+        now: Millis,
+        scope: ModeScope,
+        scope_id: &str,
+        mode: Option<ExecutionMode>,
+        actor: &str,
+    ) -> Result<Vec<ModeOverride>, SettingError> {
+        // Validate the scope id names something that exists.
+        match scope {
+            ModeScope::Workspace => {
+                if !scope_id.is_empty() {
+                    return Err(SettingError::InvalidModeScope(
+                        "workspace scope id must be empty".into(),
+                    ));
+                }
+            }
+            ModeScope::Model => {
+                let id: i64 = scope_id.parse().map_err(|_| {
+                    SettingError::InvalidModeScope("model scope id must be a member id".into())
+                })?;
+                if self.store.member(MemberId(id))?.is_none() {
+                    return Err(SettingError::InvalidModeScope(
+                        "no such member for model scope".into(),
+                    ));
+                }
+            }
+            ModeScope::Chat => {
+                let id: i64 = scope_id.parse().map_err(|_| {
+                    SettingError::InvalidModeScope("chat scope id must be a channel id".into())
+                })?;
+                if self.store.channel(ChannelId(id))?.is_none() {
+                    return Err(SettingError::InvalidModeScope(
+                        "no such channel for chat scope".into(),
+                    ));
+                }
+            }
+            ModeScope::Project => {
+                let Some(project) = ProjectId::parse(scope_id) else {
+                    return Err(SettingError::InvalidModeScope(
+                        "project scope id must be a project uuid".into(),
+                    ));
+                };
+                if crate::store::project(self.store.conn(), &project)?.is_none() {
+                    return Err(SettingError::InvalidModeScope(
+                        "no such project for project scope".into(),
+                    ));
+                }
+            }
+        }
+        let old_mode = self
+            .store
+            .mode_overrides()?
+            .into_iter()
+            .find(|o| o.scope == scope && o.scope_id == scope_id)
+            .map(|o| o.mode);
+        self.store
+            .set_mode_override(scope, scope_id, mode, actor, now)?;
+        self.store.record_mode_change(&ModeChange {
+            id: 0,
+            scope,
+            scope_id: scope_id.to_string(),
+            old_mode,
+            new_mode: mode,
+            actor: actor.to_string(),
+            changed_at: now,
+        })?;
+        self.mode_overrides().map_err(Into::into)
     }
 
     pub fn store(&self) -> &Store {
