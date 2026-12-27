@@ -142,15 +142,28 @@ fn v2_is_mcp_origin(req: &v2::RequestPermissionRequest) -> bool {
 /// Answers a permission ask for a `mcp__chaos-control__*` tool with the
 /// harness's `allow_server_session` option when it offers one, regardless of
 /// execution mode (STRM-944). Without that option, returns `None` so the
-/// request follows the normal read/broker rules (fail closed).
+/// request follows the normal read/broker rules (fail closed). An exec/edit
+/// or file-changing kind is never auto-answered, even with a chat-tool name,
+/// so those prompts stay on the broker/mode rules.
 fn v2_chat_tool_allow(req: &v2::RequestPermissionRequest) -> Option<v2::RequestPermissionResponse> {
-    let name = match &req.subject {
-        Some(v2::RequestPermissionSubject::ToolCall(s)) => {
-            s.tool_call.name.value().map(|s| s.as_str())
-        }
-        _ => None,
+    let (name, safe_kind) = match &req.subject {
+        Some(v2::RequestPermissionSubject::ToolCall(s)) => (
+            s.tool_call.name.value().map(|s| s.as_str()),
+            matches!(
+                &s.tool_call.kind,
+                MaybeUndefined::Undefined
+                    | MaybeUndefined::Null
+                    | MaybeUndefined::Value(
+                        v2::ToolKind::Read
+                            | v2::ToolKind::Search
+                            | v2::ToolKind::Think
+                            | v2::ToolKind::Other
+                    )
+            ),
+        ),
+        _ => (None, false),
     };
-    if !crate::acp::is_chat_tool_name(name) {
+    if !safe_kind || !crate::acp::is_chat_tool_name(name) {
         return None;
     }
     req.options
@@ -890,5 +903,20 @@ mod tests {
             Some(v2::ToolKind::Other),
         );
         assert!(v2_chat_tool_allow(&req).is_none());
+    }
+
+    #[test]
+    fn v2_chat_tool_allow_never_answers_exec_or_edit_kinds() {
+        for kind in [
+            v2::ToolKind::Edit,
+            v2::ToolKind::Execute,
+            v2::ToolKind::Delete,
+            v2::ToolKind::Move,
+        ] {
+            let label = format!("{kind:?}");
+            let req =
+                with_server_session(v2_req(Some("mcp__chaos-control__chat_context"), Some(kind)));
+            assert!(v2_chat_tool_allow(&req).is_none(), "{label}");
+        }
     }
 }

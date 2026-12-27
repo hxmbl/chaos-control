@@ -270,6 +270,43 @@ async fn v2_permission_chat_tool_is_auto_allowed_with_server_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_permission_chat_tool_name_with_execute_kind_is_still_asked() {
+    // An execute-kind ask is never auto-answered by name alone (STRM-944
+    // review): exec/edit prompts stay on the broker/mode rules.
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            v2(json!([{"steps": [
+                {"permission_kind": {
+                    "title": "Run a command",
+                    "kind": "execute",
+                    "name": "mcp__chaos-control__chat_context",
+                    "server_session": true
+                }},
+                {"text": "Done."}
+            ]}])),
+        )
+        .await;
+    let _ping = h.say("@bot run something").await;
+    let asked = h
+        .wait_for(
+            "approval asked",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    assert!(matches!(asked, CoreEvent::ApprovalRequested(_)));
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert!(outcomes.is_empty(), "nothing is auto-allowed: {outcomes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_permission_non_read_is_asked_and_not_auto_allowed() {
     // Approval-required, non-read requests are surfaced through the approval
     // broker; the agent is not answered without a user decision.

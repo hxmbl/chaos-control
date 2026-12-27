@@ -767,6 +767,43 @@ async fn permission_chat_tool_is_auto_allowed_with_server_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_chat_tool_name_with_edit_kind_is_still_asked() {
+    // An edit-kind ask is never auto-answered by name alone (STRM-944 review):
+    // exec/edit prompts stay on the broker/mode rules.
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [{"steps": [
+                {"permission_kind": {
+                    "title": "Edit a file",
+                    "kind": "edit",
+                    "name": "mcp__chaos-control__chat_context",
+                    "server_session": true
+                }},
+                {"text": "Done."}
+            ]}]})),
+        )
+        .await;
+    let _ping = h.say("@bot edit something").await;
+    let asked = h
+        .wait_for(
+            "approval asked",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    assert!(matches!(asked, CoreEvent::ApprovalRequested(_)));
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert!(outcomes.is_empty(), "nothing is auto-allowed: {outcomes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_other_mcp_server_with_server_session_is_still_asked() {
     // Only `mcp__chaos-control__*` is auto-answered; another MCP server's
     // allow_server_session option does not bypass the approval broker.

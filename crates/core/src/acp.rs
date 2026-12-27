@@ -732,9 +732,19 @@ fn v1_is_mcp_origin(req: &v1::RequestPermissionRequest) -> bool {
 /// Answers a permission ask for a `mcp__chaos-control__*` tool with the
 /// harness's `allow_server_session` option when it offers one, regardless of
 /// execution mode (STRM-944). Without that option, returns `None` so the
-/// request follows the normal read/broker rules (fail closed).
+/// request follows the normal read/broker rules (fail closed). An exec/edit
+/// or file-changing kind is never auto-answered, even with a chat-tool name,
+/// so those prompts stay on the broker/mode rules.
 fn v1_chat_tool_allow(req: &v1::RequestPermissionRequest) -> Option<v1::RequestPermissionResponse> {
     if !is_chat_tool_name(req.tool_call.fields.name.as_deref()) {
+        return None;
+    }
+    if !matches!(
+        req.tool_call.fields.kind,
+        None | Some(
+            v1::ToolKind::Read | v1::ToolKind::Search | v1::ToolKind::Think | v1::ToolKind::Other
+        )
+    ) {
         return None;
     }
     req.options
@@ -1357,5 +1367,19 @@ mod tests {
             Some(v1::ToolKind::Other),
         );
         assert!(v1_chat_tool_allow(&req).is_none());
+    }
+
+    #[test]
+    fn v1_chat_tool_allow_never_answers_exec_or_edit_kinds() {
+        for kind in [
+            v1::ToolKind::Edit,
+            v1::ToolKind::Execute,
+            v1::ToolKind::Delete,
+            v1::ToolKind::Move,
+        ] {
+            let req =
+                with_server_session(v1_req(Some("mcp__chaos-control__chat_context"), Some(kind)));
+            assert!(v1_chat_tool_allow(&req).is_none(), "{kind:?}");
+        }
     }
 }
