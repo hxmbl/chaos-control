@@ -15,6 +15,7 @@ use rusqlite::Connection;
 use crate::{
     adapter::{AgentError, AgentErrorKind, AgentEvent, Probe, SessionInfo, TurnOutcome},
     approval::{ApprovalOutcome, ApprovalRequest},
+    approval_rules::{self, ApprovalRule, ParsedRuleInput, RuleHit, RuleScope, RuleSpec},
     lifecycle::{
         self, ContextRefresh, DeliveryDecision, LifecycleState, MembershipState, delivery_decision,
     },
@@ -230,6 +231,8 @@ pub enum SettingError {
     NotModelMember,
     /// No such agent, or no such chat membership.
     UnknownAgent,
+    /// An approval rule was rejected (bad shape or scope).
+    InvalidApprovalRule(String),
     Store(String),
 }
 
@@ -243,6 +246,7 @@ impl std::fmt::Display for SettingError {
                 "not a roster model member (an agents.json agent sets ping_answer_reactions there)",
             ),
             SettingError::UnknownAgent => f.write_str("no such agent or chat membership"),
+            SettingError::InvalidApprovalRule(e) => write!(f, "invalid approval rule: {e}"),
             SettingError::Store(e) => write!(f, "store error: {e}"),
         }
     }
@@ -639,6 +643,86 @@ impl Engine {
         outcome: &crate::approval::ApprovalOutcome,
     ) -> rusqlite::Result<()> {
         self.store.record_approval_outcome(outcome)
+    }
+
+    /// Stored CC-owned approval rules, oldest first (STRM-925).
+    pub fn approval_rules(&self) -> rusqlite::Result<Vec<ApprovalRule>> {
+        self.store.approval_rules()
+    }
+
+    /// Validates and stores one approval rule.
+    pub fn add_approval_rule(
+        &mut self,
+        now: Millis,
+        spec: RuleSpec,
+    ) -> Result<ApprovalRule, SettingError> {
+        approval_rules::validate_spec(&spec).map_err(SettingError::InvalidApprovalRule)?;
+        let rule = spec.into_rule(now);
+        self.store.insert_approval_rule(&rule)?;
+        Ok(rule)
+    }
+
+    /// Removes one approval rule by id. Returns whether a row was removed.
+    pub fn remove_approval_rule(&mut self, id: &str) -> rusqlite::Result<bool> {
+        self.store.delete_approval_rule(id)
+    }
+
+    /// Parses and applies one Settings line (add or remove) and returns the
+    /// rules now in effect.
+    pub fn apply_approval_rule_input(
+        &mut self,
+        now: Millis,
+        text: &str,
+    ) -> Result<Vec<ApprovalRule>, SettingError> {
+        match approval_rules::parse_input(text).map_err(SettingError::InvalidApprovalRule)? {
+            ParsedRuleInput::Remove(id) => {
+                self.store.delete_approval_rule(&id)?;
+            }
+            ParsedRuleInput::Add {
+                action,
+                agent_handle,
+                pattern,
+            } => {
+                let agent = match agent_handle {
+                    Some(handle) => Some(
+                        self.store
+                            .member_by_handle(&handle)?
+                            .ok_or(SettingError::UnknownAgent)?
+                            .id,
+                    ),
+                    None => None,
+                };
+                let scope = if agent.is_some() {
+                    RuleScope::Agent
+                } else {
+                    RuleScope::Global
+                };
+                let spec = RuleSpec {
+                    action,
+                    scope,
+                    provider: None,
+                    session_id: None,
+                    agent,
+                    channel: None,
+                    action_kind: None,
+                    tool_name: None,
+                    command_exact: None,
+                    command_pattern: Some(pattern),
+                    source: "settings".into(),
+                    source_request_id: None,
+                };
+                self.add_approval_rule(now, spec)?;
+            }
+        }
+        Ok(self.approval_rules()?)
+    }
+
+    pub fn record_approval_rule_hit(&mut self, hit: &RuleHit) -> rusqlite::Result<()> {
+        self.store.record_approval_rule_hit(hit)
+    }
+
+    pub fn approval_rule_hits(&self) -> rusqlite::Result<Vec<RuleHit>> {
+        self.store.approval_rule_hits()
     }
 
     pub fn store(&self) -> &Store {

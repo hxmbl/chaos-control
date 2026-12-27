@@ -36,6 +36,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{
     approval::{ApprovalId, ApprovalOutcome, ApprovalOutcomeState},
+    approval_rules::{ApprovalRule, RuleAction, RuleHit, RuleScope},
     lifecycle::{LifecycleState, MembershipState},
     types::*,
 };
@@ -1042,6 +1043,123 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+
+    /// All stored CC-owned approval rules, oldest first (STRM-925).
+    pub fn approval_rules(&self) -> rusqlite::Result<Vec<ApprovalRule>> {
+        let mut stmt = self.core.prepare(
+            "SELECT id, action, scope, provider, session_id, agent, channel, action_kind,
+                    tool_name, command_exact, command_pattern, created_at, source, source_request_id
+             FROM approval_rules ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let action: String = row.get(1)?;
+            let scope: String = row.get(2)?;
+            Ok(ApprovalRule {
+                id,
+                action: RuleAction::parse(&action).unwrap_or(RuleAction::Ask),
+                scope: RuleScope::parse(&scope).unwrap_or(RuleScope::Agent),
+                provider: row.get(3)?,
+                session_id: row.get(4)?,
+                agent: row.get::<_, Option<i64>>(5)?.map(MemberId),
+                channel: row.get::<_, Option<i64>>(6)?.map(ChannelId),
+                action_kind: row.get(7)?,
+                tool_name: row.get(8)?,
+                command_exact: row.get(9)?,
+                command_pattern: row.get(10)?,
+                created_at: row.get::<_, i64>(11)?.max(0) as Millis,
+                source: row.get(12)?,
+                source_request_id: row.get(13)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn insert_approval_rule(&mut self, rule: &ApprovalRule) -> rusqlite::Result<()> {
+        self.tx(|conn| {
+            conn.execute(
+                "INSERT INTO approval_rules
+                 (id, action, scope, provider, session_id, agent, channel, action_kind, tool_name,
+                  command_exact, command_pattern, created_at, source, source_request_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    rule.id,
+                    rule.action.as_str(),
+                    rule.scope.as_str(),
+                    rule.provider,
+                    rule.session_id,
+                    rule.agent.map(|id| id.0),
+                    rule.channel.map(|id| id.0),
+                    rule.action_kind,
+                    rule.tool_name,
+                    rule.command_exact,
+                    rule.command_pattern,
+                    rule.created_at as i64,
+                    rule.source,
+                    rule.source_request_id,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_approval_rule(&mut self, id: &str) -> rusqlite::Result<bool> {
+        self.tx(|conn| {
+            Ok(conn.execute("DELETE FROM approval_rules WHERE id = ?1", params![id])? > 0)
+        })
+    }
+
+    /// Removes session-scoped rules for a retired provider session.
+    pub fn delete_session_approval_rules(
+        &mut self,
+        provider: &str,
+        session_id: &str,
+    ) -> rusqlite::Result<usize> {
+        self.tx(|conn| {
+            conn.execute(
+                "DELETE FROM approval_rules
+                 WHERE scope = 'session' AND provider = ?1 AND session_id = ?2",
+                params![provider, session_id],
+            )
+        })
+    }
+
+    pub fn record_approval_rule_hit(&mut self, hit: &RuleHit) -> rusqlite::Result<()> {
+        self.tx(|conn| {
+            conn.execute(
+                "INSERT INTO approval_rule_hits (cc_request_id, rule_id, action, decided_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(cc_request_id) DO NOTHING",
+                params![
+                    hit.cc_request_id,
+                    hit.rule_id,
+                    hit.action.as_str(),
+                    hit.decided_at as i64
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn approval_rule_hits(&self) -> rusqlite::Result<Vec<RuleHit>> {
+        let mut stmt = self.core.prepare(
+            "SELECT cc_request_id, rule_id, action, decided_at
+             FROM approval_rule_hits ORDER BY decided_at, cc_request_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let rule_id: String = row.get(1)?;
+            let action: String = row.get(2)?;
+            let decided_at: i64 = row.get(3)?;
+            Ok(RuleHit {
+                cc_request_id: id,
+                rule_id,
+                action: RuleAction::parse(&action).unwrap_or(RuleAction::Ask),
+                decided_at: decided_at.max(0) as Millis,
+            })
+        })?;
+        rows.collect()
     }
 
     pub fn project_workspace(&self, project: &ProjectId) -> Result<&Connection> {
@@ -2911,6 +3029,32 @@ ALTER TABLE projects ADD COLUMN archived_at INTEGER;
     // is preferred for review gating.
     r#"
 ALTER TABLE model_members ADD COLUMN reported_model TEXT;
+"#,
+    // STRM-925 / STRM-1012: CC-owned approval grants and stored rules, plus the
+    // audit join recording which rule auto-decided a request.
+    r#"
+CREATE TABLE approval_rules (
+    id               TEXT PRIMARY KEY NOT NULL,
+    action           TEXT NOT NULL CHECK (action IN ('allow', 'ask', 'deny')),
+    scope            TEXT NOT NULL CHECK (scope IN ('session', 'agent', 'global')),
+    provider         TEXT,
+    session_id       TEXT,
+    agent            INTEGER,
+    channel          INTEGER,
+    action_kind      TEXT,
+    tool_name        TEXT,
+    command_exact    TEXT,
+    command_pattern  TEXT,
+    created_at       INTEGER NOT NULL,
+    source           TEXT NOT NULL DEFAULT 'settings',
+    source_request_id TEXT
+);
+CREATE TABLE approval_rule_hits (
+    cc_request_id TEXT PRIMARY KEY NOT NULL,
+    rule_id       TEXT NOT NULL,
+    action        TEXT NOT NULL,
+    decided_at    INTEGER NOT NULL
+);
 "#,
 ];
 
@@ -6323,6 +6467,51 @@ mod tests {
             .unwrap();
         let loaded = store.approval_outcomes().unwrap();
         assert_eq!(loaded.get(&outcome.cc_request_id), Some(&outcome));
+    }
+
+    #[test]
+    fn approval_rules_and_hits_round_trip_through_store() {
+        let mut store = Store::open_in_memory().unwrap();
+        let rule = ApprovalRule {
+            id: "rule-1".into(),
+            action: RuleAction::Allow,
+            scope: RuleScope::Agent,
+            provider: None,
+            session_id: None,
+            agent: Some(MemberId(7)),
+            channel: None,
+            action_kind: Some("acp_permission".into()),
+            tool_name: None,
+            command_exact: Some("cargo test".into()),
+            command_pattern: None,
+            created_at: 42,
+            source: "card".into(),
+            source_request_id: Some("req-1".into()),
+        };
+        store.insert_approval_rule(&rule).unwrap();
+        assert_eq!(store.approval_rules().unwrap(), vec![rule.clone()]);
+        let hit = RuleHit {
+            cc_request_id: "req-2".into(),
+            rule_id: "rule-1".into(),
+            action: RuleAction::Allow,
+            decided_at: 50,
+        };
+        store.record_approval_rule_hit(&hit).unwrap();
+        assert_eq!(store.approval_rule_hits().unwrap(), vec![hit]);
+        // Session rules can be cleared by scope.
+        let mut session = rule.clone();
+        session.id = "rule-session".into();
+        session.scope = RuleScope::Session;
+        session.provider = Some("acp_v1".into());
+        session.session_id = Some("s1".into());
+        store.insert_approval_rule(&session).unwrap();
+        assert_eq!(
+            store.delete_session_approval_rules("acp_v1", "s1").unwrap(),
+            1
+        );
+        assert_eq!(store.approval_rules().unwrap(), vec![rule.clone()]);
+        assert!(store.delete_approval_rule(&rule.id).unwrap());
+        assert!(store.approval_rules().unwrap().is_empty());
     }
 
     #[test]

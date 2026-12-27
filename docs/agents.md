@@ -671,6 +671,36 @@ cannot overwrite it.
   exposes `action`/`resources` + correlated tool arguments
   (`action-fields`, best effort); anything else is `unavailable` and fails
   closed.
+- **Approval grants and stored rules (STRM-925 / STRM-1012).** The approval
+  card shows the exact step being approved (tool, command or target paths,
+  summary, arguments) and, for a grantable request, offers **Allow once**,
+  **Allow for this session**, **Always allow** and the provider's reject choice
+  (plus cancel-without-reply). Chaos Control owns the memory: session and
+  always grants are stored as `approval_rules` rows in `core.db`, and the
+  harness receives its one-time allow choice, never a harness-native
+  `always`; a provider's own lasting option is recorded the same way and
+  answered once. Rules are visible and revocable in Settings (`allow|ask|deny
+  [@handle] <command pattern>`, `remove <id>`; also `Core::approval_rules`,
+  `Core::apply_approval_rule_input`, `Core::add_approval_rule`,
+  `Core::remove_approval_rule`). A rule matches by operation kind, tool name,
+  exact command, or command glob (`cargo test *`); a glob splits shell
+  segments at `&&`, `||`, `;`, `|`, `&`, newlines, subshells and backticks,
+  strips leading env assignments, and requires **every** segment to match;
+  an unparseable command never matches. Precedence: any matching deny wins;
+  otherwise the most specific matching rule decides, ask beats allow among
+  equally specific rules, and no match asks. Scopes are session (dies with
+  the session), agent, and global; channel/project scopes wait for
+  project-aware request identity in STRM-920/921. **Hard edges:** protected
+  paths (STRM-922), first-party side-effect chat gates (STRM-923), requests
+  with a delegation marker in their context (STRM-744: grants never carry
+  across a delegation), and unclassified/fetch/unknown requests always ask —
+  no rule or grant applies, the card offers no grant buttons, and the broker
+  refuses grant tokens and lasting allow choices (a provider's lasting reject
+  is answered once with its one-time reject, never remembered by the harness)
+  for them. Auto-decided
+  requests record the rule in `approval_rule_hits` (`cc_request_id`,
+  `rule_id`, `action`) and the log, and count as resolved for the replay
+  guard. Tests: `approval_rules.rs` unit tests, `tests/approval_grants.rs`.
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,
@@ -704,6 +734,7 @@ not real-orchestrator evidence.
 | Target-path exposure (STRM-922 matrix) | ACP v1/v2: `toolCall.locations` + `rawInput` + earlier tracked tool-call updates (`PathExposure::ProtocolExposed`). Native OpenCode v2: `action`/`resources` + correlated tool arguments keyed by `source.id` (`PathExposure::ActionFields`, best effort). Anything else `Unavailable`. | Adapter classifies; unknown fails closed to approval | Classification attached to approval request context | `execution_mode.rs` (`path_exposure_for_harness` test); adapter unit/integration tests above. Live per-action shapes for OpenCode v2 are not verified live. |
 | ACP v1/v2 all other kinds (`acp.rs:862-875`, `acp_v2.rs:308-321`) | Fallthrough from the kind check | CC-mediated with `ProviderOptions` (option IDs and kind — allow/reject — passed through); no broker → `Cancelled` | `Allowed` for allow options, `Denied` for reject options, `Sent` for unknown option kinds, `NotSent`/`Failed` for unresolved/error; option kind stored on `ProviderOption.kind` | `tests/scenarios.rs` / `tests/v2.rs` show the request is surfaced, not answered. `tests/approval_real_orchestrator.rs` covers allow, deny, replay-after-resolution, cancel and interrupt fail-closed through the real Core/engine/host with the fake agent; native-v2 and loss/disconnect/restart paths still open. |
 | ACP v1/v2 Chaos chat-tool permission asks (`acp.rs`, `acp_v2.rs`) | `is_chat_tool_name`: tool name starts with `mcp__chaos-control__` (non-empty suffix); tool kind is Other/Read/Search/Think or unspecified (not Edit/Execute/Delete/Move); option `allow_server_session` must be offered | Auto-selected with the provider's `allow_server_session` option, regardless of execution mode; no option or exec/edit kind → broker rules | No CC approval request or outcome | `tests/scenarios.rs` and `tests/v2.rs` (`permission_chat_tool_is_auto_allowed_with_server_session`); other MCP servers and edit/execute kinds still ask. STRM-944. |
+| Approval grants and rules (`approval_rules.rs`, `host.rs`, STRM-925/1012) | `request_decision` computes `grantable` (not chat_mcp, not delegated, path classification present, no protected targets/reason, concrete command for unclassified ops, provider allow-once exists); stored allow/ask/deny rules evaluate only when grantable; card grants `grant:once/session/always` and provider `always` map to a one-time allow plus a stored rule in `approval_rules`; grants never apply to protected paths (922), side-effect gates (923) or delegated contexts (744) | Auto-decided: `Selected` allow-once/reject with `actor=rule:<id>`; card grants: `Selected` provider one-time choice plus `approval_rules` row; outcomes recorded by adapters as before; hit recorded in `approval_rule_hits` | `approval_rules.rs` unit tests (segments, glob, precedence, protected/delegated exemption, input parsing); `tests/approval_grants.rs` (session grant answered once then reused without a card, protected paths always ask and refuse grant tokens, command pattern allow/deny/revoke, agent-scoped always grant + protected still asks, chat_mcp gate never grantable) |
 | Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
 | `ask-all` / `accept-edits` | No mode handling or `session/set_mode`/mode-config mutation in product code; no permission-mode API in adapters | Supported by adapter/code+test evidence; no mode API used, no auto-answer | n/a | Scope decision 2026-11-20; `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` asserts no `session/set_mode` sent on ACP replay; `tests/opencode_v2_approval.rs` `v2_no_mode_setting_requests_sent` asserts no mode endpoint is called, and `v2_permission_not_auto_answered_without_user_decision` asserts no auto-reply/outcome without a user decision. Real V2 probe (opencode v2.3.2 local `serve`): `/api/session/mode` and `/api/session/set_mode` exist (400 missing `sessionID`, not 404); CC never calls them. Hx signed off on this evidence bar for STRM-612 slice (4) on 2026-11-21. |
