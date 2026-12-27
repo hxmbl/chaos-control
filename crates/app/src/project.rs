@@ -462,9 +462,63 @@ pub fn local_state_is_excluded(folder: &Path) -> bool {
     git_ignores(folder, ".chaos/project.toml") && git_ignores(folder, ".chaos/worktrees")
 }
 
+/// Whether `.chaos/knowledge/` is currently git-ignored at `folder`.
+/// Notes there are meant to be shared (committed with the repo), so a
+/// hit means the ignore setup hides them: `git status` shows nothing,
+/// and the generated `INDEX.md` lists no notes. Typically a blanket
+/// `.chaos/` rule, which git cannot negate from below. Read-only, like
+/// [`local_state_is_excluded`].
+pub fn knowledge_notes_are_excluded(folder: &Path) -> bool {
+    git_ignores(folder, ".chaos/knowledge/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp git repo whose `.git/info/exclude` holds `exclude_rules`,
+    /// isolated from developer-wide ignores (core.excludesFile).
+    fn git_repo_with_excludes(name: &str, exclude_rules: &str) -> PathBuf {
+        let repo = temp(name);
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        let cfg = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["config", "core.excludesFile", ""])
+            .output()
+            .unwrap();
+        assert!(cfg.status.success(), "git config core.excludesFile");
+        std::fs::write(repo.join(".git/info/exclude"), exclude_rules).unwrap();
+        repo
+    }
+
+    #[test]
+    fn knowledge_notes_are_excluded_only_when_rules_hide_them() {
+        let repo = git_repo_with_excludes("knowledge-detect", "");
+        // No rules: notes are visible to git, i.e. shareable.
+        assert!(!knowledge_notes_are_excluded(&repo));
+        // Recommended rules: local state hidden, notes still shared.
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            format!("{RECOMMENDED_EXCLUDE_RULES}\n"),
+        )
+        .unwrap();
+        assert!(!knowledge_notes_are_excluded(&repo));
+        // A blanket .chaos/ rule cannot be negated from below:
+        // notes are hidden and the app warning must fire.
+        std::fs::write(repo.join(".git/info/exclude"), ".chaos/\n").unwrap();
+        assert!(knowledge_notes_are_excluded(&repo));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
 
     const A: &str = "0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59";
     const B: &str = "5f0c9d1a-7b2e-4e8f-a1c3-9d8e7f6a5b4c";
