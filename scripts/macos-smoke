@@ -119,8 +119,82 @@ JSON
   rm -rf "$data" "$out" "$project"
 }
 
+# STRM-948: a second launch attaches to the running host instead of starting
+# another one, and the host still shuts down cleanly when the first run ends.
+run_single_host_case() {
+  local data out second_out first_pid first_code second_code ok deadline
+  data="$(mktemp -d "${TMPDIR:-/tmp}/cc-smoke-host.XXXXXX")"
+  out="$(mktemp "${TMPDIR:-/tmp}/cc-smoke-host-out.XXXXXX")"
+  second_out="$(mktemp "${TMPDIR:-/tmp}/cc-smoke-host-second.XXXXXX")"
+  cat >"$data/agents.json" <<'JSON'
+{
+  "detect": false,
+  "harnesses": {
+    "vibe": { "command": "/usr/bin/true" }
+  }
+}
+JSON
+  echo "==> case: second launch attaches to the running host"
+  export CHAOS_CONTROL_DATA="$data"
+  export CHAOS_CONTROL_SMOKE=1
+  export CHAOS_CONTROL_SMOKE_PICKER=dismiss
+  "$BIN" >"$out" 2>&1 &
+  first_pid=$!
+  deadline=$((SECONDS + 30))
+  while kill -0 "$first_pid" 2>/dev/null; do
+    if grep -q "CHAOS_CONTROL_SMOKE: startup-window-opened" "$out" 2>/dev/null; then
+      break
+    fi
+    if (( SECONDS >= deadline )); then
+      break
+    fi
+    sleep 0.1
+  done
+  unset CHAOS_CONTROL_SMOKE CHAOS_CONTROL_SMOKE_PICKER
+  run_bounded 10 "$BIN" >"$second_out" 2>&1
+  second_code=$?
+  wait "$first_pid"
+  first_code=$?
+  unset CHAOS_CONTROL_DATA
+
+  ok=1
+  if [[ $second_code -ne 0 ]]; then
+    echo "    FAIL: second launch exit code $second_code (want 0)"
+    ok=0
+  fi
+  if ! grep -q "attached to the running Chaos Control host" "$second_out"; then
+    echo "    FAIL: second launch did not report attaching to the host"
+    ok=0
+  fi
+  if [[ $first_code -ne 0 ]]; then
+    echo "    FAIL: host exit code $first_code (want 0)"
+    ok=0
+  fi
+  if [[ "$(grep -c "CHAOS_CONTROL_SMOKE: startup-window-opened" "$out")" -ne 1 ]]; then
+    echo "    FAIL: expected exactly one host startup marker"
+    ok=0
+  fi
+  if grep -qi "panicked at" "$out" "$second_out"; then
+    echo "    FAIL: panic in process output"
+    ok=0
+  fi
+
+  if [[ $ok -eq 1 ]]; then
+    echo "    PASS"
+  else
+    fail=1
+    echo "    --- host output ---"
+    cat "$out"
+    echo "    --- second launch output ---"
+    cat "$second_out"
+    echo "    --- end output ---"
+  fi
+  rm -rf "$data" "$out" "$second_out"
+}
+
 run_case "dismissing the startup picker stays in the no-project state" dismiss
 run_case "confirming a valid folder opens it as a project" confirm
+run_single_host_case
 
 if [[ $fail -ne 0 ]]; then
   echo "macOS startup smoke: FAILURES" >&2
