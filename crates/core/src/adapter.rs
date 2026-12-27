@@ -27,6 +27,7 @@ use futures::future::BoxFuture;
 
 use crate::harness::ModelInfo;
 use crate::types::{BatchId, ChannelId, MemberId};
+use crate::usage::{ModelCallUsage, SessionUsageUpdate};
 
 /// Capabilities negotiated for one live session.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -297,6 +298,11 @@ pub enum AgentEvent {
     Activity { label: Arc<str> },
     /// Observed tool activity, separate from free-form UI presence.
     ToolActivity { turn: BatchId, kind: ToolActivity },
+    /// Harness-reported session-level usage snapshot (context window, cost,
+    /// cumulative total).
+    SessionUsage(SessionUsageUpdate),
+    /// Harness-reported token usage for one model call.
+    ModelCallUsage(ModelCallUsage),
     /// The turn finished. `final_text` is the agent's last assistant text, a
     /// fallback-reply candidate; it is never posted on its own.
     TurnEnded {

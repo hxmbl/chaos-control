@@ -166,8 +166,9 @@ The selected version is cached per adapter, so later sessions skip straight to
 it. Everything on v2 is labelled `acp/v2-draft`. **claude-agent-acp 0.97.0
 selects ACP v2 when it is offered** (recorded live, signed out:
 `crates/core/tests/fixtures/claude-agent-acp-0.97.0-v2-live.ndjson`).
-codex-acp 0.16.0 answers v1. An agent config can turn the v2 offer off
-(`"acp_v2": false`).
+codex-acp 0.16.0 answers v1; **codex-acp 2.18.0 selects ACP v2 when it is
+offered** (live-verified 2026-12-27, signed in). An agent config can turn the
+v2 offer off (`"acp_v2": false`).
 
 ACP has no standard steering or queueing, so `STEER` and `QUEUE` are never set
 for ACP. On v1, vendor extensions that offer them (claude-agent-acp's
@@ -745,6 +746,25 @@ cannot overwrite it.
   (`INITIAL_AGENT_MODE=read-only`) — asks carry kind + rawInput and the allow
   round trip works; without the pin it emits no asks and auto-runs
   (unsupported as configured).
+- **Harness usage (STRM-1004).** ACP `usage_update` (context used/size,
+  optional cumulative `cost` and `cumulativeUsage`) and per-model-call
+  `token_usage` updates are normalised by the adapter into protocol-neutral
+  `AgentEvent::SessionUsage` / `AgentEvent::ModelCallUsage` events; other
+  harnesses can emit the same events later. The v1 client advertises
+  `session.tokenUsage` so agents send per-call `token_usage`; the v2 draft
+  carries the same update shapes. Core stores them in the project's
+  `agents.db`: `session_usage` keeps the latest snapshot per agent × channel
+  (a reopen starts a fresh snapshot), and `model_call_usage` keeps one row per
+  reported model call (turn, optional model, token breakdown). When a
+  per-call update omits `model`, the session's configured model is used as
+  the attribution. A harness that sends no usage updates writes nothing.
+  Live-verified 2026-12-27 with **codex-acp 2.18.0** (ACP v2 selected,
+  signed in, `INITIAL_AGENT_MODE=read-only`): `token_usage` arrives with
+  total/input/output/thought/cachedRead/cachedWrite tokens (no `model` field)
+  and `usage_update` with `used`/`size`; no `cost` on the ChatGPT plan. The
+  capability matrix row below pins the verified version. Tests: `usage.rs`
+  unit tests, `tests/usage.rs` (v1 + v2 parsing/storage, no-usage harness,
+  ignored live codex-acp check).
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,
@@ -782,6 +802,7 @@ not real-orchestrator evidence.
 | Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
 | `ask-all` / `accept-edits` / `yolo` modes (STRM-920 slice 1) | No `session/set_mode`/mode-config mutation in product code (unchanged); modes are enforced CC-side in the broker: a grantable request is auto-allowed when the resolved mode's verdict allows its operation kind, else surfaced as a card. Commands ask in every mode (including yolo) because a command's reported location does not prove its side effects until target exposure is verified (STRM-926); `accept-edits` allows edits/deletes/moves and `yolo` allows other known kinds. Hard edges (`hard_edges_clear`), unknown kinds, commands, unexposed-path unclassified ops and stored rules behave identically in every mode | CC-mediated auto-decision (`actor=mode:<mode>`) for the verified `(ACP v1, codex)` harness pair; card otherwise | Auto-decided outcomes recorded like rule decisions; `approval_rule_hits` only for rules | Slice 1 wired and fake-tested (`tests/execution_modes.rs`, pins `(ACP v1, codex)` via `HostConfig::mode_verified_providers`); `LIVE_VERIFIED_PROVIDERS` contains `acp_v1:codex` only. Codex uses the harness-specific `INITIAL_AGENT_MODE=read-only` launch pin, so other ACP harnesses remain unsupported even if they share `acp_v1`. Live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in) **verified** with this read-only pin — it emits `session/request_permission` with kind + rawInput (protocol-exposed) and the allow-answer round trip works; without the pin (default `agent`/auto-review) it emits no asks and auto-runs even `rm`, so it is unsupported as configured. Scope decision 2026-11-20 stands: `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` and `tests/opencode_v2_approval.rs` still assert no mode endpoint is called — CC never calls provider mode APIs (pinning the harness's own session mode via ACP is the adapter contract, STRM-920 item 3, not a provider mode API). |
+| Harness usage (`usage_update`, `token_usage`; STRM-1004) | ACP v1/v2 parse `usage_update` (used/size, optional cost/cumulativeUsage) and `token_usage` (per-call token counts + optional model) into normalised `SessionUsage` / `ModelCallUsage` events; v1 advertises `session.tokenUsage` | Informational, not an approval path: stored in project `agents.db` (`session_usage` per agent × channel; `model_call_usage` per call) and logged; no mode or permission decision reads it | Session context used/size, cost amount/currency, cumulative total; per-call token breakdown, optional model, turn | Live verification 2026-12-27: **codex-acp 2.18.0** (ACP v2 selected, signed in, read-only pin) arrived with `token_usage` total/input/output/thought/cachedRead/cachedWrite (no model field; attributed to configured session model) and `usage_update` used/size; no cost on the ChatGPT plan. `tests/usage.rs` covers v1+v2 parsing/storage, fallback model attribution, and a harness that sends none; `usage.rs` unit tests cover patches/cost/cumulative. |
 
 ### Retained ACP guarantees
 
@@ -1067,6 +1088,10 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   goes red, one note, no retry).
 - **Recorded:** codex-acp 0.16.0 v1 (`session/new` needs sign-in) and
   claude-agent-acp 0.97.0 answering a v1-only client.
+- **Live usage:** codex-acp 2.18.0, signed in, read-only pin, over the selected
+  ACP v2 draft: per-call `token_usage` and session `usage_update` arrived and
+  were stored by `tests/usage.rs` (`live_codex_acp_2_18_reports_per_call_usage`,
+  ignored by default).
 - **Against the fake only:** agent output, keyed message and tool-call
   upserts, auto-allowed permission requests and cancel over v2
   (`tests/v2.rs`).

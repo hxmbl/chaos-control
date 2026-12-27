@@ -106,7 +106,7 @@ channels; each channel is a persistent group conversation.
 | Project id (UUID) and display name | `<folder>/.chaos/project.toml` | n/a |
 | Projects, members (humans and model members), nicknames, rosters, harness model lists, id counters | `<data>/core.db` | project UUID, member id |
 | Channels, messages, mentions, reactions, memberships with cursors, stances, project settings | `<data>/Projects/<project-uuid>/workspace.db` | channel id |
-| Delivery state: batches, triggers, obligations, sessions | `<data>/Projects/<project-uuid>/agents.db` | channel id, agent |
+| Delivery state: batches, triggers, obligations, sessions, harness usage (`session_usage`, `model_call_usage`) | `<data>/Projects/<project-uuid>/agents.db` | channel id, agent |
 | Local profile (display name so far) | `<data>/profile.json` | n/a |
 | Recently opened projects and the last channel | `<data>/recents.json` | project id |
 | Optional overrides: harness commands, an explicit roster, original-shape agents | `<data>/agents.json` | harness id / handle (global) |
@@ -156,7 +156,9 @@ id, so messages, cursors, obligations and sessions stayed untouched),
 `reactions` (each reaction carries its channel), `memberships` with
 cursors, `stances` and `project_settings` (`ping_answer_reactions` so
 far). Its `agents.db` holds delivery: `batches`, `triggers`,
-`obligations`, `sessions`. The permission-era tables stay only in the legacy
+`obligations`, `sessions`, plus harness-reported `session_usage` (latest
+context/cost/total snapshot per agent × channel) and `model_call_usage` (one
+row per reported model call, STRM-1004). The permission-era tables stay only in the legacy
 single-file schema, unused, so old databases keep their schema version; the
 split files don't recreate them. They come from migrations 6, 8, 13, 16 and
 19 (`permission_requests`), 17 (`channel_approval_mode`) and 18

@@ -36,8 +36,10 @@ use std::{
 };
 
 use agent_client_protocol::{
-    self as acp, Agent, Client, ConnectTo, DynConnectTo, Lines, Responder, V2ConnectionTo,
-    schema::{ProtocolVersion, v1, v2},
+    self as acp, Agent, Client, ConnectTo, DynConnectTo, Lines,
+    schema::ProtocolVersion,
+    v1::schema as v1,
+    v2::{ConnectionTo as V2ConnectionTo, schema as v2},
 };
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -114,6 +116,34 @@ pub enum Step {
         /// all tools on this MCP server this session").
         #[serde(default)]
         server_session: bool,
+    },
+    /// A session-level `usage_update` (context window and optional cost /
+    /// cumulative token total).
+    UsageUpdate {
+        used: u64,
+        size: u64,
+        #[serde(default)]
+        cost_amount: Option<f64>,
+        #[serde(default)]
+        cost_currency: Option<String>,
+        #[serde(default)]
+        cumulative_total_tokens: Option<u64>,
+    },
+    /// A per-model-call `token_usage` update.
+    TokenUsage {
+        total_tokens: u64,
+        #[serde(default)]
+        input_tokens: Option<u64>,
+        #[serde(default)]
+        output_tokens: Option<u64>,
+        #[serde(default)]
+        thought_tokens: Option<u64>,
+        #[serde(default)]
+        cached_read_tokens: Option<u64>,
+        #[serde(default)]
+        cached_write_tokens: Option<u64>,
+        #[serde(default)]
+        model: Option<String>,
     },
     /// Wait until the test opens this gate (in-process only; no-op otherwise).
     Gate(String),
@@ -285,11 +315,11 @@ impl FakeAgent {
     fn v1_component(self, mcp: McpEndpoint) -> impl ConnectTo<Client> {
         let (me1, me2, me3, me4) = (self.clone(), self.clone(), self.clone(), self);
         Agent
-            .builder()
+            .v1()
             .name("fake-acp-agent")
             .on_receive_request(
                 async move |_req: v1::InitializeRequest,
-                            responder: Responder<v1::InitializeResponse>,
+                            responder: acp::v1::Responder<v1::InitializeResponse>,
                             _cx| {
                     me1.observed.lock().expect("lock").protocols.push(1);
                     let mut caps = v1::AgentCapabilities::new();
@@ -306,7 +336,7 @@ impl FakeAgent {
                 {
                     let mcp = mcp.clone();
                     async move |req: v1::NewSessionRequest,
-                                responder: Responder<v1::NewSessionResponse>,
+                                responder: acp::v1::Responder<v1::NewSessionResponse>,
                                 _cx| {
                         let http = req.mcp_servers.iter().find_map(|server| match server {
                             v1::McpServer::Http(h) => Some((
@@ -335,7 +365,9 @@ impl FakeAgent {
                 {
                     let me = me3.clone();
                     async move |req: v1::SetSessionConfigOptionRequest,
-                                responder: Responder<v1::SetSessionConfigOptionResponse>,
+                                responder: acp::v1::Responder<
+                        v1::SetSessionConfigOptionResponse,
+                    >,
                                 _cx| {
                         let value = match &req.value {
                             v1::SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
@@ -356,7 +388,7 @@ impl FakeAgent {
                 {
                     let me = me3.clone();
                     async move |req: v1::CloseSessionRequest,
-                                responder: Responder<v1::CloseSessionResponse>,
+                                responder: acp::v1::Responder<v1::CloseSessionResponse>,
                                 _cx| {
                         me.observed
                             .lock()
@@ -370,7 +402,7 @@ impl FakeAgent {
             )
             .on_receive_request(
                 async move |req: v1::PromptRequest,
-                            responder: Responder<v1::PromptResponse>,
+                            responder: acp::v1::Responder<v1::PromptResponse>,
                             cx| {
                     let text: String = req
                         .prompt
@@ -413,7 +445,7 @@ impl FakeAgent {
             .name("fake-acp-agent")
             .on_receive_request(
                 async move |_req: v2::InitializeRequest,
-                            responder: Responder<v2::InitializeResponse>,
+                            responder: acp::v2::Responder<v2::InitializeResponse>,
                             _cx: V2ConnectionTo<Client>| {
                     me1.observed.lock().expect("lock").protocols.push(2);
                     let mut mcp_caps = v2::McpCapabilities::new();
@@ -437,7 +469,7 @@ impl FakeAgent {
                 {
                     let mcp = mcp.clone();
                     async move |req: v2::NewSessionRequest,
-                                responder: Responder<v2::NewSessionResponse>,
+                                responder: acp::v2::Responder<v2::NewSessionResponse>,
                                 cx: V2ConnectionTo<Client>| {
                         let http = req.mcp_servers.iter().find_map(|server| match server {
                             v2::McpServer::Http(h) => Some((
@@ -471,7 +503,7 @@ impl FakeAgent {
             )
             .on_receive_request(
                 async move |req: v2::PromptRequest,
-                            responder: Responder<v2::PromptResponse>,
+                            responder: acp::v2::Responder<v2::PromptResponse>,
                             cx: V2ConnectionTo<Client>| {
                     let text: String = req
                         .prompt
@@ -623,6 +655,36 @@ impl FakeAgent {
                         .permission_outcomes
                         .push(outcome);
                 }
+                Step::UsageUpdate {
+                    used,
+                    size,
+                    cost_amount,
+                    cost_currency,
+                    cumulative_total_tokens,
+                } => wire.usage_update(
+                    used,
+                    size,
+                    cost_amount,
+                    cost_currency,
+                    cumulative_total_tokens,
+                ),
+                Step::TokenUsage {
+                    total_tokens,
+                    input_tokens,
+                    output_tokens,
+                    thought_tokens,
+                    cached_read_tokens,
+                    cached_write_tokens,
+                    model,
+                } => wire.token_usage(
+                    total_tokens,
+                    input_tokens,
+                    output_tokens,
+                    thought_tokens,
+                    cached_read_tokens,
+                    cached_write_tokens,
+                    model,
+                ),
                 Step::Gate(name) => {
                     if !self.is_binary {
                         self.gates.wait(&name).await;
@@ -676,10 +738,10 @@ enum Stop {
 /// One turn's way back to the client.
 enum Wire {
     V1 {
-        cx: acp::ConnectionTo<Client>,
+        cx: acp::v1::ConnectionTo<Client>,
         session: v1::SessionId,
         /// Answered when the turn ends (v1 prompts run to the end of the turn).
-        responder: Option<Responder<v1::PromptResponse>>,
+        responder: Option<acp::v1::Responder<v1::PromptResponse>>,
     },
     V2 {
         cx: V2ConnectionTo<Client>,
@@ -706,6 +768,103 @@ impl Wire {
 
     fn message_id(n: usize, message: usize) -> v2::MessageId {
         v2::MessageId::new(format!("agent-{n}-{message}"))
+    }
+
+    /// Emits a session-level usage update.
+    fn usage_update(
+        &mut self,
+        used: u64,
+        size: u64,
+        cost_amount: Option<f64>,
+        cost_currency: Option<String>,
+        cumulative_total_tokens: Option<u64>,
+    ) {
+        match self {
+            Wire::V1 { cx, session, .. } => {
+                let mut update = v1::UsageUpdate::new(used, size);
+                if let (Some(amount), Some(currency)) = (cost_amount, cost_currency) {
+                    update = update.cost(v1::Cost::new(amount, currency));
+                }
+                if let Some(total) = cumulative_total_tokens {
+                    update =
+                        update.cumulative_usage(v1::CumulativeUsage::new(v1::Usage::new(total)));
+                }
+                let _ = cx.send_notification(v1::SessionNotification::new(
+                    session.clone(),
+                    v1::SessionUpdate::UsageUpdate(update),
+                ));
+            }
+            Wire::V2 { cx, session, .. } => {
+                let mut update = v2::UsageUpdate::new().used(used).size(size);
+                if let (Some(amount), Some(currency)) = (cost_amount, cost_currency) {
+                    update = update.cost(v2::Cost::new(amount, currency));
+                }
+                if let Some(total) = cumulative_total_tokens {
+                    update =
+                        update.cumulative_usage(v2::CumulativeUsage::new(v2::Usage::new(total)));
+                }
+                Self::v2_update(cx, session, v2::SessionUpdate::UsageUpdate(update));
+            }
+        }
+    }
+
+    /// Emits one per-model-call token usage update.
+    #[allow(clippy::too_many_arguments)]
+    fn token_usage(
+        &mut self,
+        total_tokens: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        thought_tokens: Option<u64>,
+        cached_read_tokens: Option<u64>,
+        cached_write_tokens: Option<u64>,
+        model: Option<String>,
+    ) {
+        match self {
+            Wire::V1 { cx, session, .. } => {
+                let mut usage = v1::Usage::new(total_tokens);
+                if let Some(v) = input_tokens {
+                    usage = usage.input_tokens(v);
+                }
+                if let Some(v) = output_tokens {
+                    usage = usage.output_tokens(v);
+                }
+                if let Some(v) = thought_tokens {
+                    usage = usage.thought_tokens(v);
+                }
+                if let Some(v) = cached_read_tokens {
+                    usage = usage.cached_read_tokens(v);
+                }
+                if let Some(v) = cached_write_tokens {
+                    usage = usage.cached_write_tokens(v);
+                }
+                let token = v1::TokenUsage::new(usage).model(model);
+                let _ = cx.send_notification(v1::SessionNotification::new(
+                    session.clone(),
+                    v1::SessionUpdate::TokenUsage(token),
+                ));
+            }
+            Wire::V2 { cx, session, .. } => {
+                let mut usage = v2::Usage::new(total_tokens);
+                if let Some(v) = input_tokens {
+                    usage = usage.input_tokens(v);
+                }
+                if let Some(v) = output_tokens {
+                    usage = usage.output_tokens(v);
+                }
+                if let Some(v) = thought_tokens {
+                    usage = usage.thought_tokens(v);
+                }
+                if let Some(v) = cached_read_tokens {
+                    usage = usage.cached_read_tokens(v);
+                }
+                if let Some(v) = cached_write_tokens {
+                    usage = usage.cached_write_tokens(v);
+                }
+                let token = v2::TokenUsage::new(usage).model(model);
+                Self::v2_update(cx, session, v2::SessionUpdate::TokenUsage(token));
+            }
+        }
     }
 
     /// The turn is running (v2 says so; v1 has no turn state).
