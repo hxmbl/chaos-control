@@ -66,7 +66,7 @@ pub fn next_request_id(provider: &str, session_id: &str) -> ApprovalId {
 }
 
 /// The provider that raised an approval request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalProvider {
     OpenCodeV2,
