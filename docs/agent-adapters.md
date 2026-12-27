@@ -79,9 +79,10 @@ own settings alone unless a preset explicitly sets launch defaults.
 
 1. every directory on `PATH`;
 2. then the usual install directories (`harness::USUAL_DIRS`):
-   `~/.local/bin`, `~/.fx/bin`, `~/.opencode/bin`, `~/.bun/bin`,
-   `~/.npm-global/bin`, `~/.volta/bin`, `~/.cargo/bin`, `~/.cursor/bin`,
-   `~/.devin/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`.
+   `~/.local/bin`, `~/.vite-plus/bin`, `~/.fx/bin`, `~/.opencode/bin`,
+   `~/.bun/bin`, `~/.npm-global/bin`, `~/.volta/bin`, `~/.cargo/bin`,
+   `~/.cursor/bin`, `~/.devin/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
+   `/usr/bin`.
 
 The extra directories matter on macOS: an app launched from Finder gets a
 minimal `PATH` and would otherwise find nothing. The first executable match
