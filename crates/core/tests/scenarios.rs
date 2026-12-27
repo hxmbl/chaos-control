@@ -709,6 +709,101 @@ async fn permission_read_is_auto_allowed_without_prompt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_chat_tool_is_auto_allowed_with_server_session() {
+    // Devin asks permission for Chaos's own chat MCP tools on every call;
+    // answer with its `allow_server_session` option instead of stalling on a
+    // broker decision (STRM-944).
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [{"steps": [
+                {"permission_kind": {
+                    "title": "Call chat_context",
+                    "kind": "other",
+                    "name": "mcp__chaos-control__chat_context",
+                    "server_session": true
+                }},
+                {"text": "Read the room."}
+            ]}]})),
+        )
+        .await;
+    let ping = h.say("@bot check the room").await;
+    h.until("settled", |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM batches WHERE state = 'settled'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        h.obligation(bot.id, ping.id).await,
+        Some(ObligationState::Ignored)
+    );
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["outcome"]["outcome"], json!("selected"));
+    assert_eq!(
+        outcomes[0]["outcome"]["optionId"],
+        json!("allow_server_session"),
+        "{}",
+        outcomes[0]
+    );
+    assert!(
+        !h.seen
+            .iter()
+            .any(|e| matches!(e, CoreEvent::ApprovalRequested(_))),
+        "chat tools must not ask"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_other_mcp_server_with_server_session_is_still_asked() {
+    // Only `mcp__chaos-control__*` is auto-answered; another MCP server's
+    // allow_server_session option does not bypass the approval broker.
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [{"steps": [
+                {"permission_kind": {
+                    "title": "Call other MCP",
+                    "kind": "other",
+                    "name": "mcp__other__chat_context",
+                    "server_session": true
+                }},
+                {"text": "Done."}
+            ]}]})),
+        )
+        .await;
+    let _ping = h.say("@bot call the other server").await;
+    let asked = h
+        .wait_for(
+            "approval asked",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    assert!(matches!(asked, CoreEvent::ApprovalRequested(_)));
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert!(outcomes.is_empty(), "nothing is auto-allowed: {outcomes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_non_read_is_asked_and_not_auto_allowed() {
     // Approval-required, non-read requests are surfaced through the approval
     // broker; the agent is not answered without a user decision.

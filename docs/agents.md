@@ -606,9 +606,13 @@ stay pending and answerable.
   fails closed (no broker, error, correlation mismatch or unresolved decision
   → `cancelled`, no execution claimed). CC-owned ids use a nanosecond timestamp
   plus an atomic counter, so concurrent requests on one session cannot collide.
-  ACP agents still run their own tools
-  under their own settings; a protocol approval message is not proof that CC
-  controls every operation.
+  Permission asks for Chaos's own chat tools (`mcp__chaos-control__*`, e.g.
+  Devin asking on every call) are answered at once with the harness's
+  `allow_server_session` option when it offers one, in every execution mode
+  (STRM-944); without that option, and for every other MCP server or exec/edit
+  tool, the normal read/broker rules apply. ACP agents still run their own
+  tools under their own settings; a protocol approval message is not proof
+  that CC controls every operation.
 - **Chat tools are deliberately not gated.** The in-room `chat_*` tools have no
   CC approval gate: they run with a bearer token scoped to one agent x channel
   and the post author comes from the token, not the arguments. This is a
@@ -643,7 +647,8 @@ not real-orchestrator evidence.
 | ACP v1 `Read`/`Search`/`Think` (`acp.rs:689-694`) | `v1_is_read`: `tool_call.fields.kind` matches one of the three kinds; **MCP origin not checked** | Provider-native auto-allow via `select_allow_v1` → `adapter::auto_allow` | No CC approval request or outcome | `tests/scenarios.rs` (read auto-allow, no prompt). |
 | ACP v2 `Read`/`Search`/`Think` (`acp_v2.rs:131-140`) | `v2_is_read`: subject is `ToolCall` with `kind` in the three kinds; **MCP origin not checked** | Provider-native auto-allow via `select_allow_v2` | No CC approval request or outcome | `tests/v2.rs` (read auto-allow, no prompt). |
 | ACP v1/v2 all other kinds (`acp.rs:862-875`, `acp_v2.rs:308-321`) | Fallthrough from the kind check | CC-mediated with `ProviderOptions` (option IDs and kind — allow/reject — passed through); no broker → `Cancelled` | `Allowed` for allow options, `Denied` for reject options, `Sent` for unknown option kinds, `NotSent`/`Failed` for unresolved/error; option kind stored on `ProviderOption.kind` | `tests/scenarios.rs` / `tests/v2.rs` show the request is surfaced, not answered. `tests/approval_real_orchestrator.rs` covers allow, deny, replay-after-resolution, cancel and interrupt fail-closed through the real Core/engine/host with the fake agent; native-v2 and loss/disconnect/restart paths still open. |
-| Chat MCP tools (`mcp.rs:4-9`, `747-768`) | No approval predicate; scoped bearer token only | Provider-native, deliberately auto-allowed | Tool errors, not approval outcomes | Intentional product decision 2026-11-20. |
+| ACP v1/v2 Chaos chat-tool permission asks (`acp.rs`, `acp_v2.rs`) | `is_chat_tool_name`: tool name starts with `mcp__chaos-control__` (non-empty suffix); option `allow_server_session` must be offered | Auto-selected with the provider's `allow_server_session` option, regardless of execution mode; no option → broker rules | No CC approval request or outcome | `tests/scenarios.rs` and `tests/v2.rs` (`permission_chat_tool_is_auto_allowed_with_server_session`); other MCP servers still ask. STRM-944. |
+| Chat MCP tools server-side (`mcp.rs:4-9`, `747-768`) | No approval predicate; scoped bearer token only | Provider-native, deliberately auto-allowed | Tool errors, not approval outcomes | Intentional product decision 2026-11-20. |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
 | `ask-all` / `accept-edits` | No mode handling or `session/set_mode`/mode-config mutation in product code; no permission-mode API in adapters | Supported by adapter/code+test evidence; no mode API used, no auto-answer | n/a | Scope decision 2026-11-20; `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` asserts no `session/set_mode` sent on ACP replay; `tests/opencode_v2_approval.rs` `v2_no_mode_setting_requests_sent` asserts no mode endpoint is called, and `v2_permission_not_auto_answered_without_user_decision` asserts no auto-reply/outcome without a user decision. Real V2 probe (opencode v2.3.2 local `serve`): `/api/session/mode` and `/api/session/set_mode` exist (400 missing `sessionID`, not 404); CC never calls them. Hx signed off on this evidence bar for STRM-612 slice (4) on 2026-11-21. |
 
@@ -876,7 +881,10 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   reactions show up in `chat_react`, `chat_read`, `chat_context` and the
   next prompt.
 - Permission auto-allow: `tests/scenarios.rs` (v1) and `tests/v2.rs` (v2)
-  check that a request is answered with the agent's allow option at once.
+  check that a request is answered with the agent's allow option at once, and
+  that a `mcp__chaos-control__*` chat-tool ask selects `allow_server_session`
+  without prompting while another MCP server's ask still goes to the broker
+  (STRM-944).
 - `tests/models.rs`: model members against the fake ACP agent: the ACP
   session model option (set, not offered, default), throwaway-session
   discovery and a signed-out harness caching nothing; one harness hosting
