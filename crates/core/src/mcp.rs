@@ -963,6 +963,7 @@ pub fn call_tool(
                 "ok": true,
                 "message_id": message.0,
                 "claimed": mine,
+                "accepted": outcome.accepted,
                 "changed": outcome.changed,
                 "already_claimed": already_claimed,
                 "claim": outcome.claim.as_ref().map(|c| claim_view(engine, c)),

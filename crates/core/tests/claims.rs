@@ -63,6 +63,36 @@ async fn claim_release_and_force_release() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_acceptance_is_separate_from_completion() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: separate acceptance from completion").await;
+    h.quiesce().await;
+
+    // Placing a claim is acceptance, not completion.
+    let accepted = h.core.claim(bot.id, task.id, true).await.unwrap();
+    assert!(accepted.changed);
+    assert!(accepted.accepted);
+    assert!(!accepted.completed);
+    assert!(accepted.claim.is_some());
+
+    // Releasing without done hands the claim back: neither accepted nor completed.
+    let released = h.core.claim(bot.id, task.id, false).await.unwrap();
+    assert!(released.changed);
+    assert!(!released.accepted);
+    assert!(!released.completed);
+    assert!(released.claim.is_none());
+
+    // Completing without a passing review gate is blocked: still accepted, not completed.
+    h.core.claim(bot.id, task.id, true).await.unwrap();
+    let blocked = h.core.complete_claim(bot.id, task.id).await.unwrap();
+    assert!(!blocked.changed);
+    assert!(blocked.accepted);
+    assert!(!blocked.completed);
+    assert!(blocked.claim.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_claim_exposes_claim_state_context_and_message_views() {
     let mut h = Harness::new().await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;
