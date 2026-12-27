@@ -259,7 +259,7 @@ pub fn mode_verdict(mode: ExecutionMode, kind: OperationKind) -> ModeVerdict {
             _ => ModeVerdict::Ask,
         },
         ExecutionMode::Yolo => match kind {
-            OperationKind::Unknown => ModeVerdict::Ask,
+            OperationKind::Command | OperationKind::Unknown => ModeVerdict::Ask,
             _ => ModeVerdict::Allow,
         },
     }
@@ -544,11 +544,14 @@ mod tests {
                 ModeVerdict::Ask
             );
         }
-        // yolo allows every known kind; unknown fails closed.
-        for kind in [Read, Search, Edit, Delete, Move, Command, Fetch] {
+        // yolo allows known kinds except commands, whose target exposure is not
+        // verified. Unknown kinds also fail closed.
+        for kind in [Read, Search, Edit, Delete, Move, Fetch] {
             assert_eq!(mode_verdict(ExecutionMode::Yolo, kind), ModeVerdict::Allow);
         }
-        assert_eq!(mode_verdict(ExecutionMode::Yolo, Unknown), ModeVerdict::Ask);
+        for kind in [Command, Unknown] {
+            assert_eq!(mode_verdict(ExecutionMode::Yolo, kind), ModeVerdict::Ask);
+        }
     }
 
     #[test]

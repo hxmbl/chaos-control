@@ -188,6 +188,11 @@ type EngineFn = Box<dyn FnOnce(&mut Engine, Millis) + Send>;
 
 enum Cmd {
     Engine(EngineFn),
+    DeleteProject {
+        id: ProjectId,
+        forget_empty: bool,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
     /// An HTTP MCP tool call: carries the session's `Scope` so the actor
     /// rejects calls from retired or superseded session epochs.
     McpTool {
@@ -2757,21 +2762,15 @@ impl Core {
     /// Deletes `id` if it has no folder, no messages and isn't the unclaimed
     /// import (see `store::forget_empty_project`). Returns whether it went.
     pub async fn forget_empty_project(&self, id: ProjectId) -> Result<bool, String> {
-        let approvals = self.approvals.clone();
-        let forgotten = self
-            .with_engine(move |e, _| -> Result<bool, String> {
-                let forgotten = e.forget_empty_project(&id).map_err(|e| e.to_string())?;
-                if forgotten {
-                    // The project's scoped overrides are gone from the store;
-                    // publish the fresh snapshot in commit order so the broker
-                    // never enforces a dead project's mode.
-                    let overrides = e.mode_overrides().map_err(|e| e.to_string())?;
-                    approvals.replace_mode_overrides(overrides);
-                }
-                Ok(forgotten)
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::DeleteProject {
+                id,
+                forget_empty: true,
+                reply,
             })
-            .await??;
-        Ok(forgotten)
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())?
     }
 
     /// Deletes a project and all its data (STRM-952). Unlike
@@ -2780,21 +2779,15 @@ impl Core {
     /// touched. Fails if this is the last remaining project. Returns whether
     /// it went.
     pub async fn delete_project(&self, id: ProjectId) -> Result<bool, String> {
-        let approvals = self.approvals.clone();
-        let deleted = self
-            .with_engine(move |e, _| -> Result<bool, String> {
-                let deleted = e.delete_project(&id).map_err(|e| e.to_string())?;
-                if deleted {
-                    // The project's scoped overrides are gone from the store;
-                    // publish the fresh snapshot in commit order so the broker
-                    // never enforces a dead project's mode.
-                    let overrides = e.mode_overrides().map_err(|e| e.to_string())?;
-                    approvals.replace_mode_overrides(overrides);
-                }
-                Ok(deleted)
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::DeleteProject {
+                id,
+                forget_empty: false,
+                reply,
             })
-            .await??;
-        Ok(deleted)
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())?
     }
 
     /// Archives a project (STRM-951): hidden from project lists, full history
@@ -4734,6 +4727,48 @@ impl Actor {
             Cmd::Engine(f) => {
                 f(&mut self.engine, now);
                 // The command may have woken an agent or a chat membership.
+                self.recheck_blocked_dispatches();
+            }
+            Cmd::DeleteProject {
+                id,
+                forget_empty,
+                reply,
+            } => {
+                let channels = self
+                    .engine
+                    .store()
+                    .channels_in_project(&id)
+                    .unwrap_or_default();
+                let result = if forget_empty {
+                    self.engine
+                        .forget_empty_project(&id)
+                        .map_err(|e| e.to_string())
+                } else {
+                    self.engine.delete_project(&id).map_err(|e| e.to_string())
+                };
+                if matches!(result, Ok(true)) {
+                    let deleted_channels: std::collections::HashSet<ChannelId> =
+                        channels.into_iter().map(|channel| channel.id).collect();
+                    let keys: Vec<_> = self
+                        .slots
+                        .keys()
+                        .filter(|(_, channel)| deleted_channels.contains(channel))
+                        .copied()
+                        .collect();
+                    for key in keys {
+                        if let Some(slot) = self.slots.remove(&key) {
+                            self.revoke_session_token(key.0, key.1, &slot);
+                            if let SlotState::Ready { session, .. } = slot.state {
+                                tokio::spawn(async move { session.close().await });
+                            }
+                            self.engine.session_closed(key.0, key.1);
+                        }
+                    }
+                    if let Ok(overrides) = self.engine.mode_overrides() {
+                        self.approvals.replace_mode_overrides(overrides);
+                    }
+                }
+                let _ = reply.send(result);
                 self.recheck_blocked_dispatches();
             }
             Cmd::McpTool {

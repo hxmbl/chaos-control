@@ -218,17 +218,34 @@ fn v2_target_paths(
     tracked: Option<&TrackedToolCall>,
 ) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
-    if let Some(tracked) = tracked {
+    if let Some(call) = v2_subject_tool_call(req) {
+        match &call.locations {
+            MaybeUndefined::Value(locations) => {
+                paths.extend(locations.iter().map(|l| l.path.0.clone()));
+            }
+            MaybeUndefined::Null => {}
+            MaybeUndefined::Undefined => {
+                if let Some(tracked) = tracked {
+                    paths.extend(tracked.locations.iter().cloned());
+                }
+            }
+        }
+        match &call.raw_input {
+            MaybeUndefined::Value(raw) => {
+                paths.extend(protected_paths::paths_from_raw_input(raw));
+            }
+            MaybeUndefined::Null => {}
+            MaybeUndefined::Undefined => {
+                if let Some(tracked) = tracked
+                    && let Some(raw) = &tracked.raw_input
+                {
+                    paths.extend(protected_paths::paths_from_raw_input(raw));
+                }
+            }
+        }
+    } else if let Some(tracked) = tracked {
         paths.extend(tracked.locations.iter().cloned());
         if let Some(raw) = &tracked.raw_input {
-            paths.extend(protected_paths::paths_from_raw_input(raw));
-        }
-    }
-    if let Some(call) = v2_subject_tool_call(req) {
-        if let MaybeUndefined::Value(locations) = &call.locations {
-            paths.extend(locations.iter().map(|l| l.path.0.clone()));
-        }
-        if let MaybeUndefined::Value(raw) = &call.raw_input {
             paths.extend(protected_paths::paths_from_raw_input(raw));
         }
     }

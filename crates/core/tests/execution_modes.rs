@@ -197,7 +197,7 @@ async fn yolo_asks_commands_without_exposed_paths() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn yolo_auto_allows_commands_with_exposed_safe_paths() {
+async fn yolo_asks_commands_with_exposed_safe_paths() {
     let mut h = harness_with_modes().await;
     let _bot = h
         .agent(
@@ -225,15 +225,10 @@ async fn yolo_auto_allows_commands_with_exposed_safe_paths() {
         .unwrap();
 
     h.say("@bot build").await;
-    let outcomes = wait_outcomes(&h, "bot", 1).await;
-    assert_eq!(outcomes.len(), 1, "yolo answered the command: {outcomes:?}");
-    assert!(outcomes[0].to_string().contains("allow"));
-    h.drain();
-    assert!(
-        !h.seen.iter().any(|e| approval_request(e).is_some()),
-        "yolo must not prompt for an exposed safe command: {:#?}",
-        h.seen
-    );
+    h.wait_for("yolo asks commands until exposure is verified", |e| {
+        matches!(e, CoreEvent::ApprovalRequested(_))
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

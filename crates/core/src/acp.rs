@@ -432,12 +432,14 @@ pub(crate) fn plan_model(want: Option<&Arc<str>>, offered: Option<&ModelOption>)
                     applied: Ok(()),
                 };
             }
+
             ModelPlan::Set {
                 config_id: opt.config_id.clone(),
                 value: want.clone(),
                 fallback: current,
             }
         }
+
         (Some(_), None) => ModelPlan::Keep {
             current: None,
             applied: Err("it has no model option".into()),
@@ -447,6 +449,32 @@ pub(crate) fn plan_model(want: Option<&Arc<str>>, offered: Option<&ModelOption>)
             applied: Ok(()),
         },
     }
+}
+
+fn codex_reports_read_only(config_options: &serde_json::Value) -> bool {
+    let Some(options) = config_options.as_array() else {
+        return false;
+    };
+    options.iter().any(|option| {
+        let mode_like = ["id", "category", "name"].iter().any(|key| {
+            option
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|value| {
+                    let value = value.to_ascii_lowercase();
+                    value.contains("mode") || value.contains("agent")
+                })
+        });
+        mode_like
+            && ["currentValue", "current_value", "value"]
+                .iter()
+                .any(|key| {
+                    option
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|value| value.eq_ignore_ascii_case("read-only"))
+                })
+    })
 }
 
 /// Initialize, open a session with no chat tools, read its model option and
@@ -925,17 +953,23 @@ fn v1_target_paths(
     tracked: Option<&TrackedToolCall>,
 ) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
-    if let Some(tracked) = tracked {
-        paths.extend(tracked.locations.iter().cloned());
-        if let Some(raw) = &tracked.raw_input {
-            paths.extend(protected_paths::paths_from_raw_input(raw));
+    match &req.tool_call.fields.locations {
+        Some(locations) => paths.extend(locations.iter().map(|l| l.path.clone())),
+        None => {
+            if let Some(tracked) = tracked {
+                paths.extend(tracked.locations.iter().cloned());
+            }
         }
     }
-    if let Some(locations) = &req.tool_call.fields.locations {
-        paths.extend(locations.iter().map(|l| l.path.clone()));
-    }
-    if let Some(raw) = &req.tool_call.fields.raw_input {
-        paths.extend(protected_paths::paths_from_raw_input(raw));
+    match &req.tool_call.fields.raw_input {
+        Some(raw) => paths.extend(protected_paths::paths_from_raw_input(raw)),
+        None => {
+            if let Some(tracked) = tracked
+                && let Some(raw) = &tracked.raw_input
+            {
+                paths.extend(protected_paths::paths_from_raw_input(raw));
+            }
+        }
     }
     let mut seen = std::collections::HashSet::new();
     paths.retain(|p| seen.insert(p.clone()));
@@ -1262,6 +1296,7 @@ async fn run_v1(
     let session_cwd = req.cwd.clone();
     let protected_paths = req.protected_paths.clone();
     let project = req.project.clone();
+    let harness_for_permission = harness.clone();
 
     let result = Client
         .builder()
@@ -1332,7 +1367,7 @@ async fn run_v1(
                             agent,
                             channel,
                             turn,
-                            &harness,
+                            &harness_for_permission,
                             approval_broker.clone(),
                             &protected_paths,
                             &session_cwd,
@@ -1395,6 +1430,17 @@ async fn run_v1(
             let session_id = new.session_id.clone();
             *session_id_for_connect.lock().expect("lock") = Some(session_id.0.clone());
             let options = serde_json::to_value(&new.config_options).unwrap_or_default();
+            if harness.as_ref() == "codex" && !codex_reports_read_only(&options) {
+                let _ = conn
+                    .send_request(v1::CloseSessionRequest::new(new.session_id.clone()))
+                    .block_task()
+                    .await;
+                fail(AgentError::new(
+                    AgentErrorKind::Configuration,
+                    "Codex did not report read-only session mode",
+                ));
+                return Ok(());
+            }
             let offered = model_option(&options);
             let (current, applied) = match plan_model(model.as_ref(), offered.as_ref()) {
                 ModelPlan::Set {
@@ -1551,6 +1597,17 @@ fn _assert_connect_to<T: ConnectTo<Client>>() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_read_only_report_is_required() {
+        assert!(codex_reports_read_only(&serde_json::json!([
+            {"id":"mode","currentValue":"read-only"}
+        ])));
+        assert!(!codex_reports_read_only(&serde_json::json!([
+            {"id":"mode","currentValue":"full-access"}
+        ])));
+        assert!(!codex_reports_read_only(&serde_json::json!([])));
+    }
 
     #[test]
     fn codex_harness_env_overrides_initial_agent_mode_only() {

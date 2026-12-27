@@ -241,18 +241,26 @@ impl FakeAgent {
 
     /// The scripted model selector, `current` (else the first) selected.
     fn model_options(&self, current: Option<&str>) -> Option<Vec<v1::SessionConfigOption>> {
-        let models = self.script.models.as_ref()?;
-        let current = current
-            .map(str::to_string)
-            .or_else(|| models.first().map(|m| m.0.clone()))?;
-        let options: Vec<_> = models
-            .iter()
-            .map(|(id, name)| v1::SessionConfigSelectOption::new(id.clone(), name.clone()))
-            .collect();
-        Some(vec![
-            v1::SessionConfigOption::select("model", "Model", current, options)
-                .category(v1::SessionConfigOptionCategory::Model),
-        ])
+        let mut options = vec![v1::SessionConfigOption::select(
+            "mode",
+            "Agent mode",
+            "read-only",
+            vec![v1::SessionConfigSelectOption::new("read-only", "Read-only")],
+        )];
+        if let Some(models) = self.script.models.as_ref() {
+            let current = current
+                .map(str::to_string)
+                .or_else(|| models.first().map(|m| m.0.clone()))?;
+            let model_options: Vec<_> = models
+                .iter()
+                .map(|(id, name)| v1::SessionConfigSelectOption::new(id.clone(), name.clone()))
+                .collect();
+            options.push(
+                v1::SessionConfigOption::select("model", "Model", current, model_options)
+                    .category(v1::SessionConfigOptionCategory::Model),
+            );
+        }
+        Some(options)
     }
 
     fn bearer(value: &str) -> String {

@@ -721,7 +721,8 @@ cannot overwrite it.
   and new mode). The broker auto-allows a grantable request when the resolved
   mode's verdict allows its operation kind: `accept-edits` allows
   edits/deletes/moves (commands still ask — the command queue is STRM-926,
-  out of slice 1); `yolo` allows every known kind. Hard edges decided earlier
+  out of slice 1); `yolo` allows known kinds except commands and unknown kinds.
+  Commands ask in every mode until target exposure is verified. Hard edges decided earlier
   by `grants_apply_to`/`hard_edges_clear` (protected paths 922, side-effect
   chat gates 923, delegation 744, missing or protected path classification)
   always ask, and an unclassified operation (command/fetch/unknown kind) with
