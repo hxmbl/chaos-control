@@ -107,6 +107,10 @@ pub enum Step {
         name: Option<String>,
         #[serde(default)]
         raw_input: Option<Value>,
+        /// Also offer Devin's `allow_server_session` option ("allow calling
+        /// all tools on this MCP server this session").
+        #[serde(default)]
+        server_session: bool,
     },
     /// Wait until the test opens this gate (in-process only; no-op otherwise).
     Gate(String),
@@ -580,17 +584,20 @@ impl FakeAgent {
                         .push(result);
                 }
                 Step::Permission(_) | Step::PermissionKind { .. } => {
-                    let (title, kind, name, raw_input) = match step {
+                    let (title, kind, name, raw_input, server_session) = match step {
                         Step::PermissionKind {
                             title,
                             kind,
                             name,
                             raw_input,
-                        } => (title, Some(kind), name, raw_input),
-                        Step::Permission(title) => (title, None, None, None),
+                            server_session,
+                        } => (title, Some(kind), name, raw_input, server_session),
+                        Step::Permission(title) => (title, None, None, None, false),
                         _ => unreachable!(),
                     };
-                    let outcome = wire.permission(n, title, kind, name, raw_input).await;
+                    let outcome = wire
+                        .permission(n, title, kind, name, raw_input, server_session)
+                        .await;
                     self.observed
                         .lock()
                         .expect("lock")
@@ -792,6 +799,7 @@ impl Wire {
         kind: Option<String>,
         name: Option<String>,
         raw_input: Option<Value>,
+        server_session: bool,
     ) -> Value {
         match self {
             Wire::V1 { cx, session, .. } => {
@@ -807,22 +815,22 @@ impl Wire {
                 }
                 let call =
                     v1::ToolCallUpdate::new(v1::ToolCallId::new(format!("perm-{n}")), fields);
-                let req = v1::RequestPermissionRequest::new(
-                    session.clone(),
-                    call,
-                    vec![
-                        v1::PermissionOption::new(
-                            "allow",
-                            "Allow",
-                            v1::PermissionOptionKind::AllowOnce,
-                        ),
-                        v1::PermissionOption::new(
-                            "deny",
-                            "Deny",
-                            v1::PermissionOptionKind::RejectOnce,
-                        ),
-                    ],
-                );
+                let mut options = vec![
+                    v1::PermissionOption::new(
+                        "allow",
+                        "Allow",
+                        v1::PermissionOptionKind::AllowOnce,
+                    ),
+                    v1::PermissionOption::new("deny", "Deny", v1::PermissionOptionKind::RejectOnce),
+                ];
+                if server_session {
+                    options.push(v1::PermissionOption::new(
+                        "allow_server_session",
+                        "Allow calling all tools on the chaos-control MCP server (this session)",
+                        v1::PermissionOptionKind::AllowAlways,
+                    ));
+                }
+                let req = v1::RequestPermissionRequest::new(session.clone(), call, options);
                 let outcome = cx.send_request(req).block_task().await;
                 outcome
                     .map(|o| serde_json::to_value(o).unwrap_or_default())
@@ -836,22 +844,22 @@ impl Wire {
                         v2::RequiresActionStateUpdate::new(),
                     )),
                 );
-                let mut req = v2::RequestPermissionRequest::new(
-                    session.clone(),
-                    title,
-                    vec![
-                        v2::PermissionOption::new(
-                            "allow",
-                            "Allow",
-                            v2::PermissionOptionKind::AllowOnce,
-                        ),
-                        v2::PermissionOption::new(
-                            "deny",
-                            "Deny",
-                            v2::PermissionOptionKind::RejectOnce,
-                        ),
-                    ],
-                );
+                let mut options = vec![
+                    v2::PermissionOption::new(
+                        "allow",
+                        "Allow",
+                        v2::PermissionOptionKind::AllowOnce,
+                    ),
+                    v2::PermissionOption::new("deny", "Deny", v2::PermissionOptionKind::RejectOnce),
+                ];
+                if server_session {
+                    options.push(v2::PermissionOption::new(
+                        "allow_server_session",
+                        "Allow calling all tools on the chaos-control MCP server (this session)",
+                        v2::PermissionOptionKind::AllowAlways,
+                    ));
+                }
+                let mut req = v2::RequestPermissionRequest::new(session.clone(), title, options);
                 let has_subject = kind.is_some() || name.is_some() || raw_input.is_some();
                 let mut tool_call = v2::ToolCallUpdate::new(format!("perm-{n}"));
                 if let Some(raw) = raw_input {

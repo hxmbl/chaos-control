@@ -709,8 +709,52 @@ pub(crate) fn is_mcp_tool_name(name: Option<&str>) -> bool {
     lower.starts_with("mcp__") || lower.starts_with("mcp_") || lower.starts_with("mcp:")
 }
 
+/// Tool-name prefix of Chaos Control's own chat MCP server as harnesses report
+/// it (`mcp__<server>__<tool>`).
+const CHAT_TOOL_PREFIX: &str = "mcp__chaos-control__";
+
+/// Devin's option id for "allow calling all tools on this MCP server (this
+/// session)".
+pub(crate) const ALLOW_SERVER_SESSION_OPTION: &str = "allow_server_session";
+
+/// Whether `name` is one of Chaos Control's own chat tools. Chat tools never
+/// touch the filesystem or shell, so their permission asks are auto-answered
+/// (STRM-944); other MCP servers and exec/edit tools are not.
+pub(crate) fn is_chat_tool_name(name: Option<&str>) -> bool {
+    name.and_then(|n| n.strip_prefix(CHAT_TOOL_PREFIX))
+        .is_some_and(|tool| !tool.is_empty())
+}
+
 fn v1_is_mcp_origin(req: &v1::RequestPermissionRequest) -> bool {
     is_mcp_tool_name(req.tool_call.fields.name.as_deref())
+}
+
+/// Answers a permission ask for a `mcp__chaos-control__*` tool with the
+/// harness's `allow_server_session` option when it offers one, regardless of
+/// execution mode (STRM-944). Without that option, returns `None` so the
+/// request follows the normal read/broker rules (fail closed). An exec/edit
+/// or file-changing kind is never auto-answered, even with a chat-tool name,
+/// so those prompts stay on the broker/mode rules.
+fn v1_chat_tool_allow(req: &v1::RequestPermissionRequest) -> Option<v1::RequestPermissionResponse> {
+    if !is_chat_tool_name(req.tool_call.fields.name.as_deref()) {
+        return None;
+    }
+    if !matches!(
+        req.tool_call.fields.kind,
+        None | Some(
+            v1::ToolKind::Read | v1::ToolKind::Search | v1::ToolKind::Think | v1::ToolKind::Other
+        )
+    ) {
+        return None;
+    }
+    req.options
+        .iter()
+        .find(|o| o.option_id.0.as_ref() == ALLOW_SERVER_SESSION_OPTION)
+        .map(|o| {
+            v1::RequestPermissionResponse::new(v1::RequestPermissionOutcome::Selected(
+                v1::SelectedPermissionOutcome::new(o.option_id.clone()),
+            ))
+        })
 }
 
 fn v1_is_read(req: &v1::RequestPermissionRequest) -> bool {
@@ -899,6 +943,9 @@ async fn answer_v1(
     turn: Option<BatchId>,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
 ) -> v1::RequestPermissionResponse {
+    if let Some(allow) = v1_chat_tool_allow(req) {
+        return allow;
+    }
     if v1_is_read(req) {
         return select_allow_v1(req);
     }
@@ -1276,5 +1323,63 @@ mod tests {
     fn v1_read_kind_without_name_fails_closed() {
         let req = v1_req(None, Some(v1::ToolKind::Read));
         assert!(!v1_is_read(&req));
+    }
+
+    fn with_server_session(mut req: v1::RequestPermissionRequest) -> v1::RequestPermissionRequest {
+        req.options.push(v1::PermissionOption::new(
+            "allow_server_session",
+            "Allow calling all tools on the chaos-control MCP server (this session)",
+            v1::PermissionOptionKind::AllowAlways,
+        ));
+        req
+    }
+
+    #[test]
+    fn v1_chat_tool_allow_picks_server_session_option() {
+        let req = with_server_session(v1_req(
+            Some("mcp__chaos-control__chat_context"),
+            Some(v1::ToolKind::Other),
+        ));
+        let resp = v1_chat_tool_allow(&req).expect("chat tool is auto-allowed");
+        match resp.outcome {
+            v1::RequestPermissionOutcome::Selected(sel) => {
+                assert_eq!(sel.option_id.0.as_ref(), "allow_server_session");
+            }
+            other => panic!("expected Selected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v1_chat_tool_allow_requires_chat_tool_name_and_option() {
+        // Other MCP servers, bare prefix, and non-MCP names are not chat tools.
+        for name in [
+            Some("mcp__other__chat_context"),
+            Some("mcp__chaos-control__"),
+            Some("run_shell"),
+            None,
+        ] {
+            let req = with_server_session(v1_req(name, Some(v1::ToolKind::Other)));
+            assert!(v1_chat_tool_allow(&req).is_none(), "{name:?}");
+        }
+        // Without allow_server_session the ask falls through to the broker.
+        let req = v1_req(
+            Some("mcp__chaos-control__chat_context"),
+            Some(v1::ToolKind::Other),
+        );
+        assert!(v1_chat_tool_allow(&req).is_none());
+    }
+
+    #[test]
+    fn v1_chat_tool_allow_never_answers_exec_or_edit_kinds() {
+        for kind in [
+            v1::ToolKind::Edit,
+            v1::ToolKind::Execute,
+            v1::ToolKind::Delete,
+            v1::ToolKind::Move,
+        ] {
+            let req =
+                with_server_session(v1_req(Some("mcp__chaos-control__chat_context"), Some(kind)));
+            assert!(v1_chat_tool_allow(&req).is_none(), "{kind:?}");
+        }
     }
 }
