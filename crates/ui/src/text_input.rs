@@ -5,20 +5,21 @@
 //! platform IME via `EntityInputHandler`, grapheme-aware cursor movement, mouse
 //! selection and clipboard. Added here: placeholder and theme colours, optional
 //! centring, a horizontal scroll that keeps the cursor visible, a caret that
-//! animates between offsets, and events. A multi-line field wraps its text,
-//! grows with it up to a maximum number of rows and then scrolls vertically.
+//! animates between offsets and blinks while the field is focused and idle,
+//! and events. A multi-line field wraps its text, grows with it up to a
+//! maximum number of rows and then scrolls vertically.
 
 use std::ops::Range;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, PathBuilder, Pixels, Point, ScrollWheelEvent, ShapedLine,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, point, prelude::*, px, relative, size,
+    SharedString, Style, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::{
@@ -29,6 +30,29 @@ use crate::{
 
 /// The bar is thin enough to read as a caret and wide enough to stretch.
 const CARET_WIDTH: f32 = 1.5;
+
+/// How long the caret stays visible, then hidden, while a focused field is
+/// idle: one full blink cycle is twice this.
+const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a field may go without a focused paint before the blink timer
+/// stops requesting repaints; a couple of missed ticks of grace.
+const CARET_BLINK_FOCUS_GRACE: Duration = Duration::from_millis(1500);
+
+/// Whether the caret is in its visible phase `elapsed` after the blink phase
+/// started: visible for the first [`CARET_BLINK_INTERVAL`], hidden for the
+/// next, repeating.
+fn caret_blink_visible(elapsed: Duration) -> bool {
+    (elapsed.as_millis() / CARET_BLINK_INTERVAL.as_millis()).is_multiple_of(2)
+}
+
+/// The caret blinks only while its field is focused in an active window:
+/// GPUI keeps the focus handle when the app backgrounds, and macOS does not
+/// blink carets in inactive windows. An inactive window is treated like an
+/// unfocused field, so the blink timer stops repainting it.
+fn caret_blink_active(focused: bool, window_active: bool) -> bool {
+    focused && window_active
+}
+
 /// How far a selection reaches past the end of a line when it includes the
 /// line break, so a selected empty line still shows.
 const BREAK_SELECTION_WIDTH: f32 = 4.;
@@ -214,13 +238,27 @@ pub struct TextInput {
     /// navigation in the composer). Selection variants still work for text
     /// selection.
     suppress_vertical_navigation: bool,
+    /// Caret blink phase start; reset on focus, typing and cursor moves so
+    /// the caret is solid right after activity.
+    caret_blink_epoch: Instant,
+    /// Whether the caret is in its visible blink phase this frame.
+    caret_blink_on: bool,
+    /// Last paint that saw the field focused; the blink timer repaints only
+    /// while this is recent.
+    caret_focused_at: Option<Instant>,
+    /// Whether the last paint saw the field focused; focus gained restarts
+    /// the blink phase with a solid caret.
+    caret_was_focused: bool,
+    /// Cursor offset at the last blink paint; a change restarts the phase.
+    blink_cursor_offset: Option<usize>,
+    _blink_timer: Option<Task<()>>,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut this = Self {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
             placeholder: placeholder.into(),
@@ -242,7 +280,63 @@ impl TextInput {
             autoscroll: false,
             goal_x: None,
             suppress_vertical_navigation: false,
+            caret_blink_epoch: Instant::now(),
+            caret_blink_on: true,
+            caret_focused_at: None,
+            caret_was_focused: false,
+            blink_cursor_offset: None,
+            _blink_timer: None,
+        };
+        this._blink_timer = Some(Self::spawn_blink_timer(cx));
+        this
+    }
+
+    /// The caret blink loop. While a focused field keeps painting, each tick
+    /// advances the blink phase and requests a repaint; once the field has
+    /// been unfocused longer than the grace period the timer stops repainting
+    /// (it keeps ticking cheaply until the entity is released).
+    fn spawn_blink_timer(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let focused_recently = this
+                            .caret_focused_at
+                            .is_some_and(|at| at.elapsed() < CARET_BLINK_FOCUS_GRACE);
+                        this.caret_blink_on = caret_blink_visible(this.caret_blink_epoch.elapsed());
+                        if focused_recently {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Blink bookkeeping for a paint of a focused field: returns whether the
+    /// caret is in its visible phase. Focus gained, typing and cursor moves
+    /// restart the phase so the caret is solid right after activity; the
+    /// caller still paints the movement animation whenever it is running.
+    fn blink_paint_state(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.caret_was_focused {
+            self.caret_blink_epoch = now;
+            self.caret_blink_on = true;
         }
+        self.caret_was_focused = true;
+        self.caret_focused_at = Some(now);
+        let offset = self.cursor_offset();
+        if self.blink_cursor_offset != Some(offset) {
+            self.blink_cursor_offset = Some(offset);
+            self.caret_blink_epoch = now;
+            self.caret_blink_on = true;
+        }
+        self.caret_blink_on
     }
 
     /// Makes this a multi-line field, as the composer is: shift-enter inserts
@@ -1460,32 +1554,40 @@ impl TextElement {
         );
 
         let (selections, cursor) = if selected_range.is_empty() {
-            let corners = self.input.update(cx, |input, _| {
-                if !input.focus_handle.is_focused(window) {
+            let (corners, blink_on) = self.input.update(cx, |input, _| {
+                if !caret_blink_active(
+                    input.focus_handle.is_focused(window),
+                    window.is_window_active(),
+                ) {
                     input.cursor_animation.reset();
-                    return None;
+                    input.caret_was_focused = false;
+                    return (None, false);
                 }
-                input.cursor_animation.update(
+                let blink_on = input.blink_paint_state();
+                let corners = input.cursor_animation.update(
                     input.cursor_offset(),
                     caret,
                     CursorViewport::new(bounds.left(), bounds, line_height),
                     Instant::now(),
-                )
+                );
+                (corners, blink_on)
             });
             if corners.is_some() {
                 window.request_animation_frame();
             }
             (
                 Vec::new(),
-                Some(CursorPaint {
+                (corners.is_some() || blink_on).then(|| CursorPaint {
                     target: fill(caret, theme.accent),
                     color: theme.accent,
                     corners,
                 }),
             )
         } else {
-            self.input
-                .update(cx, |input, _| input.cursor_animation.reset());
+            self.input.update(cx, |input, _| {
+                input.cursor_animation.reset();
+                input.caret_was_focused = false;
+            });
             (
                 layout.selection_quads(&selected_range, origin, theme.selection),
                 None,
@@ -1738,32 +1840,40 @@ impl Element for TextElement {
             // Animate the caret between offsets, as Zed's editor does, but only
             // while the bar is actually drawn: a selection and an unfocused
             // field hide it, and both reset the trail.
-            let corners = self.input.update(cx, |input, _| {
-                if !input.focus_handle.is_focused(window) {
+            let (corners, blink_on) = self.input.update(cx, |input, _| {
+                if !caret_blink_active(
+                    input.focus_handle.is_focused(window),
+                    window.is_window_active(),
+                ) {
                     input.cursor_animation.reset();
-                    return None;
+                    input.caret_was_focused = false;
+                    return (None, false);
                 }
-                input.cursor_animation.update(
+                let blink_on = input.blink_paint_state();
+                let corners = input.cursor_animation.update(
                     input.cursor_offset(),
                     caret,
                     CursorViewport::new(origin_x, bounds, window.line_height()),
                     Instant::now(),
-                )
+                );
+                (corners, blink_on)
             });
             if corners.is_some() {
                 window.request_animation_frame();
             }
             (
                 None,
-                Some(CursorPaint {
+                (corners.is_some() || blink_on).then(|| CursorPaint {
                     target: fill(caret, theme.accent),
                     color: theme.accent,
                     corners,
                 }),
             )
         } else {
-            self.input
-                .update(cx, |input, _| input.cursor_animation.reset());
+            self.input.update(cx, |input, _| {
+                input.cursor_animation.reset();
+                input.caret_was_focused = false;
+            });
             (
                 Some(fill(
                     Bounds::from_corners(
@@ -1980,5 +2090,27 @@ mod tests {
             action_for("backspace", MULTILINE_KEY_CONTEXT),
             Some(Backspace.name())
         );
+    }
+
+    #[test]
+    fn the_caret_blinks_visible_then_hidden() {
+        assert!(caret_blink_visible(Duration::ZERO));
+        assert!(caret_blink_visible(
+            CARET_BLINK_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(!caret_blink_visible(CARET_BLINK_INTERVAL));
+        assert!(!caret_blink_visible(
+            CARET_BLINK_INTERVAL + Duration::from_millis(499)
+        ));
+        assert!(caret_blink_visible(CARET_BLINK_INTERVAL * 2));
+        assert!(!caret_blink_visible(CARET_BLINK_INTERVAL * 3));
+    }
+
+    #[test]
+    fn the_caret_blinks_only_in_an_active_focused_window() {
+        assert!(caret_blink_active(true, true));
+        assert!(!caret_blink_active(false, true));
+        assert!(!caret_blink_active(true, false));
+        assert!(!caret_blink_active(false, false));
     }
 }
