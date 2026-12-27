@@ -142,6 +142,39 @@ pub struct AgentSpec {
     pub ping_answers: Option<PingAnswers>,
 }
 
+/// What happened when deleting a project (STRM-952).
+///
+/// `Err` from [`Core::delete_project`] means deletion did not happen (for
+/// example the last-project guard or a catalog error). Once the catalog
+/// deletion commits, a failure to remove the project's data directory is
+/// reported here as [`DeleteProjectOutcome::DeletedWithCleanupError`] so
+/// callers still reconcile the now-deleted project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteProjectOutcome {
+    /// The project did not exist; nothing changed.
+    NotFound,
+    /// Catalog rows, runtime state and data directory were deleted.
+    Deleted,
+    /// Catalog rows and runtime state were deleted, but removing the
+    /// project's data directory failed. The message is the filesystem error.
+    DeletedWithCleanupError(String),
+}
+
+impl DeleteProjectOutcome {
+    /// Whether the project's catalog rows and runtime state were deleted.
+    pub fn deleted(&self) -> bool {
+        !matches!(self, Self::NotFound)
+    }
+
+    /// The post-commit filesystem cleanup error, if there was one.
+    pub fn cleanup_error(&self) -> Option<&str> {
+        match self {
+            Self::DeletedWithCleanupError(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// Why a human's display name couldn't also become their `@` alias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AliasRefusal {
@@ -291,7 +324,7 @@ enum Cmd {
     DeleteProject {
         id: ProjectId,
         forget_empty: bool,
-        reply: oneshot::Sender<Result<bool, String>>,
+        reply: oneshot::Sender<Result<DeleteProjectOutcome, String>>,
     },
     /// Retries held dispatches whose batch could not be read at release.
     /// Sent by the host itself after a backoff (STRM-850).
@@ -3177,15 +3210,25 @@ impl Core {
                 reply,
             })
             .map_err(|_| GONE.to_string())?;
-        wait.await.map_err(|_| GONE.to_string())?
+        match wait.await.map_err(|_| GONE.to_string())?? {
+            DeleteProjectOutcome::NotFound => Ok(false),
+            DeleteProjectOutcome::Deleted | DeleteProjectOutcome::DeletedWithCleanupError(_) => {
+                Ok(true)
+            }
+        }
     }
 
     /// Deletes a project and all its data (STRM-952). Unlike
     /// `forget_empty_project`, this removes projects even with a folder or
     /// messages. The folder on disk and `.chaos/project.toml` are never
-    /// touched. Fails if this is the last remaining project. Returns whether
-    /// it went.
-    pub async fn delete_project(&self, id: ProjectId) -> Result<bool, String> {
+    /// touched. Fails if this is the last remaining project.
+    ///
+    /// Once the catalog deletion commits, a failure to remove the project's
+    /// data directory is returned as
+    /// [`DeleteProjectOutcome::DeletedWithCleanupError`] rather than `Err`, so
+    /// callers can tell a committed deletion from a refused one and
+    /// reconcile UI state.
+    pub async fn delete_project(&self, id: ProjectId) -> Result<DeleteProjectOutcome, String> {
         let (reply, wait) = oneshot::channel();
         self.tx
             .send(Cmd::DeleteProject {
@@ -5783,9 +5826,13 @@ impl Actor {
 
     /// Deletes/forgets a project, closing the broker to its channels before
     /// durable catalog deletion, then revoking tokens, closing sessions, and
-    /// dropping the deleted scopes from the broker's mode snapshot before any
-    /// deferred filesystem cleanup error is returned.
-    fn delete_project(&mut self, id: &ProjectId, forget_empty: bool) -> Result<bool, String> {
+    /// dropping the deleted scopes from the broker's mode snapshot before a
+    /// deferred filesystem cleanup error is reported on the outcome.
+    fn delete_project(
+        &mut self,
+        id: &ProjectId,
+        forget_empty: bool,
+    ) -> Result<DeleteProjectOutcome, String> {
         let approvals = self.approvals.clone();
         // Collect the channel ids upfront so the broker gate can be restored
         // if the deletion fails after the callback retired them (e.g. the
@@ -5832,7 +5879,7 @@ impl Actor {
                 }
             };
             let Some(gone) = gone else {
-                return Ok(false);
+                return Ok(DeleteProjectOutcome::NotFound);
             };
             (gone, None)
         } else {
@@ -5844,7 +5891,7 @@ impl Actor {
                 }
             };
             let Some(deleted) = deleted else {
-                return Ok(false);
+                return Ok(DeleteProjectOutcome::NotFound);
             };
             (deleted.channels, deleted.cleanup_error)
         };
@@ -5867,10 +5914,10 @@ impl Actor {
         // after durable removal: a failed read must not keep a revoked
         // permissive override alive, even for a project id later reused.
         self.approvals.remove_deleted_project_overrides(id, &gone);
-        if let Some(error) = cleanup_error {
-            return Err(error);
-        }
-        Ok(true)
+        Ok(match cleanup_error {
+            Some(error) => DeleteProjectOutcome::DeletedWithCleanupError(error),
+            None => DeleteProjectOutcome::Deleted,
+        })
     }
 
     fn remove_member(

@@ -18,7 +18,7 @@ use chaos_core::{
     engine::CoreEvent,
     execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope},
     harness::{self, Catalog, HarnessModels, ModelInfo, ModelSource},
-    host::AliasRefusal,
+    host::{AliasRefusal, DeleteProjectOutcome},
     model_cache::{self, CachedModels, Freshness},
     types as ct,
 };
@@ -4398,7 +4398,9 @@ impl ChatStore {
     /// Confirms deletion of a project (STRM-952). Called from the confirm
     /// pane's "Delete project" action. Calls core.delete_project, cleans up
     /// recents, and if the deleted project was open, transitions to the
-    /// no-project state.
+    /// no-project state. A deletion that committed but failed post-commit
+    /// directory cleanup still reconciles the UI and surfaces the cleanup
+    /// error.
     pub fn confirm_delete_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
         let Some(attached) = self.core.as_ref() else {
             return;
@@ -4423,37 +4425,49 @@ impl ChatStore {
         cx.spawn(async move |this, cx| {
             let result = core.delete_project(project_id_owned).await;
             this.update(cx, |store, cx| {
-                match result {
-                    Ok(true) => {
-                        // Clean up recents.
-                        let mut rec = recents::load(&data);
-                        rec.remove(&project_id_owned_str);
-                        let _ = recents::save(&data, &rec);
-
-                        if was_open {
-                            // The deleted project was open: take the attached
-                            // link, clear its open project, and re-attach as
-                            // no-project so the catalog is shown.
-                            if let Some(mut attached) = store.core.take() {
-                                attached.link.open = None;
-                                attached.link.confirm = None;
-                                attached.link.human = None;
-                                attached.link.agents = Vec::new();
-                                attached.link.dormant = Vec::new();
-                                store.attach_core(attached.link, cx);
-                            }
-                        }
-                        store.refresh_chats(cx);
-                    }
-                    Ok(false) => {
+                let (deleted, cleanup_error) = match result {
+                    Ok(DeleteProjectOutcome::Deleted) => (true, None),
+                    Ok(DeleteProjectOutcome::DeletedWithCleanupError(err)) => (true, Some(err)),
+                    Ok(DeleteProjectOutcome::NotFound) => {
                         cx.emit(StoreEvent::ActionFailed {
                             title: Arc::from("Could not delete project"),
                             body: Arc::from("Project was not found."),
                         });
+                        (false, None)
                     }
                     Err(err) => {
                         cx.emit(StoreEvent::ActionFailed {
                             title: Arc::from("Could not delete project"),
+                            body: Arc::from(err),
+                        });
+                        (false, None)
+                    }
+                };
+                if deleted {
+                    // The catalog deletion committed (possibly with a
+                    // post-commit cleanup error): reconcile the UI even if
+                    // the data directory could not be removed.
+                    let mut rec = recents::load(&data);
+                    rec.remove(&project_id_owned_str);
+                    let _ = recents::save(&data, &rec);
+
+                    if was_open {
+                        // The deleted project was open: take the attached
+                        // link, clear its open project, and re-attach as
+                        // no-project so the catalog is shown.
+                        if let Some(mut attached) = store.core.take() {
+                            attached.link.open = None;
+                            attached.link.confirm = None;
+                            attached.link.human = None;
+                            attached.link.agents = Vec::new();
+                            attached.link.dormant = Vec::new();
+                            store.attach_core(attached.link, cx);
+                        }
+                    }
+                    store.refresh_chats(cx);
+                    if let Some(err) = cleanup_error {
+                        cx.emit(StoreEvent::ActionFailed {
+                            title: Arc::from("Project deleted, but its data was not cleaned up"),
                             body: Arc::from(err),
                         });
                     }
