@@ -615,10 +615,14 @@ cannot overwrite it.
   `delivery: "steer"`), so the next turn would wait behind the question with
   no timeout, and the old execution's `session.execution.*` event, which names
   only the session, would settle it.
-- **ACP v1/v2.** Permission requests whose tool kind is `Read`, `Search` or
-  `Think` are answered at once through `adapter::auto_allow` only when the tool
-  name is present and is not MCP-origin. Missing or empty names, MCP-origin
-  names, and every other permission-required request go to the approval broker,
+- **ACP v1/v2.** Permission requests whose tool kind is `Read` or `Search`
+  are answered at once through `adapter::auto_allow` only when the tool name
+  is present and is not MCP-origin **and** the operation classifies as safe
+  under the protected-path policy (STRM-922): at least one target path is
+  exposed (`toolCall.locations` or `rawInput`, including fields from an
+  earlier tool-call update the ask patches) and none is secret. Missing or
+  empty names, MCP-origin names, `Think`, unknown paths, secret-path reads,
+  and every other permission-required request go to the approval broker,
   which replies with the user's provider-honored option ID or
   fails closed (no broker, error, correlation mismatch or unresolved decision
   → `cancelled`, no execution claimed). CC-owned ids use a nanosecond timestamp
@@ -648,6 +652,25 @@ cannot overwrite it.
   (reject, cancel, retired session, broker error) the tool does not run and
   records `Denied`/`NotSent`/`Failed` in `approval_outcomes`; closing the
   session fails its pending tool approvals closed (`Disconnect`).
+- **Protected paths (STRM-922).** A short built-in list applies in every
+  execution mode, YOLO included: edits (and deletes/moves) to `.git/hooks`,
+  shell rc files, build scripts/config, CI config, `.chaos/` (except
+  `.chaos/worktrees/...` checkouts), `.env`, `~/.ssh` and credential files
+  need approval. Reads of secret entries (`.env*`, `~/.ssh`, credential
+  files and private keys) need approval too. Classification is by the
+  operation's target path in `protected_paths.rs`; the classifier has no mode
+  parameter. Command/fetch/unknown operations and operations whose harness
+  does not expose a target path fail closed to approval (`unknown_path`).
+  The list is visible through `Core::protected_paths` and the Settings pane;
+  users add entries through `Core::add_protected_path` or the Settings field,
+  stored per project in the `protected_paths` project setting. Custom entries
+  protect both edits and reads, apply to already-open sessions, and defaults
+  cannot be removed. Target-path exposure for STRM-920's capability matrix
+  (`PathExposure` in `execution_mode.rs`): ACP v1/v2 expose
+  `toolCall.locations` + `rawInput` (`protocol-exposed`); native OpenCode v2
+  exposes `action`/`resources` + correlated tool arguments
+  (`action-fields`, best effort); anything else is `unavailable` and fails
+  closed.
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,
@@ -675,8 +698,10 @@ not real-orchestrator evidence.
 | Native v2 interrupt/close/stream error (`opencode_v2.rs:375-477`) | `interrupt`, `close`, stream-open/chunk-read failure and stream close all call `broker.cancel_pending(Disconnect)` | Pending decisions settle as disconnect, no late reply | `NotSent` for the cancelled request; a replay is rejected by the broker | Unit coverage in `opencode_v2.rs` / `host.rs`, plus `tests/approval_real_orchestrator.rs` stream-close disconnect fail-closed through the real orchestrator. Replay after restart is rejected at real-orchestrator level; broader session recovery remains open; reply-delivery callback failure is covered separately at real-orchestrator level. |
 | Broker replay guard (`host.rs:302-333`) | `request_decision` rejects an ID already pending **or already resolved** (decided, cancelled, or recovered from `approval_outcomes`) | No reopened request, no second decision | Original outcome is preserved | `host.rs` unit tests plus `tests/approval_real_orchestrator.rs` (replay after resolution → one provider effect only). |
 | Native v2 bypass/no-ask/no-prompt (no `permission.asked` emitted) | None — CC cannot observe a prompt that never fires; `answer_permission` only sees emitted frames | Unsupported/unverified; CC cannot mediate or prove fail-safe behavior | n/a | Classified unsupported/unverified by evidence limit, not by assumption. `tests/opencode_v2_approval.rs` covers no-permission.asked unmediated path; no real-flow bypass evidence. Do not claim protection. |
-| ACP v1 `Read`/`Search`/`Think` (`acp.rs:689-694`) | `v1_is_read`: `tool_call.fields.kind` matches one of the three kinds; **MCP origin not checked** | Provider-native auto-allow via `select_allow_v1` → `adapter::auto_allow` | No CC approval request or outcome | `tests/scenarios.rs` (read auto-allow, no prompt). |
-| ACP v2 `Read`/`Search`/`Think` (`acp_v2.rs:131-140`) | `v2_is_read`: subject is `ToolCall` with `kind` in the three kinds; **MCP origin not checked** | Provider-native auto-allow via `select_allow_v2` | No CC approval request or outcome | `tests/v2.rs` (read auto-allow, no prompt). |
+| ACP v1 `Read`/`Search` (`acp.rs`) | `v1_is_read`: kind `Read`/`Search`, non-MCP name/provenance, and `protected_paths::classify` allows exposed target path(s) (known and not secret). `Think`, missing paths, secret paths fail through to the broker. | Provider-native auto-allow via `select_allow_v1` → `adapter::auto_allow` only for safe known paths; otherwise CC-mediated | No CC outcome on auto-allow; outcomes on the broker path | `tests/scenarios.rs` (safe-path read auto-allow, no prompt), `tests/protected_paths.rs` (secret read, unknown path, locations); STRM-922. |
+| ACP v2 `Read`/`Search` (`acp_v2.rs`) | `v2_is_read`: subject `ToolCall` kind `Read`/`Search`, non-MCP name/provenance, and `protected_paths::classify` allows exposed target path(s). `Think`, missing paths, secret paths fail through to the broker. | Provider-native auto-allow via `select_allow_v2` only for safe known paths; otherwise CC-mediated | No CC outcome on auto-allow; outcomes on the broker path | `tests/v2.rs` (safe-path read auto-allow, no prompt), `tests/protected_paths.rs` (secret read, unknown path); STRM-922. |
+| Protected paths (`protected_paths.rs`, STRM-922) | Built-in list + project custom entries; edits/deletes/moves need approval in every mode (classifier has no mode input); secret reads need approval; `Command`/`Fetch`/`Unknown` and unknown target paths fail closed to approval; `.chaos/` excludes `.chaos/worktrees/...` checkouts. | CC-mediated by path classification; adapters attach `path_policy` classification to approval request `context` | Existing approval outcomes; classification in request context | Unit tests in `protected_paths.rs` (every built-in category, every `ExecutionMode` incl. YOLO, unknown fail closed, custom validation/visibility, traversal normalization); `tests/protected_paths.rs` (ACP v1/v2 secret read, unknown path, protected edit, custom entry live on open session, visible list); `tests/opencode_v2_approval.rs` (OpenCode action/resources/argument path classification). |
+| Target-path exposure (STRM-922 matrix) | ACP v1/v2: `toolCall.locations` + `rawInput` + earlier tracked tool-call updates (`PathExposure::ProtocolExposed`). Native OpenCode v2: `action`/`resources` + correlated tool arguments keyed by `source.id` (`PathExposure::ActionFields`, best effort). Anything else `Unavailable`. | Adapter classifies; unknown fails closed to approval | Classification attached to approval request context | `execution_mode.rs` (`path_exposure_for_harness` test); adapter unit/integration tests above. Live per-action shapes for OpenCode v2 are not verified live. |
 | ACP v1/v2 all other kinds (`acp.rs:862-875`, `acp_v2.rs:308-321`) | Fallthrough from the kind check | CC-mediated with `ProviderOptions` (option IDs and kind — allow/reject — passed through); no broker → `Cancelled` | `Allowed` for allow options, `Denied` for reject options, `Sent` for unknown option kinds, `NotSent`/`Failed` for unresolved/error; option kind stored on `ProviderOption.kind` | `tests/scenarios.rs` / `tests/v2.rs` show the request is surfaced, not answered. `tests/approval_real_orchestrator.rs` covers allow, deny, replay-after-resolution, cancel and interrupt fail-closed through the real Core/engine/host with the fake agent; native-v2 and loss/disconnect/restart paths still open. |
 | ACP v1/v2 Chaos chat-tool permission asks (`acp.rs`, `acp_v2.rs`) | `is_chat_tool_name`: tool name starts with `mcp__chaos-control__` (non-empty suffix); tool kind is Other/Read/Search/Think or unspecified (not Edit/Execute/Delete/Move); option `allow_server_session` must be offered | Auto-selected with the provider's `allow_server_session` option, regardless of execution mode; no option or exec/edit kind → broker rules | No CC approval request or outcome | `tests/scenarios.rs` and `tests/v2.rs` (`permission_chat_tool_is_auto_allowed_with_server_session`); other MCP servers and edit/execute kinds still ask. STRM-944. |
 | Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |

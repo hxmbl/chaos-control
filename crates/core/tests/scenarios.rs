@@ -671,7 +671,7 @@ async fn permission_read_is_auto_allowed_without_prompt() {
         .agent(
             "bot",
             script(json!({"turns": [{"steps": [
-                {"permission_kind": {"title": "List files", "kind": "read", "name": "Read"}},
+                {"permission_kind": {"title": "List files", "kind": "read", "name": "Read", "raw_input": {"path": "src/main.rs"}}},
                 {"text": "Listed files."}
             ]}]})),
         )

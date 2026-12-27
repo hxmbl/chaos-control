@@ -154,6 +154,7 @@ async fn injected_mcp_tool_reaches_the_model() {
                 let _ = tx.send(event);
             }),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");

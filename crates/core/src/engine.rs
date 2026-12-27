@@ -20,6 +20,7 @@ use crate::{
     },
     notify,
     policy::{self, Damp, Policy, PolicyState},
+    protected_paths::{self, ProtectedPaths, ProtectedPathsError},
     reaction::{self, PingAnswers, PingAnswersError},
     store::{self, NewMessage, Store},
     types::*,
@@ -222,6 +223,7 @@ impl std::fmt::Display for PostError {
 #[derive(Debug)]
 pub enum SettingError {
     Invalid(PingAnswersError),
+    InvalidProtectedPaths(ProtectedPathsError),
     UnknownProject,
     /// Only roster model members have their own list in the app; an
     /// `agents.json` agent sets it in that file.
@@ -235,6 +237,7 @@ impl std::fmt::Display for SettingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SettingError::Invalid(e) => e.fmt(f),
+            SettingError::InvalidProtectedPaths(e) => e.fmt(f),
             SettingError::UnknownProject => f.write_str("no such project"),
             SettingError::NotModelMember => f.write_str(
                 "not a roster model member (an agents.json agent sets ping_answer_reactions there)",
@@ -250,6 +253,12 @@ impl std::error::Error for SettingError {}
 impl From<PingAnswersError> for SettingError {
     fn from(e: PingAnswersError) -> Self {
         SettingError::Invalid(e)
+    }
+}
+
+impl From<ProtectedPathsError> for SettingError {
+    fn from(e: ProtectedPathsError) -> Self {
+        SettingError::InvalidProtectedPaths(e)
     }
 }
 
@@ -2508,6 +2517,46 @@ impl Engine {
         self.store.set_project_setting(
             project,
             reaction::PING_ANSWERS_KEY,
+            value.as_deref(),
+            now,
+        )?;
+        Ok(parsed.unwrap_or_default())
+    }
+
+    /// The project's built-in + user-added protected path entries (STRM-922).
+    pub fn project_protected_paths(
+        &self,
+        project: &ProjectId,
+    ) -> Result<ProtectedPaths, rusqlite::Error> {
+        let Some(raw) = self
+            .store
+            .project_setting(project, protected_paths::SETTING_KEY)?
+        else {
+            return Ok(ProtectedPaths::default());
+        };
+        let entries = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
+        Ok(ProtectedPaths::parse_custom(&entries).unwrap_or_default())
+    }
+
+    /// Validates and stores the project's user-added protected path entries
+    /// (`None` clears the custom list; built-ins always remain). Junk is
+    /// rejected whole, naming every bad entry; nothing is written then.
+    pub fn set_project_protected_paths<S: AsRef<str>>(
+        &mut self,
+        now: Millis,
+        project: &ProjectId,
+        entries: Option<&[S]>,
+    ) -> Result<ProtectedPaths, SettingError> {
+        let parsed = entries.map(ProtectedPaths::parse_custom).transpose()?;
+        let value = parsed
+            .as_ref()
+            .map(|p| serde_json::to_string(p.custom()).expect("strings serialise"));
+        if self.store.project(project)?.is_none() {
+            return Err(SettingError::UnknownProject);
+        }
+        self.store.set_project_setting(
+            project,
+            protected_paths::SETTING_KEY,
             value.as_deref(),
             now,
         )?;

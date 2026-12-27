@@ -107,6 +107,9 @@ pub enum Step {
         name: Option<String>,
         #[serde(default)]
         raw_input: Option<Value>,
+        /// File locations attached to the ask (ACP `toolCall.locations`).
+        #[serde(default)]
+        locations: Option<Vec<String>>,
         /// Also offer Devin's `allow_server_session` option ("allow calling
         /// all tools on this MCP server this session").
         #[serde(default)]
@@ -584,19 +587,27 @@ impl FakeAgent {
                         .push(result);
                 }
                 Step::Permission(_) | Step::PermissionKind { .. } => {
-                    let (title, kind, name, raw_input, server_session) = match step {
+                    let (title, kind, name, raw_input, locations, server_session) = match step {
                         Step::PermissionKind {
                             title,
                             kind,
                             name,
                             raw_input,
+                            locations,
                             server_session,
-                        } => (title, Some(kind), name, raw_input, server_session),
-                        Step::Permission(title) => (title, None, None, None, false),
+                        } => (
+                            title,
+                            Some(kind),
+                            name,
+                            raw_input,
+                            locations,
+                            server_session,
+                        ),
+                        Step::Permission(title) => (title, None, None, None, None, false),
                         _ => unreachable!(),
                     };
                     let outcome = wire
-                        .permission(n, title, kind, name, raw_input, server_session)
+                        .permission(n, title, kind, name, raw_input, locations, server_session)
                         .await;
                     self.observed
                         .lock()
@@ -792,6 +803,7 @@ impl Wire {
     }
 
     /// Asks for permission; returns the client's answer (or the error) as JSON.
+    #[allow(clippy::too_many_arguments)]
     async fn permission(
         &mut self,
         n: usize,
@@ -799,6 +811,7 @@ impl Wire {
         kind: Option<String>,
         name: Option<String>,
         raw_input: Option<Value>,
+        locations: Option<Vec<String>>,
         server_session: bool,
     ) -> Value {
         match self {
@@ -806,6 +819,14 @@ impl Wire {
                 let mut fields = v1::ToolCallUpdateFields::new().title(title);
                 if let Some(raw) = raw_input {
                     fields = fields.raw_input(raw);
+                }
+                if let Some(locations) = locations {
+                    fields = fields.locations(Some(
+                        locations
+                            .into_iter()
+                            .map(|p| v1::ToolCallLocation::new(std::path::PathBuf::from(p)))
+                            .collect(),
+                    ));
                 }
                 if let Some(k) = kind.and_then(|k| serde_json::from_value(Value::String(k)).ok()) {
                     fields = fields.kind(Some(k));
@@ -860,10 +881,19 @@ impl Wire {
                     ));
                 }
                 let mut req = v2::RequestPermissionRequest::new(session.clone(), title, options);
-                let has_subject = kind.is_some() || name.is_some() || raw_input.is_some();
+                let has_subject =
+                    kind.is_some() || name.is_some() || raw_input.is_some() || locations.is_some();
                 let mut tool_call = v2::ToolCallUpdate::new(format!("perm-{n}"));
                 if let Some(raw) = raw_input {
                     tool_call = tool_call.raw_input(raw);
+                }
+                if let Some(locations) = locations {
+                    tool_call = tool_call.locations(
+                        locations
+                            .into_iter()
+                            .map(v2::ToolCallLocation::new)
+                            .collect::<Vec<_>>(),
+                    );
                 }
                 if let Some(name) = name {
                     tool_call = tool_call.name(name);

@@ -35,11 +35,13 @@
 //! # Permissions
 //!
 //! Approval-required requests are mediated: a `session/request_permission`
-//! for a read/search/think tool is answered at once with the agent's own allow
-//! option ([`auto_allow`]): no prompt, no queue, no log. Every other
-//! permission-required request is surfaced through the approval broker — the
-//! user decides before the agent runs; when no user is available it is
-//! cancelled. Agents otherwise run under their own native settings.
+//! for a non-MCP `Read`/`Search` whose exposed target path is safe under the
+//! protected-path policy (STRM-922) is answered at once with the agent's own
+//! allow option ([`auto_allow`]): no prompt, no queue, no log. Secret-path
+//! reads, unknown paths, `Think` and every other permission-required request
+//! are surfaced through the approval broker — the user decides before the
+//! agent runs; when no user is available it is cancelled. Agents otherwise
+//! run under their own native settings.
 
 use std::{
     path::PathBuf,
@@ -49,7 +51,7 @@ use std::{
 
 use agent_client_protocol::{
     self as acp, Agent, Client, ConnectTo, ConnectionTo, DynConnectTo,
-    schema::{ProtocolVersion, v1},
+    schema::{ProtocolVersion, v1, v2},
 };
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
@@ -61,6 +63,9 @@ use crate::approval::{
     ProviderOption, next_request_id,
 };
 use crate::harness::ModelInfo;
+use crate::protected_paths::{
+    self, PathClassification, PathMatchContext, ProtectedPathsHandle, operation_from_acp_kind,
+};
 use crate::types::{BatchId, ChannelId, MemberId};
 
 /// How to reach the agent process.
@@ -503,9 +508,117 @@ pub(crate) struct Tracker {
     pub messages: Vec<(String, String)>,
     /// v2: tool call ids seen this turn (a repeat is an upsert, not a new call).
     pub calls: std::collections::HashSet<String>,
+    /// Tool call fields seen this turn, keyed by tool call id, so a
+    /// permission ask that is a patch can still resolve the target path.
+    pub tool_calls: std::collections::HashMap<String, TrackedToolCall>,
+}
+
+/// Protocol-neutral tool-call details used to classify a permission request's
+/// target path (STRM-922). Paths come from `locations`/`raw_input` when the
+/// harness sends them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TrackedToolCall {
+    pub name: Option<String>,
+    /// Canonical lower-case ACP tool kind (`read`, `edit`, ...).
+    pub kind: Option<String>,
+    pub locations: Vec<std::path::PathBuf>,
+    pub raw_input: Option<serde_json::Value>,
+}
+
+impl TrackedToolCall {
+    pub fn merge(
+        &mut self,
+        name: Option<String>,
+        kind: Option<String>,
+        locations: Option<Vec<std::path::PathBuf>>,
+        raw_input: Option<serde_json::Value>,
+        clear_raw_input: bool,
+    ) {
+        if let Some(name) = name {
+            self.name = Some(name);
+        }
+        if let Some(kind) = kind {
+            self.kind = Some(kind);
+        }
+        if let Some(locations) = locations {
+            self.locations = locations;
+        }
+        if clear_raw_input {
+            self.raw_input = None;
+        } else if let Some(raw) = raw_input {
+            self.raw_input = Some(raw);
+        }
+    }
+}
+
+pub(crate) fn v1_tool_kind_name(kind: v1::ToolKind) -> &'static str {
+    match kind {
+        v1::ToolKind::Read => "read",
+        v1::ToolKind::Edit => "edit",
+        v1::ToolKind::Delete => "delete",
+        v1::ToolKind::Move => "move",
+        v1::ToolKind::Search => "search",
+        v1::ToolKind::Execute => "execute",
+        v1::ToolKind::Think => "think",
+        v1::ToolKind::Fetch => "fetch",
+        v1::ToolKind::SwitchMode => "switch_mode",
+        _ => "other",
+    }
+}
+
+pub(crate) fn v2_tool_kind_name(kind: &v2::ToolKind) -> String {
+    match kind {
+        v2::ToolKind::Read => "read".into(),
+        v2::ToolKind::Edit => "edit".into(),
+        v2::ToolKind::Delete => "delete".into(),
+        v2::ToolKind::Move => "move".into(),
+        v2::ToolKind::Search => "search".into(),
+        v2::ToolKind::Execute => "execute".into(),
+        v2::ToolKind::Think => "think".into(),
+        v2::ToolKind::Fetch => "fetch".into(),
+        v2::ToolKind::SwitchMode => "switch_mode".into(),
+        v2::ToolKind::Other => "other".into(),
+        other => format!("{other:?}").to_ascii_lowercase(),
+    }
 }
 
 impl Tracker {
+    pub fn observe_v1_tool_call(&mut self, call: &v1::ToolCall) {
+        let entry = self
+            .tool_calls
+            .entry(call.tool_call_id.0.to_string())
+            .or_default();
+        entry.merge(
+            call.name.clone(),
+            Some(v1_tool_kind_name(call.kind).to_string()),
+            Some(call.locations.iter().map(|l| l.path.clone()).collect()),
+            call.raw_input.clone(),
+            false,
+        );
+    }
+
+    pub fn observe_v1_tool_call_update(&mut self, update: &v1::ToolCallUpdate) {
+        let entry = self
+            .tool_calls
+            .entry(update.tool_call_id.0.to_string())
+            .or_default();
+        entry.merge(
+            update.fields.name.clone(),
+            update.fields.kind.map(|k| v1_tool_kind_name(k).to_string()),
+            update
+                .fields
+                .locations
+                .as_ref()
+                .map(|locs| locs.iter().map(|l| l.path.clone()).collect()),
+            update.fields.raw_input.clone(),
+            false,
+        );
+    }
+
+    pub fn tracked_call(&self, id: &v1::ToolCallId) -> Option<TrackedToolCall> {
+        self.tool_calls.get(id.0.as_ref()).cloned()
+    }
+
     /// Marks the in-flight turn accepted; returns the event to emit, once.
     pub fn accept(&mut self) -> Option<AgentEvent> {
         match self.turn {
@@ -757,12 +870,71 @@ fn v1_chat_tool_allow(req: &v1::RequestPermissionRequest) -> Option<v1::RequestP
         })
 }
 
-fn v1_is_read(req: &v1::RequestPermissionRequest) -> bool {
-    let is_read_kind = matches!(
-        req.tool_call.fields.kind,
-        Some(v1::ToolKind::Read | v1::ToolKind::Search | v1::ToolKind::Think)
-    );
-    is_read_kind && !v1_is_mcp_origin(req)
+/// The operation kind for a v1 permission ask, preferring the ask's own
+/// fields and falling back to the earlier tool-call update this ask patches.
+fn v1_operation(
+    req: &v1::RequestPermissionRequest,
+    tracked: Option<&TrackedToolCall>,
+) -> crate::execution_mode::OperationKind {
+    let kind = req
+        .tool_call
+        .fields
+        .kind
+        .map(|k| v1_tool_kind_name(k).to_string())
+        .or_else(|| tracked.and_then(|t| t.kind.clone()));
+    operation_from_acp_kind(kind.as_deref())
+}
+
+/// Target paths exposed by the ask (and any tracked tool-call fields it
+/// patches). Empty means the harness did not expose a path.
+fn v1_target_paths(
+    req: &v1::RequestPermissionRequest,
+    tracked: Option<&TrackedToolCall>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(tracked) = tracked {
+        paths.extend(tracked.locations.iter().cloned());
+        if let Some(raw) = &tracked.raw_input {
+            paths.extend(protected_paths::paths_from_raw_input(raw));
+        }
+    }
+    if let Some(locations) = &req.tool_call.fields.locations {
+        paths.extend(locations.iter().map(|l| l.path.clone()));
+    }
+    if let Some(raw) = &req.tool_call.fields.raw_input {
+        paths.extend(protected_paths::paths_from_raw_input(raw));
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
+    paths
+}
+
+fn v1_path_classification(
+    req: &v1::RequestPermissionRequest,
+    policy: &ProtectedPathsHandle,
+    ctx: &PathMatchContext,
+    tracked: Option<&TrackedToolCall>,
+) -> PathClassification {
+    let operation = v1_operation(req, tracked);
+    let paths = v1_target_paths(req, tracked);
+    policy.classify(operation, &paths, ctx)
+}
+
+/// Whether a v1 ask may take the read auto-allow fast path: a non-MCP
+/// Read/Search whose exposed target path is classified safe (not secret and
+/// not unknown). Everything else goes to the approval broker.
+fn v1_is_read(
+    req: &v1::RequestPermissionRequest,
+    policy: &ProtectedPathsHandle,
+    ctx: &PathMatchContext,
+    tracked: Option<&TrackedToolCall>,
+) -> bool {
+    let operation = v1_operation(req, tracked);
+    matches!(
+        operation,
+        crate::execution_mode::OperationKind::Read | crate::execution_mode::OperationKind::Search
+    ) && !v1_is_mcp_origin(req)
+        && v1_path_classification(req, policy, ctx, tracked).is_allowed()
 }
 
 fn select_allow_v1(req: &v1::RequestPermissionRequest) -> v1::RequestPermissionResponse {
@@ -795,6 +967,7 @@ async fn v1_broker_answer(
     channel: ChannelId,
     turn: Option<BatchId>,
     broker: Arc<dyn ApprovalBroker>,
+    classification: &PathClassification,
 ) -> v1::RequestPermissionResponse {
     let now = v1_now_ms();
     let cc_request_id = next_request_id("acp-v1", req.session_id.0.as_ref());
@@ -832,7 +1005,7 @@ async fn v1_broker_answer(
                 .collect(),
         },
         requested_at: now,
-        context: None,
+        context: Some(serde_json::json!({ "path_policy": classification })),
     };
     let decision = match broker.request_decision(request).await {
         Ok(decision) => decision,
@@ -936,21 +1109,27 @@ async fn v1_broker_answer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer_v1(
     req: &v1::RequestPermissionRequest,
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
+    policy: &ProtectedPathsHandle,
+    cwd: &std::path::Path,
+    tracked: Option<&TrackedToolCall>,
 ) -> v1::RequestPermissionResponse {
     if let Some(allow) = v1_chat_tool_allow(req) {
         return allow;
     }
-    if v1_is_read(req) {
+    let ctx = PathMatchContext::from_env(cwd);
+    let classification = v1_path_classification(req, policy, &ctx, tracked);
+    if v1_is_read(req, policy, &ctx, tracked) {
         return select_allow_v1(req);
     }
     match approval_broker {
-        Some(broker) => v1_broker_answer(req, agent, channel, turn, broker).await,
+        Some(broker) => v1_broker_answer(req, agent, channel, turn, broker, &classification).await,
         None => v1_cancelled(),
     }
 }
@@ -1015,6 +1194,8 @@ async fn run_v1(
     let ev_perm = events.clone();
     let ev_main = events.clone();
     let t_main = tracker.clone();
+    let session_cwd = req.cwd.clone();
+    let protected_paths = req.protected_paths.clone();
 
     let result = Client
         .builder()
@@ -1034,6 +1215,7 @@ async fn run_v1(
                             }
                         }
                         v1::SessionUpdate::ToolCall(call) if t.turn.is_some() => {
+                            t.observe_v1_tool_call(call);
                             t.text.clear();
                             if let Some(turn) = t.turn {
                                 use crate::adapter::ToolActivity;
@@ -1050,6 +1232,9 @@ async fn run_v1(
                                 label: Arc::from(call.title.as_str()),
                             });
                         }
+                        v1::SessionUpdate::ToolCallUpdate(update) if t.turn.is_some() => {
+                            t.observe_v1_tool_call_update(update);
+                        }
                         _ => {}
                     }
                 }
@@ -1063,16 +1248,30 @@ async fn run_v1(
         .on_receive_request(
             {
                 let approval_broker = approval_broker.clone();
+                let session_cwd = session_cwd.clone();
+                let protected_paths = protected_paths.clone();
                 async move |r: v1::RequestPermissionRequest, responder, _cx| {
-                    let (turn, accepted) = {
+                    let (turn, accepted, tracked) = {
                         let mut tracker = t_perm.lock().expect("lock");
-                        (tracker.turn, tracker.accept())
+                        let tracked = tracker.tracked_call(&r.tool_call.tool_call_id);
+                        (tracker.turn, tracker.accept(), tracked)
                     };
                     if let Some(e) = accepted {
                         ev_perm.emit(e);
                     }
-                    responder
-                        .respond(answer_v1(&r, agent, channel, turn, approval_broker.clone()).await)
+                    responder.respond(
+                        answer_v1(
+                            &r,
+                            agent,
+                            channel,
+                            turn,
+                            approval_broker.clone(),
+                            &protected_paths,
+                            &session_cwd,
+                            tracked.as_ref(),
+                        )
+                        .await,
+                    )
                 }
             },
             acp::on_receive_request!(),
@@ -1304,25 +1503,91 @@ mod tests {
         )
     }
 
+    fn v1_ctx() -> PathMatchContext {
+        PathMatchContext::new("/work", Some(std::path::PathBuf::from("/home/me")))
+    }
+
+    fn v1_req_with_path(
+        name: Option<&str>,
+        kind: Option<v1::ToolKind>,
+        path: &str,
+    ) -> v1::RequestPermissionRequest {
+        let mut req = v1_req(name, kind);
+        req.tool_call.fields.raw_input = Some(serde_json::json!({"path": path}));
+        req
+    }
+
     #[test]
-    fn v1_read_kind_builtin_name_is_auto_allowed() {
+    fn v1_read_kind_builtin_name_with_safe_path_is_auto_allowed() {
+        let req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), "src/main.rs");
+        let policy = ProtectedPathsHandle::default();
+        assert!(v1_is_read(&req, &policy, &v1_ctx(), None));
+    }
+
+    #[test]
+    fn v1_read_without_exposed_path_fails_closed() {
         let req = v1_req(Some("Read"), Some(v1::ToolKind::Read));
-        assert!(v1_is_read(&req));
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), None));
+    }
+
+    #[test]
+    fn v1_secret_read_fails_closed_to_approval() {
+        let req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), ".env");
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), None));
     }
 
     #[test]
     fn v1_mcp_tool_claiming_read_is_not_auto_allowed() {
-        let req = v1_req(
+        let req = v1_req_with_path(
             Some("mcp__chaos-control__chat_read"),
             Some(v1::ToolKind::Read),
+            "src/main.rs",
         );
-        assert!(!v1_is_read(&req));
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), None));
     }
 
     #[test]
     fn v1_read_kind_without_name_fails_closed() {
-        let req = v1_req(None, Some(v1::ToolKind::Read));
-        assert!(!v1_is_read(&req));
+        let req = v1_req_with_path(None, Some(v1::ToolKind::Read), "src/main.rs");
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), None));
+    }
+
+    #[test]
+    fn v1_tracked_tool_call_supplies_path_for_a_patch_ask() {
+        let req = v1_req(Some("Read"), Some(v1::ToolKind::Read));
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: vec![std::path::PathBuf::from("/work/.env")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v1_protected_edit_classification_is_attached_reason() {
+        let req = v1_req_with_path(
+            Some("Edit"),
+            Some(v1::ToolKind::Edit),
+            ".git/hooks/pre-commit",
+        );
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), None);
+        assert!(classification.needs_approval());
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::ProtectedPath)
+        );
     }
 
     fn with_server_session(mut req: v1::RequestPermissionRequest) -> v1::RequestPermissionRequest {

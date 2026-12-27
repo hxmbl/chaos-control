@@ -140,6 +140,7 @@ async fn v2_permission_uses_correlated_arguments_and_fails_closed_when_unresolve
                 },
                 events: EventSink::new(|_| {}),
                 approval_broker: Some(broker),
+                protected_paths: Default::default(),
             })
             .await
             .expect("open session");
@@ -158,6 +159,12 @@ async fn v2_permission_uses_correlated_arguments_and_fails_closed_when_unresolve
             Some(serde_json::json!({"command":"echo SAFE"}))
         );
         assert_eq!(request.context.as_ref().unwrap()["id"], "tool-1");
+        let policy = &request.context.as_ref().unwrap()["path_policy"];
+        assert_eq!(policy["decision"], Value::String("approval".into()));
+        assert_eq!(
+            policy["reason"],
+            Value::String("unclassified_operation".into())
+        );
 
         let decision = match choice {
             Some(choice) => ApprovalDecisionKind::Selected {
@@ -194,31 +201,62 @@ async fn v2_permission_uses_correlated_arguments_and_fails_closed_when_unresolve
 
 #[tokio::test]
 async fn v2_permission_mediates_non_shell_actions_when_asked() {
-    for (action, resources, arguments) in [
+    for (action, resources, arguments, expected_decision, expected_reason) in [
         (
             "read",
             serde_json::json!(["/tmp/a.txt"]),
             serde_json::json!({"path":"/tmp/a.txt"}),
+            "allow",
+            None,
         ),
         (
             "edit",
             serde_json::json!(["/tmp/a.txt"]),
             serde_json::json!({"path":"/tmp/a.txt","old":"a","new":"b"}),
+            "allow",
+            None,
         ),
         (
             "write",
             serde_json::json!(["/tmp/a.txt"]),
             serde_json::json!({"path":"/tmp/a.txt","content":"hi"}),
+            "allow",
+            None,
         ),
         (
             "delete",
             serde_json::json!(["/tmp/a.txt"]),
             serde_json::json!({"path":"/tmp/a.txt"}),
+            "allow",
+            None,
+        ),
+        (
+            "read",
+            serde_json::json!([".env"]),
+            serde_json::json!({"path":".env"}),
+            "approval",
+            Some("secret_path"),
+        ),
+        (
+            "edit",
+            serde_json::json!([".github/workflows/ci.yml"]),
+            serde_json::json!({"path":".github/workflows/ci.yml"}),
+            "approval",
+            Some("protected_path"),
+        ),
+        (
+            "read",
+            serde_json::json!([]),
+            serde_json::json!({}),
+            "approval",
+            Some("unknown_path"),
         ),
         (
             "mcp",
             serde_json::json!(["server.tool"]),
             serde_json::json!({"server":"server","tool":"tool"}),
+            "approval",
+            Some("unclassified_operation"),
         ),
     ] {
         let (request_tx, mut request_rx) = mpsc::unbounded_channel();
@@ -304,6 +342,7 @@ async fn v2_permission_mediates_non_shell_actions_when_asked() {
                 },
                 events: EventSink::new(|_| {}),
                 approval_broker: Some(broker),
+                protected_paths: Default::default(),
             })
             .await
             .expect("open session");
@@ -314,6 +353,15 @@ async fn v2_permission_mediates_non_shell_actions_when_asked() {
             .expect("request channel open");
         assert_eq!(request.operation.action.as_ref(), action);
         assert_eq!(request.operation.arguments, Some(arguments.clone()));
+        let policy = &request.context.as_ref().unwrap()["path_policy"];
+        assert_eq!(policy["decision"], Value::String(expected_decision.into()));
+        match expected_reason {
+            Some(reason) => assert_eq!(policy["reason"], Value::String(reason.into())),
+            None => assert!(
+                policy.get("reason").is_none_or(Value::is_null),
+                "reason should be absent: {policy}"
+            ),
+        }
 
         choice_tx
             .send(ApprovalDecisionKind::Selected {
@@ -392,6 +440,7 @@ async fn v2_permission_reply_failure_records_failed() {
             },
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -478,6 +527,7 @@ async fn v2_no_broker_emits_warning_and_does_not_reply() {
             },
             events: EventSink::new(move |e| events_sink.lock().unwrap().push(e)),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -563,6 +613,7 @@ async fn v2_permission_lost_resolution_records_not_sent() {
             },
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -659,6 +710,7 @@ async fn v2_permission_timeout_resolution_records_not_sent() {
             },
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -801,6 +853,7 @@ async fn v2_no_mode_setting_requests_sent() {
             },
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -901,6 +954,7 @@ async fn v2_permission_not_auto_answered_without_user_decision() {
             },
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -994,6 +1048,7 @@ async fn v2_question_permission_is_denied_without_asking_the_user() {
                 let _ = event_tx.send(event);
             }),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -1092,6 +1147,7 @@ async fn v2_question_form_is_dismissed_so_the_turn_can_continue() {
                 let _ = event_tx.send(event);
             }),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -1260,6 +1316,7 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
                 let _ = event_tx.send(event);
             }),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -1398,6 +1455,7 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
                 let _ = event_tx.send(event);
             }),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -1561,6 +1619,7 @@ async fn v2_retired_session_cancels_approvals_before_the_interrupt() {
                 let _ = event_tx.send(event);
             }),
             approval_broker: Some(Arc::new(OrderBroker { log: log.clone() })),
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");
@@ -1665,6 +1724,7 @@ async fn v2_retired_session_refuses_new_prompts() {
                 let _ = event_tx.send(event);
             }),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await
         .expect("open session");

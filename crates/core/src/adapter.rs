@@ -181,6 +181,9 @@ pub struct OpenSession {
     pub chat_tools: ChatToolsEndpoint,
     pub events: EventSink,
     pub approval_broker: Option<Arc<dyn crate::approval::ApprovalBroker>>,
+    /// Built-in + user-added protected paths for this project (STRM-922).
+    /// Shared with the host so user additions apply to open sessions.
+    pub protected_paths: crate::protected_paths::ProtectedPathsHandle,
 }
 
 /// The kinds of option an agent offers on a permission request, across
@@ -192,10 +195,11 @@ pub enum OptionKind {
     Other,
 }
 
-/// The option Chaos Control auto-answers for read/search/think permission
-/// requests (ACP and V2): the agent is answered at once with its own allow
-/// option. Allow-once wins over allow-always, which can write a lasting rule
-/// into the agent's settings; with no allow option, the first option.
+/// The option Chaos Control auto-answers for safe-path read/search permission
+/// requests (ACP and V2, STRM-922): the agent is answered at once with its
+/// own allow option. Allow-once wins over allow-always, which can write a
+/// lasting rule into the agent's settings; with no allow option, the first
+/// option.
 /// `None` only when none is offered. Approval-required non-read requests are
 /// never auto-allowed: on ACP they are surfaced to the user through the
 /// approval broker; on V2 they are CC-mediated.

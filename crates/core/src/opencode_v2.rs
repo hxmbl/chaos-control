@@ -63,7 +63,11 @@ use crate::{
         ApprovalOutcome, ApprovalOutcomeState, ApprovalProvider, ApprovalRequest,
         ApprovalResolution, ApprovalScope,
     },
+    execution_mode::OperationKind,
     harness::ModelInfo,
+    protected_paths::{
+        self, PathMatchContext, ProtectedPathsHandle, operation_from_opencode_action,
+    },
     types::{BatchId, ChannelId, MemberId},
 };
 
@@ -472,6 +476,8 @@ struct SessionInner {
     session_id: Arc<str>,
     agent: MemberId,
     channel: ChannelId,
+    cwd: PathBuf,
+    protected_paths: ProtectedPathsHandle,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
     mapper: std::sync::Mutex<EventMapper>,
     events: EventSink,
@@ -923,6 +929,48 @@ async fn answer_permission(
             .get(id.as_ref())
             .cloned()
     });
+    // Classify by the operation's target path (STRM-922). OpenCode's path
+    // exposure is best-effort: file actions carry paths in `resources` and/or
+    // correlated tool arguments. Anything missing is unknown -> approval.
+    let operation = operation_from_opencode_action(Some(action));
+    let mut target_paths = Vec::new();
+    if matches!(
+        operation,
+        OperationKind::Read
+            | OperationKind::Search
+            | OperationKind::Edit
+            | OperationKind::Delete
+            | OperationKind::Move
+    ) && let Some(resources) = data.get("resources").and_then(|r| r.as_array())
+    {
+        target_paths.extend(
+            resources
+                .iter()
+                .filter_map(|r| r.as_str())
+                .map(PathBuf::from),
+        );
+    }
+    if let Some(arguments) = &arguments {
+        target_paths.extend(protected_paths::paths_from_raw_input(arguments));
+    }
+    let mut seen = std::collections::HashSet::new();
+    target_paths.retain(|p| seen.insert(p.clone()));
+    let ctx = PathMatchContext::from_env(inner.cwd.clone());
+    let classification = inner
+        .protected_paths
+        .classify(operation, &target_paths, &ctx);
+    let context = match source.clone() {
+        Some(serde_json::Value::Object(mut map)) => {
+            if let Ok(value) = serde_json::to_value(&classification) {
+                map.insert("path_policy".into(), value);
+            }
+            Some(serde_json::Value::Object(map))
+        }
+        other => Some(serde_json::json!({
+            "source": other,
+            "path_policy": classification,
+        })),
+    };
     let turn = inner.mapper.lock().unwrap().turn;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -977,7 +1025,7 @@ async fn answer_permission(
             raw: Some(value.clone()),
         },
         requested_at: now,
-        context: source,
+        context,
     };
     // A retired session's approvals were failed closed; don't raise new ones
     // from frames it read before retiring (STRM-855).
@@ -1747,6 +1795,8 @@ async fn open_session(
         session_id: Arc::from(id.as_str()),
         agent: req.agent,
         channel: req.channel,
+        cwd: req.cwd.clone(),
+        protected_paths: req.protected_paths.clone(),
         approval_broker: req.approval_broker,
         mapper: std::sync::Mutex::new(mapper),
         events: req.events.clone(),
@@ -2241,6 +2291,7 @@ mod tests {
                     let _ = tx.send(event);
                 }),
                 approval_broker: None,
+                protected_paths: Default::default(),
             })
             .await
             .expect("open");
@@ -2445,6 +2496,7 @@ mod tests {
                 },
                 events: EventSink::new(|_| {}),
                 approval_broker,
+                protected_paths: Default::default(),
             })
             .await
             .expect("open")
@@ -2631,6 +2683,7 @@ mod tests {
                 },
                 events: EventSink::new(|_| {}),
                 approval_broker: Some(approval_broker),
+                protected_paths: Default::default(),
             })
             .await
             .expect("open");
@@ -2779,6 +2832,7 @@ mod tests {
                     },
                     events: EventSink::new(|_| {}),
                     approval_broker: None,
+                    protected_paths: Default::default(),
                 })
                 .await;
             assert!(result.is_err(), "startup should fail for {failure:?}");
