@@ -295,15 +295,15 @@ fn working_indicator_parts(
 ) -> Option<(String, &'static str)> {
     match agents {
         [] => None,
-        [(name, _)] => Some((format!("{name} is "), "…")),
-        [(a, _), (b, _)] => Some((format!("{a} and {b} are "), "…")),
+        [(name, _)] => Some((format!("{name} is "), "")),
+        [(a, _), (b, _)] => Some((format!("{a} and {b} are "), "")),
         [all @ .., last] => {
             let names = all
                 .iter()
                 .map(|(n, _)| n.as_ref())
                 .collect::<Vec<_>>()
                 .join(", ");
-            Some((format!("{names}, and {} are ", last.0), "…"))
+            Some((format!("{names}, and {} are ", last.0), ""))
         }
     }
 }
@@ -2439,15 +2439,15 @@ mod tests {
 
         let (p, s) = working_indicator_parts(&one).unwrap();
         assert_eq!(p, "Codex is ");
-        assert_eq!(s, "…");
+        assert_eq!(s, "");
 
         let (p, s) = working_indicator_parts(&two).unwrap();
         assert_eq!(p, "Codex and Claude are ");
-        assert_eq!(s, "…");
+        assert_eq!(s, "");
 
         let (p, s) = working_indicator_parts(&many).unwrap();
         assert_eq!(p, "Codex, Claude, and Gemini are ");
-        assert_eq!(s, "…");
+        assert_eq!(s, "");
 
         assert!(working_indicator_parts(&[]).is_none());
     }
