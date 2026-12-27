@@ -308,13 +308,20 @@ fn main() {
 /// "quit requested" and "application quitting" — before `cx.quit()`. Quitting
 /// then waits for session close and cleanup, bounded by the existing
 /// timeouts. Without a runtime it quits immediately, and repeated quit
-/// requests are ignored once one is in flight.
+/// requests are ignored once one is in flight — the ignore is logged, so
+/// a repeat request stays visible in the shutdown trace instead of
+/// reading as silence.
 fn quit_gracefully(
     store: &gpui::Entity<store::ChatStore>,
     quitting: &std::rc::Rc<std::cell::Cell<bool>>,
     cx: &mut App,
 ) {
     if quitting.replace(true) {
+        debug::log(
+            debug::Level::Info,
+            "shutdown",
+            "repeated quit request ignored; one is already in flight",
+        );
         return;
     }
     match store.read(cx).core_handle() {
