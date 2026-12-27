@@ -578,7 +578,10 @@ session fails only that session's pending approvals. Other agents' requests
 stay pending and answerable. Session retirement is sticky: `cancel_pending_for`
 atomically marks the scope (provider + session id) closed while draining its
 pending requests, and any later registration for that scope is rejected and
-recorded `NotSent` without surfacing an approval request (STRM-867).
+recorded `NotSent` without surfacing an approval request (STRM-867). The first
+recorded outcome for a request id is final (in the broker and in
+`approval_outcomes`): a later `Failed` from an adapter's error arm, or a replay,
+cannot overwrite it.
 
 - **Native OpenCode v2.** A `permission.asked` frame for our session becomes a
   CC-owned approval request with the provider's `reject|once|always` decision

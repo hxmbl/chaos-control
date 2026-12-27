@@ -360,7 +360,7 @@ struct PendingApproval {
     decision: oneshot::Sender<ApprovalDecision>,
 }
 
-struct RuntimeApprovalBroker {
+pub(crate) struct RuntimeApprovalBroker {
     events: mpsc::UnboundedSender<CoreEvent>,
     engine_tx: Option<mpsc::UnboundedSender<Cmd>>,
     clock: Arc<dyn Clock>,
@@ -374,11 +374,23 @@ struct RuntimeApprovalBroker {
     /// any that arrive after the scope closes are immediately fail-closed and
     /// recorded as `NotSent` so they cannot replay later.
     pending: std::sync::Mutex<PendingState>,
-    outcomes: std::sync::Mutex<HashMap<ApprovalId, crate::approval::ApprovalOutcome>>,
+    /// Outcome bookkeeping, protected by one lock so checking, claiming, and
+    /// recording an outcome are atomic. The first recorded outcome for an id
+    /// is final; later writes are ignored.
+    outcomes: std::sync::Mutex<OutcomeState>,
+}
+
+/// State protected by `RuntimeApprovalBroker::outcomes`.
+#[derive(Default)]
+struct OutcomeState {
+    outcomes: HashMap<ApprovalId, crate::approval::ApprovalOutcome>,
     /// Ids whose outcome write failed. They still block replay in this
     /// process, but are not published as recorded outcomes: a restart cannot
     /// recover them, so nothing should claim they were stored.
-    unpersisted: std::sync::Mutex<HashSet<ApprovalId>>,
+    unpersisted: HashSet<ApprovalId>,
+    /// Ids with an in-flight `record_outcome` persist. Claims the first writer
+    /// before it awaits the engine so a concurrent duplicate cannot race it.
+    recording: HashSet<ApprovalId>,
 }
 
 /// State protected by `RuntimeApprovalBroker::pending`.
@@ -392,6 +404,15 @@ struct PendingState {
 }
 
 impl RuntimeApprovalBroker {
+    #[cfg(test)]
+    pub(crate) fn in_memory_for_tests(
+        events: mpsc::UnboundedSender<CoreEvent>,
+        clock: Arc<dyn Clock>,
+        outcomes: HashMap<ApprovalId, crate::approval::ApprovalOutcome>,
+    ) -> Self {
+        Self::new(events, None, clock, outcomes)
+    }
+
     fn new(
         events: mpsc::UnboundedSender<CoreEvent>,
         engine_tx: Option<mpsc::UnboundedSender<Cmd>>,
@@ -406,8 +427,11 @@ impl RuntimeApprovalBroker {
                 requests: HashMap::new(),
                 closed_scopes: HashSet::new(),
             }),
-            outcomes: std::sync::Mutex::new(outcomes),
-            unpersisted: std::sync::Mutex::new(HashSet::new()),
+            outcomes: std::sync::Mutex::new(OutcomeState {
+                outcomes,
+                unpersisted: HashSet::new(),
+                recording: HashSet::new(),
+            }),
         }
     }
 
@@ -576,17 +600,16 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 // fail-closed cleanup, an outcome recovered from the store, or
                 // one whose store write failed — must never reopen as a new
                 // request.
-                let recorded = self
-                    .outcomes
-                    .lock()
-                    .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?
-                    .contains_key(&id);
-                let unpersisted = self
-                    .unpersisted
-                    .lock()
-                    .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?
-                    .contains(&id);
-                if recorded || unpersisted {
+                let recorded = {
+                    let outcomes = self
+                        .outcomes
+                        .lock()
+                        .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
+                    outcomes.outcomes.contains_key(&id)
+                        || outcomes.unpersisted.contains(&id)
+                        || outcomes.recording.contains(&id)
+                };
+                if recorded {
                     return Err(ApprovalBrokerError::new(format!(
                         "approval request {} is already resolved",
                         id.as_str()
@@ -668,6 +691,34 @@ impl ApprovalBroker for RuntimeApprovalBroker {
         outcome: crate::approval::ApprovalOutcome,
     ) -> futures::future::BoxFuture<'_, Result<(), ApprovalBrokerError>> {
         Box::pin(async move {
+            // First writer wins: an outcome already recorded (or claimed by a
+            // concurrent record_outcome) is final. Adapters' Err arms record
+            // `Failed` after the broker already recorded `NotSent` for a
+            // retired scope, and replays used to overwrite the original
+            // outcome; ignoring later writes keeps the state the authority
+            // observed.
+            {
+                let mut state = self
+                    .outcomes
+                    .lock()
+                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?;
+                if state.outcomes.contains_key(&outcome.cc_request_id)
+                    || state.unpersisted.contains(&outcome.cc_request_id)
+                    || !state.recording.insert(outcome.cc_request_id.clone())
+                {
+                    chaos_log::log_with(
+                        chaos_log::Level::Info,
+                        "chaos-core.approval",
+                        format_args!(
+                            "ignoring duplicate approval outcome state={:?}",
+                            outcome.state
+                        ),
+                        chaos_log::Context::new().request(outcome.cc_request_id.as_str()),
+                    );
+                    return Ok(());
+                }
+            }
+
             // Persist before publishing. Otherwise a failed write leaves this
             // process believing in an outcome that a restart forgets, and the
             // UI showing a decision that was never recorded.
@@ -702,21 +753,26 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 // The decision may already have reached the provider, so keep
                 // the id blocked for replay in this process. It is deliberately
                 // not added to `outcomes`: that map is the durable record.
-                self.unpersisted
+                let mut state = self
+                    .outcomes
                     .lock()
-                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?
-                    .insert(outcome.cc_request_id.clone());
+                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?;
+                state.recording.remove(&outcome.cc_request_id);
+                state.unpersisted.insert(outcome.cc_request_id.clone());
                 return Err(ApprovalBrokerError::new(error));
             }
 
-            self.unpersisted
-                .lock()
-                .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?
-                .remove(&outcome.cc_request_id);
-            self.outcomes
-                .lock()
-                .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?
-                .insert(outcome.cc_request_id.clone(), outcome.clone());
+            {
+                let mut state = self
+                    .outcomes
+                    .lock()
+                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?;
+                state.recording.remove(&outcome.cc_request_id);
+                state.unpersisted.remove(&outcome.cc_request_id);
+                state
+                    .outcomes
+                    .insert(outcome.cc_request_id.clone(), outcome.clone());
+            }
             chaos_log::log_with(
                 chaos_log::Level::Info,
                 "chaos-core.approval",
@@ -880,9 +936,113 @@ mod approval_tests {
             Some(CoreEvent::ApprovalOutcome(outcome.clone()))
         );
         assert_eq!(
-            broker.outcomes.lock().unwrap().get(&pending_id),
+            broker.outcomes.lock().unwrap().outcomes.get(&pending_id),
             Some(&outcome)
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_approval_broker_keeps_the_first_recorded_outcome() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::new(
+            events_tx,
+            None,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+        let id = ApprovalId::from("opencode-v2:s1:late");
+        let not_sent = ApprovalOutcome {
+            cc_request_id: id.clone(),
+            state: ApprovalOutcomeState::NotSent,
+            provider_reply: None,
+            execution_effect: None,
+            error: Some(Arc::from("session is retired")),
+            recorded_at: Some(2),
+        };
+        broker.record_outcome(not_sent.clone()).await.unwrap();
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(CoreEvent::ApprovalOutcome(ref outcome)) if outcome == &not_sent
+        ));
+
+        // An adapter's Err arm recording Failed for the same id must not
+        // overwrite the NotSent outcome the broker already recorded.
+        broker
+            .record_outcome(ApprovalOutcome {
+                cc_request_id: id.clone(),
+                state: ApprovalOutcomeState::Failed,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("approval broker failed")),
+                recorded_at: Some(3),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            broker.outcomes.lock().unwrap().outcomes.get(&id),
+            Some(&not_sent)
+        );
+        assert!(
+            events_rx.try_recv().is_err(),
+            "a duplicate outcome must not be published"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_outcome_records_keep_exactly_one_first_writer() {
+        for i in 0..16 {
+            let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+            let broker = Arc::new(RuntimeApprovalBroker::new(
+                events_tx,
+                None,
+                Arc::new(SystemClock),
+                HashMap::new(),
+            ));
+            let id = ApprovalId::from(format!("opencode-v2:s{i}:race"));
+            let first = Arc::new(ApprovalOutcome {
+                cc_request_id: id.clone(),
+                state: ApprovalOutcomeState::NotSent,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("retired")),
+                recorded_at: Some(2),
+            });
+            let second = Arc::new(ApprovalOutcome {
+                cc_request_id: id.clone(),
+                state: ApprovalOutcomeState::Failed,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("adapter err arm")),
+                recorded_at: Some(3),
+            });
+            let first_broker = broker.clone();
+            let second_broker = broker.clone();
+            let first_outcome = first.clone();
+            let second_outcome = second.clone();
+            let a =
+                tokio::spawn(
+                    async move { first_broker.record_outcome((*first_outcome).clone()).await },
+                );
+            let b = tokio::spawn(async move {
+                second_broker
+                    .record_outcome((*second_outcome).clone())
+                    .await
+            });
+            a.await.unwrap().unwrap();
+            b.await.unwrap().unwrap();
+
+            let mut published = Vec::new();
+            while let Ok(event) = events_rx.try_recv() {
+                if let CoreEvent::ApprovalOutcome(outcome) = event {
+                    published.push(outcome);
+                }
+            }
+            assert_eq!(published.len(), 1, "exactly one outcome may be published");
+            assert_eq!(
+                broker.outcomes.lock().unwrap().outcomes.get(&id),
+                Some(&published[0])
+            );
+        }
     }
 
     #[tokio::test]
@@ -1231,6 +1391,7 @@ mod approval_tests {
                 .outcomes
                 .lock()
                 .unwrap()
+                .outcomes
                 .get(&late_id)
                 .map(|outcome| outcome.state),
             Some(ApprovalOutcomeState::NotSent),
@@ -1379,6 +1540,7 @@ mod approval_tests {
                     .outcomes
                     .lock()
                     .unwrap()
+                    .outcomes
                     .get(&late_id)
                     .map(|outcome| outcome.state),
                 Some(ApprovalOutcomeState::NotSent)
@@ -1606,7 +1768,7 @@ impl Core {
         self.approvals
             .outcomes
             .lock()
-            .map(|outcomes| outcomes.get(id).cloned())
+            .map(|state| state.outcomes.get(id).cloned())
             .map_err(|_| "approval outcome lock poisoned".to_string())
     }
 
