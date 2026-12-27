@@ -1600,7 +1600,10 @@ impl RuntimeApprovalBroker {
     /// failed after the callback fired). Removes the channels from
     /// `closed_channels` so new approval requests can be registered again.
     /// Pending requests already cancelled by `retire_channels` are NOT
-    /// restored — the owning agents must re-issue them.
+    /// restored, and session-scoped rules expired by `retire_channels` are
+    /// NOT restored either — the owning agents must re-issue requests and
+    /// re-create grants. This is fail-closed: the project retains approval
+    /// service for new requests, but prior state is lost.
     fn restore_channels(&self, channels: &[ChannelId]) -> Result<(), ApprovalBrokerError> {
         if channels.is_empty() {
             return Ok(());
