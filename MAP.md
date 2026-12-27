@@ -78,6 +78,7 @@ Details: [ARCHITECTURE.md#storage-model](ARCHITECTURE.md#storage-model).
 | Harness presets and detection | `crates/core/src/harness.rs` | `HarnessPreset`, `detect`, `adapter_for`, `ModelInfo` |
 | ACP adapter | `crates/core/src/acp.rs` | `AcpAdapter`, `AcpTransport`, `SpawnTransport` |
 | ACP v2 adapter | `crates/core/src/acp_v2.rs` | ACP v2 session and approval handling |
+| Harness usage (STRM-1004) | `crates/core/src/usage.rs`, `crates/core/src/acp.rs`, `crates/core/src/store.rs` | `TokenUsage`, `SessionUsageUpdate`, `ModelCallUsage`, `Store::session_usage`, `Store::model_call_usage` |
 | Native OpenCode v2 adapter | `crates/core/src/opencode_v2.rs` | `OpenCodeV2Adapter`, `start_server`, `open_session`, `SseParser` |
 | Devin adapter | `crates/core/src/devin.rs` | Hub-backed adapter |
 | Fake adapter for tests | `crates/core/src/fake.rs`, `crates/core/src/bin/fake-acp-agent.rs` | Fake transports/process |

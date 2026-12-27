@@ -39,6 +39,10 @@ use crate::{
     approval_rules::{ApprovalRule, RuleAction, RuleHit, RuleScope},
     lifecycle::{LifecycleState, MembershipState},
     types::*,
+    usage::{
+        CumulativeUsage, ModelCallUsage, ModelCallUsageRecord, ModelUsage, SessionUsage,
+        SessionUsageUpdate, TokenUsage, UsageCost,
+    },
 };
 
 pub type Result<T> = rusqlite::Result<T>;
@@ -2027,14 +2031,166 @@ impl Store {
         let Some(project) = self.project_for_channel(channel) else {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         };
-        record_session(
-            self.project_agents(&project)?,
-            agent,
-            channel,
-            protocol,
-            native_ref,
-            now,
-        )
+        let ag = self.project_agents(&project)?;
+        // A reopened session starts fresh: its context window and cost must
+        // not inherit the previous session's snapshot. Per-call rows stay as
+        // history.
+        let tx = ag.unchecked_transaction()?;
+        record_session(&tx, agent, channel, protocol, native_ref, now)?;
+        tx.execute(
+            "DELETE FROM session_usage WHERE agent_id = ?1 AND channel_id = ?2",
+            params![agent.0, channel.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Applies one normalized session-usage update to the stored snapshot.
+    pub fn record_session_usage(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        update: &SessionUsageUpdate,
+        now: Millis,
+    ) -> Result<()> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ag = self.project_agents(&project)?;
+        let current = session_usage_db(ag, agent, channel)?;
+        let next = update.apply(current, now);
+        let cumulative = next.cumulative.as_ref();
+        let cumulative_models = match cumulative {
+            Some(c) if !c.models.is_empty() => Some(
+                serde_json::to_string(&c.models)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+            ),
+            _ => None,
+        };
+        ag.execute(
+            "INSERT INTO session_usage
+             (agent_id, channel_id, model, used_tokens, context_size,
+              cost_amount, cost_currency, cumulative_total_tokens,
+              cumulative_input_tokens, cumulative_output_tokens,
+              cumulative_thought_tokens, cumulative_cached_read_tokens,
+              cumulative_cached_write_tokens, cumulative_models, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(agent_id, channel_id) DO UPDATE SET
+                model = excluded.model,
+                used_tokens = excluded.used_tokens,
+                context_size = excluded.context_size,
+                cost_amount = excluded.cost_amount,
+                cost_currency = excluded.cost_currency,
+                cumulative_total_tokens = excluded.cumulative_total_tokens,
+                cumulative_input_tokens = excluded.cumulative_input_tokens,
+                cumulative_output_tokens = excluded.cumulative_output_tokens,
+                cumulative_thought_tokens = excluded.cumulative_thought_tokens,
+                cumulative_cached_read_tokens = excluded.cumulative_cached_read_tokens,
+                cumulative_cached_write_tokens = excluded.cumulative_cached_write_tokens,
+                cumulative_models = excluded.cumulative_models,
+                updated_at = excluded.updated_at",
+            params![
+                agent.0,
+                channel.0,
+                next.model.as_deref(),
+                next.used_tokens.map(to_sql_count),
+                next.context_size.map(to_sql_count),
+                next.cost.as_ref().map(|c| c.amount),
+                next.cost.as_ref().map(|c| c.currency.as_ref()),
+                cumulative.map(|c| to_sql_count(c.usage.total_tokens)),
+                cumulative.and_then(|c| c.usage.input_tokens.map(to_sql_count)),
+                cumulative.and_then(|c| c.usage.output_tokens.map(to_sql_count)),
+                cumulative.and_then(|c| c.usage.thought_tokens.map(to_sql_count)),
+                cumulative.and_then(|c| c.usage.cached_read_tokens.map(to_sql_count)),
+                cumulative.and_then(|c| c.usage.cached_write_tokens.map(to_sql_count)),
+                cumulative_models,
+                now as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The latest session-level usage snapshot, if the harness reported one.
+    pub fn session_usage(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<Option<SessionUsage>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        session_usage_db(self.project_agents(&project)?, agent, channel)
+    }
+
+    /// Appends one reported model call.
+    pub fn record_model_call_usage(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        call: &ModelCallUsage,
+        now: Millis,
+    ) -> Result<()> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ag = self.project_agents(&project)?;
+        ag.execute(
+            "INSERT INTO model_call_usage
+             (agent_id, channel_id, batch_id, model, total_tokens, input_tokens,
+              output_tokens, thought_tokens, cached_read_tokens,
+              cached_write_tokens, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                agent.0,
+                channel.0,
+                call.turn.map(|t| t.0),
+                call.model.as_deref(),
+                to_sql_count(call.usage.total_tokens),
+                call.usage.input_tokens.map(to_sql_count),
+                call.usage.output_tokens.map(to_sql_count),
+                call.usage.thought_tokens.map(to_sql_count),
+                call.usage.cached_read_tokens.map(to_sql_count),
+                call.usage.cached_write_tokens.map(to_sql_count),
+                now as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All recorded model calls for a session, oldest first.
+    pub fn model_call_usage(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<Vec<ModelCallUsageRecord>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ag = self.project_agents(&project)?;
+        let mut stmt = ag.prepare(
+            "SELECT id, batch_id, model, total_tokens, input_tokens, output_tokens,
+                    thought_tokens, cached_read_tokens, cached_write_tokens, recorded_at
+             FROM model_call_usage
+             WHERE agent_id = ?1 AND channel_id = ?2
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![agent.0, channel.0], |row| {
+            Ok(ModelCallUsageRecord {
+                id: row.get(0)?,
+                turn: row.get::<_, Option<i64>>(1)?.map(BatchId),
+                model: row.get::<_, Option<String>>(2)?.map(Arc::from),
+                usage: TokenUsage {
+                    total_tokens: from_sql_count(row.get::<_, i64>(3)?),
+                    input_tokens: row.get::<_, Option<i64>>(4)?.map(from_sql_count),
+                    output_tokens: row.get::<_, Option<i64>>(5)?.map(from_sql_count),
+                    thought_tokens: row.get::<_, Option<i64>>(6)?.map(from_sql_count),
+                    cached_read_tokens: row.get::<_, Option<i64>>(7)?.map(from_sql_count),
+                    cached_write_tokens: row.get::<_, Option<i64>>(8)?.map(from_sql_count),
+                },
+                recorded_at: row.get::<_, i64>(9)?.max(0) as Millis,
+            })
+        })?;
+        rows.collect()
     }
     pub fn project_setting(&self, project: &ProjectId, key: &str) -> Result<Option<String>> {
         let Ok(ws) = self.project_workspace(project) else {
@@ -3286,6 +3442,46 @@ CREATE TABLE sessions (
     r#"
 CREATE INDEX IF NOT EXISTS obligations_ignored_by_message
     ON obligations (channel_id, message_id) WHERE state = 'ignored';
+"#,
+    // STRM-1004: harness-reported usage. `session_usage` keeps the latest
+    // session-level snapshot (context window, cumulative cost/total) per
+    // agent x channel; `model_call_usage` keeps one row per reported model
+    // call. Both are protocol-agnostic; adapters normalise into them.
+    r#"
+CREATE TABLE session_usage (
+    agent_id                    INTEGER NOT NULL,
+    channel_id                  INTEGER NOT NULL,
+    model                       TEXT,
+    used_tokens                 INTEGER,
+    context_size                INTEGER,
+    cost_amount                 REAL,
+    cost_currency               TEXT,
+    cumulative_total_tokens     INTEGER,
+    cumulative_input_tokens     INTEGER,
+    cumulative_output_tokens    INTEGER,
+    cumulative_thought_tokens   INTEGER,
+    cumulative_cached_read_tokens  INTEGER,
+    cumulative_cached_write_tokens INTEGER,
+    cumulative_models           TEXT,
+    updated_at                  INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, channel_id)
+);
+CREATE TABLE model_call_usage (
+    id                  INTEGER PRIMARY KEY,
+    agent_id            INTEGER NOT NULL,
+    channel_id          INTEGER NOT NULL,
+    batch_id            INTEGER,
+    model               TEXT,
+    total_tokens        INTEGER NOT NULL,
+    input_tokens        INTEGER,
+    output_tokens       INTEGER,
+    thought_tokens      INTEGER,
+    cached_read_tokens  INTEGER,
+    cached_write_tokens INTEGER,
+    recorded_at         INTEGER NOT NULL
+);
+CREATE INDEX model_call_usage_by_session
+    ON model_call_usage (agent_id, channel_id, id);
 "#,
 ];
 
@@ -6214,6 +6410,72 @@ pub fn record_session(
         params![agent.0, channel.0, protocol, native_ref, now as i64],
     )?;
     Ok(())
+}
+
+fn to_sql_count(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn from_sql_count(value: i64) -> u64 {
+    value.max(0) as u64
+}
+
+fn session_usage_db(
+    ag: &Connection,
+    agent: MemberId,
+    channel: ChannelId,
+) -> Result<Option<SessionUsage>> {
+    ag.query_row(
+        "SELECT model, used_tokens, context_size, cost_amount, cost_currency,
+                cumulative_total_tokens, cumulative_input_tokens, cumulative_output_tokens,
+                cumulative_thought_tokens, cumulative_cached_read_tokens,
+                cumulative_cached_write_tokens, cumulative_models, updated_at
+         FROM session_usage WHERE agent_id = ?1 AND channel_id = ?2",
+        params![agent.0, channel.0],
+        |row| {
+            let model: Option<String> = row.get(0)?;
+            let cost_amount: Option<f64> = row.get(3)?;
+            let cost_currency: Option<String> = row.get(4)?;
+            let cumulative_total: Option<i64> = row.get(5)?;
+            let models_json: Option<String> = row.get(11)?;
+            let cumulative = match cumulative_total {
+                Some(total) => {
+                    let models = match models_json {
+                        Some(text) => serde_json::from_str::<Vec<ModelUsage>>(&text)
+                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                        None => Vec::new(),
+                    };
+                    Some(CumulativeUsage {
+                        usage: TokenUsage {
+                            total_tokens: from_sql_count(total),
+                            input_tokens: row.get::<_, Option<i64>>(6)?.map(from_sql_count),
+                            output_tokens: row.get::<_, Option<i64>>(7)?.map(from_sql_count),
+                            thought_tokens: row.get::<_, Option<i64>>(8)?.map(from_sql_count),
+                            cached_read_tokens: row.get::<_, Option<i64>>(9)?.map(from_sql_count),
+                            cached_write_tokens: row.get::<_, Option<i64>>(10)?.map(from_sql_count),
+                        },
+                        models,
+                    })
+                }
+                None => None,
+            };
+            Ok(SessionUsage {
+                model: model.map(Arc::from),
+                used_tokens: row.get::<_, Option<i64>>(1)?.map(from_sql_count),
+                context_size: row.get::<_, Option<i64>>(2)?.map(from_sql_count),
+                cost: match (cost_amount, cost_currency) {
+                    (Some(amount), Some(currency)) => Some(UsageCost {
+                        amount,
+                        currency: Arc::from(currency),
+                    }),
+                    _ => None,
+                },
+                cumulative,
+                updated_at: row.get::<_, i64>(12)?.max(0) as Millis,
+            })
+        },
+    )
+    .optional()
 }
 
 #[cfg(test)]

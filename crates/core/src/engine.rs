@@ -3383,6 +3383,84 @@ impl Engine {
                     log_ctx(agent, channel).turn(turn),
                 );
             }
+            AgentEvent::SessionUsage(update) => {
+                match self
+                    .store
+                    .record_session_usage(agent, channel, &update, now)
+                {
+                    Ok(()) => {
+                        if let Ok(Some(usage)) = self.store.session_usage(agent, channel) {
+                            let model = usage.model.as_deref().unwrap_or("-");
+                            let used = usage
+                                .used_tokens
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into());
+                            let size = usage
+                                .context_size
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into());
+                            let cost = usage
+                                .cost
+                                .as_ref()
+                                .map(|c| format!("{} {}", c.amount, c.currency))
+                                .unwrap_or_else(|| "-".into());
+                            let cumulative = usage
+                                .cumulative
+                                .as_ref()
+                                .map(|c| c.usage.total_tokens.to_string())
+                                .unwrap_or_else(|| "-".into());
+                            log_event(
+                                LogLevel::Info,
+                                agent,
+                                channel,
+                                format_args!(
+                                    "usage session model={model} context_used={used} context_size={size} cost={cost} cumulative_tokens={cumulative}"
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => log_event(
+                        LogLevel::Warn,
+                        agent,
+                        channel,
+                        format_args!("usage session store failed: {e}"),
+                    ),
+                }
+            }
+            AgentEvent::ModelCallUsage(call) => {
+                match self
+                    .store
+                    .record_model_call_usage(agent, channel, &call, now)
+                {
+                    Ok(()) => {
+                        let model = call.model.as_deref().unwrap_or("-");
+                        let mut ctx = log_ctx(agent, channel);
+                        if let Some(turn) = call.turn {
+                            ctx = ctx.turn(turn);
+                        }
+                        chaos_log::log_with(
+                            LogLevel::Info,
+                            LOG,
+                            format_args!(
+                                "usage model_call model={model} total_tokens={} input_tokens={:?} output_tokens={:?} thought_tokens={:?} cached_read_tokens={:?} cached_write_tokens={:?}",
+                                call.usage.total_tokens,
+                                call.usage.input_tokens,
+                                call.usage.output_tokens,
+                                call.usage.thought_tokens,
+                                call.usage.cached_read_tokens,
+                                call.usage.cached_write_tokens,
+                            ),
+                            ctx,
+                        );
+                    }
+                    Err(e) => log_event(
+                        LogLevel::Warn,
+                        agent,
+                        channel,
+                        format_args!("usage model call store failed: {e}"),
+                    ),
+                }
+            }
             AgentEvent::TurnEnded {
                 turn,
                 outcome,
