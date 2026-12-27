@@ -18,7 +18,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, WeakEntity, Window, anchored, deferred, div, list,
     prelude::*, px,
 };
-use model::{Author, Id, Message, PaneContent, ReplyRef, pane};
+use model::{Author, Id, Message, PaneContent, ReplyRef, Stance, pane};
 use ui::{
     ActiveTheme, Elevation, Ellipsis, IconName, Tooltip, TypeStyleExt, brand_icon, icon,
     tokens::{icon as icons, radius, size, space, text},
@@ -67,12 +67,49 @@ fn row_gaps(starts_group: bool) -> (Pixels, Pixels) {
 /// A row starts a group when the author changes, or when a pause makes the
 /// previous message feel separate. The first row always starts one.
 fn starts_group(prev: Option<&Message>, message: &Message) -> bool {
+    if message.stance.is_some() || message.author == Author::System {
+        return true;
+    }
     match prev {
         None => true,
         Some(prev) => {
             prev.author != message.author || message.sent_at.saturating_sub(prev.sent_at) > 300
         }
     }
+}
+
+/// A stance is a peer's answer, not an error: keep the muted palette, but
+/// make it a high-contrast badge so a decline or dissent cannot be skimmed
+/// past as ordinary prose.
+fn stance_badge(stance: Stance, t: &ui::Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .px(space::X1_5)
+        .py(px(1.))
+        .rounded(radius::SM)
+        .bg(t.ink)
+        .text_color(t.surface)
+        .type_style(text::CAPTION)
+        .font_weight(text::SEMIBOLD)
+        .child(SharedString::from(stance.label().to_uppercase()))
+        .into_any_element()
+}
+
+/// System notices and timeline events (claims, reviews, runtime notes) get a
+/// compact badge so they read as events rather than another chat message.
+fn system_badge(t: &ui::Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .px(space::X1_5)
+        .py(px(1.))
+        .rounded(radius::SM)
+        .border_1()
+        .border_color(t.line_strong)
+        .text_color(t.ink_soft)
+        .type_style(text::CAPTION)
+        .font_weight(text::SEMIBOLD)
+        .child("EVENT")
+        .into_any_element()
 }
 
 #[derive(Clone)]
@@ -678,6 +715,15 @@ impl Conversation {
                     .pt(row_top)
                     .pb(row_bottom)
                     .rounded(radius::MD)
+                    .when(message.stance.is_some(), |row| {
+                        row.border_l_2().border_color(t.ink_soft).bg(t.sunken)
+                    })
+                    .when(message.author == Author::System, |row| {
+                        row.bg(t.sunken)
+                            .border_1()
+                            .border_color(t.line)
+                            .rounded(radius::MD)
+                    })
                     .when(
                         {
                             let p = self.hover_progress_for(message_id, Instant::now());
@@ -763,15 +809,11 @@ impl Conversation {
                                                 .font_weight(text::SEMIBOLD)
                                                 .child(truncated(name)),
                                         )
+                                        .when(message.author == Author::System, |d| {
+                                            d.child(system_badge(&t))
+                                        })
                                         .when_some(message.stance, |d, stance| {
-                                            d.child(
-                                                div()
-                                                    .flex_none()
-                                                    .type_style(text::CAPTION)
-                                                    .font_weight(text::MEDIUM)
-                                                    .text_color(t.muted)
-                                                    .child(stance.label()),
-                                            )
+                                            d.child(stance_badge(stance, &t))
                                         }),
                                 )
                             })

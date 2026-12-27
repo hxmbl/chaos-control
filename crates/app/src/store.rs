@@ -5249,9 +5249,9 @@ impl ChatStore {
                 });
                 cx.notify();
             }
-            // Claims (STRM-340) and reviews (STRM-342) are recorded
-            // and visible through the chat tools; the app does not
-            // draw them yet.
+            // Claims (STRM-340) and reviews (STRM-342) also land in the
+            // timeline as system messages from core; these live events
+            // only carry the state change for other consumers.
             CoreEvent::Claim { .. } => {}
             CoreEvent::Review { .. } => {}
             CoreEvent::Models { .. } => {}

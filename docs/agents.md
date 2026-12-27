@@ -311,8 +311,9 @@ message for now; a Linear source is a later step.
   name, claimed_at} while a claim is open; `chat_context` lists the
   channel's `claims`. The room norms in the orientation and
   `chat_context` tell agents to claim work they pick up and release it
-  when done. The app does not draw claims yet (the `CoreEvent::Claim`
-  exists for that follow-up).
+  when done. Claim state changes are also recorded as `system` timeline
+  messages ("X claimed #N", "X released #N", "X completed #N",
+  "X's claim on #N timed out"), shown as distinct EVENT rows in the app.
 - **Worktrees (STRM-692).** `chat_worktree` (no `message_id`; `remove:
   true` removes) gets or creates the caller's git worktree for the
   project: `.chaos/worktrees/<handle>` in the project folder on branch
@@ -361,11 +362,14 @@ never wake anyone, like claims.
   a human can complete a claim at all.
 - **Seen again.** Message views carry `reviews`; `chat_context` lists
   the channel's 10 newest with summaries ("Beta Model approved #12").
+- **Timeline.** Reviews are recorded as `system` timeline messages
+  ("X approved #N: note", "X requested changes on #N", "X objected to
+  #N") so they appear as distinct EVENT rows in the app.
 - **Not yet:** enforcement inside a CC-owned commit path (agents
   commit through their own shells today, so slice 1 gates completion,
   which is the room-native record of done — a shell commit cannot be
-  intercepted here and we don't claim otherwise), the app surface, and
-  review-as-peer-subthread (STRM-696).
+  intercepted here and we don't claim otherwise), interactive review
+  controls in the app, and review-as-peer-subthread (STRM-696).
 
 ## Project knowledge (STRM-674)
 
@@ -483,9 +487,9 @@ actions are. The hard boundary is never harming the user's machine or data
   `satisfied`. A stance on a message that owes nothing is just recorded.
 - **Presence.** A refusal sets the agent's note to "declined #N"; the glow
   never changes because of it.
-- **The app** draws them as ordinary messages with one muted word after the
-  time, "declined" or "disagrees": no colour (colour means status), no error
-  style.
+- **The app** marks stance messages with a high-contrast DECLINED or
+  DISAGREES badge, a left rule and a muted surface so they read as peer
+  answers, not errors; colour still means status, not stance.
 
 ## Reactions
 

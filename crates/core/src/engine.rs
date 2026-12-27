@@ -2096,6 +2096,15 @@ impl Engine {
                         });
                     }
                     self.push_claim_event(m.channel, message, previous.agent, false);
+                    self.note_claim_event(
+                        now,
+                        m.channel,
+                        format!(
+                            "{}'s claim on #{} timed out",
+                            self.display_name(previous.agent),
+                            m.seq
+                        ),
+                    );
                     true
                 }
                 None => false,
@@ -2127,6 +2136,11 @@ impl Engine {
                     member,
                     claimed: true,
                 })));
+                self.note_claim_event(
+                    now,
+                    m.channel,
+                    format!("{} claimed #{}", self.display_name(member), m.seq),
+                );
                 Ok(ClaimOutcome {
                     changed: true,
                     accepted: true,
@@ -2201,6 +2215,13 @@ impl Engine {
                     )?;
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
+                        let label = self.display_name(member);
+                        let body = if gate.passes() {
+                            format!("{label} completed #{}", m.seq)
+                        } else {
+                            format!("{label} completed #{} (override)", m.seq)
+                        };
+                        self.note_claim_event(now, m.channel, body);
                     }
                     Ok(ClaimOutcome {
                         changed,
@@ -2238,6 +2259,11 @@ impl Engine {
                         .close_open_claim_by_id(m.channel, open.id, now, "released")?;
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
+                        self.note_claim_event(
+                            now,
+                            m.channel,
+                            format!("{} released #{}", self.display_name(member), m.seq),
+                        );
                     }
                     Ok(ClaimOutcome {
                         changed,
@@ -2273,6 +2299,11 @@ impl Engine {
                     )?;
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
+                        self.note_claim_event(
+                            now,
+                            m.channel,
+                            format!("{} force-released #{}", self.display_name(member), m.seq),
+                        );
                     }
                     Ok(ClaimOutcome {
                         changed,
@@ -2284,6 +2315,29 @@ impl Engine {
                     })
                 }
             }
+        }
+    }
+
+    /// The name shown in timeline events for a channel member.
+    fn display_name(&self, member: MemberId) -> String {
+        self.store
+            .member(member)
+            .ok()
+            .flatten()
+            .map(|m| m.name.to_string())
+            .unwrap_or_else(|| "Someone".into())
+    }
+
+    /// Records a claim/review state change as a system timeline event.
+    /// A failed note must not undo the action that already committed.
+    fn note_claim_event(&mut self, now: Millis, channel: ChannelId, body: String) {
+        if let Err(error) = self.system_note(now, channel, &body) {
+            log_event(
+                LogLevel::Warn,
+                MemberId(0),
+                channel,
+                format!("could not record timeline event: {error}"),
+            );
         }
     }
 
@@ -2637,6 +2691,17 @@ impl Engine {
             member: reviewer,
             outcome,
         })));
+        let verb = match outcome {
+            ReviewOutcome::Approve => "approved",
+            ReviewOutcome::RequestChanges => "requested changes on",
+            ReviewOutcome::Object => "objected to",
+        };
+        let mut body = format!("{} {verb} #{}", self.display_name(reviewer), m.seq);
+        if let Some(note) = &review.note {
+            body.push_str(": ");
+            body.push_str(note);
+        }
+        self.note_claim_event(now, m.channel, body);
         let counts_toward_gate = outcome == ReviewOutcome::Approve
             && Self::counts_toward_gate(&review.reviewer_model, &review.author_model);
         Ok(Reviewed {

@@ -547,3 +547,37 @@ async fn episode_bound_release_and_member_removal_cleanup() {
         .unwrap_err();
     assert!(read_err.starts_with("not_found"), "got: {read_err}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_state_changes_are_system_timeline_events() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: timeline claim events").await;
+    h.quiesce().await;
+
+    h.core.claim(bot.id, task.id, true).await.unwrap();
+    h.core.claim(bot.id, task.id, false).await.unwrap();
+    h.core.claim(bot.id, task.id, true).await.unwrap();
+    h.core.claim(h.hx.id, task.id, false).await.unwrap();
+
+    let history = h.core.history(h.main, 100).await.unwrap();
+    let events: Vec<String> = history
+        .iter()
+        .filter(|m| m.origin == Origin::System)
+        .map(|m| m.body.to_string())
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            format!("bot claimed #{}", task.seq),
+            format!("bot released #{}", task.seq),
+            format!("bot claimed #{}", task.seq),
+            format!("Hx force-released #{}", task.seq),
+        ]
+    );
+    assert!(
+        history
+            .iter()
+            .all(|m| m.author != Some(bot.id) || m.id == task.id)
+    );
+}
