@@ -525,6 +525,11 @@ Surface rules:
   laid out and painted, and row heights are cached, so 100k messages cost about
   the same per frame as 20. Try it with `CHAOS_DEMO_MESSAGES=100000`. The
   channel list uses `uniform_list` (fixed row height, so no measuring at all).
+  A floating button over the bottom of the history appears whenever the view
+  sits above the newest message — the user scrolled up, or a search/quote jump
+  moved away — and returns to the bottom when clicked (STRM-962). The same
+  not-at-bottom rule covers new messages; there is no separate new-messages
+  trigger.
 - **Cached views.** The root wraps each region in `AnyView::cached`, so a view
   re-renders only when it is notified itself. The sidebar slide, search grow
   and pane fade stop when they finish; the working indicator keeps shimmering

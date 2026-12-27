@@ -426,6 +426,71 @@ impl Conversation {
         cx.notify();
     }
 
+    /// True while the view sits above the newest message, so the
+    /// jump-to-bottom button shows (STRM-962). Both figures are the list's
+    /// own measured heights: where the viewport top is now, and how far the
+    /// content's bottom edge is below the viewport. The bottom-aligned
+    /// default counts as at the bottom — the button only appears once a
+    /// scroll or a reveal has actually moved the view up.
+    fn not_at_bottom(&self) -> bool {
+        let top = self.list.scroll_px_offset_for_scrollbar();
+        let max = self.list.max_offset_for_scrollbar();
+        -top.y < max.height
+    }
+
+    /// Scrolls back to the newest message (STRM-962). The scroll top goes
+    /// to the end of the list — the same offset the bottom-aligned default
+    /// resolves to — so new messages keep following from here and the
+    /// button hides again.
+    fn jump_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: self.list.item_count(),
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
+    /// The floating jump-to-bottom button, only while the view is above the
+    /// newest message (STRM-962). The wrapper is a plain overlay: with no
+    /// listeners it takes no hitbox, so wheel scrolling still reaches the
+    /// list under it, and only the round button itself is clickable.
+    fn jump_button(&self, t: &ui::Theme) -> Option<AnyElement> {
+        if !self.not_at_bottom() {
+            return None;
+        }
+        let this = self.this.clone();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb(space::X3)
+                .debug_selector(|| "jump-to-bottom".to_string())
+                .child(
+                    div()
+                        .id(ElementId::Name("jump-to-bottom-button".into()))
+                        .size(size::BUTTON_SM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(t.surface)
+                        .shadow(t.elevation(Elevation::Float))
+                        .text_color(t.ink)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.hover))
+                        .tooltip(Tooltip::text("Jump to the newest message"))
+                        .child(icon(IconName::CaretDown, icons::SM, t.ink))
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| this.jump_to_bottom(cx)).ok();
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn copy_body(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(body.to_string()));
         self.menu = None;
@@ -1545,6 +1610,7 @@ impl Render for Conversation {
         };
         let header = header(channel, &store.workspace().project, &t);
         let body = self.render_body(window, cx);
+        let jump = self.jump_button(&t);
         let menu = self.render_menu(cx);
         div()
             .size_full()
@@ -1557,6 +1623,7 @@ impl Render for Conversation {
                     .flex_1()
                     .min_h_0()
                     .child(body)
+                    .children(jump)
                     .children(menu),
             )
             .into_any_element()
@@ -1712,6 +1779,46 @@ fn initial(name: &str, t: &ui::Theme) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STRM-962: the jump button shows only while the view is above the
+    /// newest message — hidden at the bottom (the bottom-aligned default),
+    /// shown once scrolled up, hidden again after the jump.
+    #[gpui::test]
+    async fn jump_button_tracks_the_scroll_position(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        let store = cx.update(|cx| cx.new(|_| ChatStore::new(model::sample())));
+        // Enough history that the window's viewport cannot hold it all.
+        cx.update(|cx| store.update(cx, |store, cx| store.load_demo_history(300, cx)));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let pane = cx.new(|cx| PaneHost::new(store.clone(), cx));
+            let composer = cx.new(|cx| Composer::new(store.clone(), window, cx, None));
+            Conversation::new(store.clone(), pane, composer, cx)
+        });
+
+        // Bottom-aligned and untouched: at the newest message, no button.
+        assert!(cx.debug_bounds("jump-to-bottom").is_none());
+
+        // Scrolled to the top of the history: the button appears...
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("jump-to-bottom").is_some());
+
+        // ...and the jump lands back at the newest message and hides it.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.jump_to_bottom(cx));
+        });
+        assert!(cx.debug_bounds("jump-to-bottom").is_none());
+    }
 
     #[test]
     fn hover_action_clearance_covers_the_bar_plus_a_gap() {
