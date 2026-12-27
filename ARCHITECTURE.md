@@ -323,8 +323,8 @@ Plain text with two quiet helpers:
   typing keeps going; Escape closes the popup first, then a reply
   reference, then the pane rules take over (STRM-576).
 - **Working indicator.** While agents in the channel are working, a line
-  above the composer shows "<name> is <verb>…" ("A and B are …" for two,
-  "…, and C are" for more). The verb cycles a word bank every 5 s
+  above the composer shows "<name> is <verb>" ("A and B are <verb>" for two,
+  "<names>, and C are <verb>" for more). The verb cycles a word bank every 5 s
   (`WORKING_WORDS`, STRM-662), the changing word crossfading with a blur
   while the rest shimmers; the line disappears when nobody is working.
 
