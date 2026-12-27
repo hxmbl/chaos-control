@@ -45,6 +45,14 @@ fn caret_blink_visible(elapsed: Duration) -> bool {
     (elapsed.as_millis() / CARET_BLINK_INTERVAL.as_millis()).is_multiple_of(2)
 }
 
+/// The caret blinks only while its field is focused in an active window:
+/// GPUI keeps the focus handle when the app backgrounds, and macOS does not
+/// blink carets in inactive windows. An inactive window is treated like an
+/// unfocused field, so the blink timer stops repainting it.
+fn caret_blink_active(focused: bool, window_active: bool) -> bool {
+    focused && window_active
+}
+
 /// How far a selection reaches past the end of a line when it includes the
 /// line break, so a selected empty line still shows.
 const BREAK_SELECTION_WIDTH: f32 = 4.;
@@ -1547,7 +1555,10 @@ impl TextElement {
 
         let (selections, cursor) = if selected_range.is_empty() {
             let (corners, blink_on) = self.input.update(cx, |input, _| {
-                if !input.focus_handle.is_focused(window) {
+                if !caret_blink_active(
+                    input.focus_handle.is_focused(window),
+                    window.is_window_active(),
+                ) {
                     input.cursor_animation.reset();
                     input.caret_was_focused = false;
                     return (None, false);
@@ -1830,7 +1841,10 @@ impl Element for TextElement {
             // while the bar is actually drawn: a selection and an unfocused
             // field hide it, and both reset the trail.
             let (corners, blink_on) = self.input.update(cx, |input, _| {
-                if !input.focus_handle.is_focused(window) {
+                if !caret_blink_active(
+                    input.focus_handle.is_focused(window),
+                    window.is_window_active(),
+                ) {
                     input.cursor_animation.reset();
                     input.caret_was_focused = false;
                     return (None, false);
@@ -2090,5 +2104,13 @@ mod tests {
         ));
         assert!(caret_blink_visible(CARET_BLINK_INTERVAL * 2));
         assert!(!caret_blink_visible(CARET_BLINK_INTERVAL * 3));
+    }
+
+    #[test]
+    fn the_caret_blinks_only_in_an_active_focused_window() {
+        assert!(caret_blink_active(true, true));
+        assert!(!caret_blink_active(false, true));
+        assert!(!caret_blink_active(true, false));
+        assert!(!caret_blink_active(false, false));
     }
 }
