@@ -68,12 +68,13 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     give_project_a_folder(&h, &root).await;
     let writer = h.agent("writer", script(json!({"turns": []}))).await;
     let reader = h.agent("reader", script(json!({"turns": []}))).await;
+    let writer_scope = scope(&h, writer.id);
+    let reader_scope = scope(&h, reader.id);
 
     // Agent A writes the note.
     let written = h
-        .core
-        .tool(
-            scope(&h, writer.id),
+        .tool_approved(
+            writer_scope,
             "chat_knowledge",
             json!({"op": "write", "topic": "deploy-freeze",
                    "body": "# Deploy freeze\nNo deploys on Fridays."}),
@@ -92,7 +93,7 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     // chat_context — the call an agent makes first after a refresh.
     let ctx = h
         .core
-        .tool(scope(&h, reader.id), "chat_context", json!({}))
+        .tool(reader_scope, "chat_context", json!({}))
         .await
         .unwrap();
     assert_eq!(ctx["knowledge"]["dir"], json!(".chaos/knowledge"));
@@ -111,7 +112,7 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     let read = h
         .core
         .tool(
-            scope(&h, reader.id),
+            reader_scope,
             "chat_knowledge",
             json!({"topic": "deploy-freeze"}),
         )
@@ -127,9 +128,8 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
 
     // B updates it with a plain rewrite — no version, no gate.
     let updated = h
-        .core
-        .tool(
-            scope(&h, reader.id),
+        .tool_approved(
+            reader_scope,
             "chat_knowledge",
             json!({"op": "write", "topic": "deploy-freeze",
                    "body": "# Deploy freeze\nNo deploys on Fridays or Mondays."}),
@@ -142,9 +142,8 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     // serialised tool calls mean the last write is the note. (Across
     // clones, git history/merges carry the peer record.)
     let rewritten = h
-        .core
-        .tool(
-            scope(&h, writer.id),
+        .tool_approved(
+            writer_scope,
             "chat_knowledge",
             json!({"op": "write", "topic": "deploy-freeze",
                    "body": "# Deploy freeze\nDeploys whenever."}),
@@ -156,7 +155,7 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     let final_read = h
         .core
         .tool(
-            scope(&h, writer.id),
+            writer_scope,
             "chat_knowledge",
             json!({"topic": "deploy-freeze"}),
         )
@@ -179,9 +178,8 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
 
     // Delete is a plain peer operation too.
     let deleted = h
-        .core
-        .tool(
-            scope(&h, reader.id),
+        .tool_approved(
+            reader_scope,
             "chat_knowledge",
             json!({"op": "delete", "topic": "deploy-freeze"}),
         )
@@ -196,7 +194,7 @@ async fn one_agent_writes_and_another_finds_and_uses_it_after_a_refresh() {
     let gone = h
         .core
         .tool(
-            scope(&h, reader.id),
+            reader_scope,
             "chat_knowledge",
             json!({"topic": "deploy-freeze"}),
         )
@@ -258,34 +256,59 @@ async fn bad_topics_bodies_and_ops_write_nothing() {
     let root = temp_root("bad");
     give_project_a_folder(&h, &root).await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;
-    let tool = |args: serde_json::Value| {
-        let h = &h;
-        let bot = bot.id;
-        async move { h.core.tool(scope(h, bot), "chat_knowledge", args).await }
-    };
+    let bot_scope = scope(&h, bot.id);
 
-    let err = tool(json!({"op": "write", "topic": "../escape", "body": "x"}))
+    let err = h
+        .tool_approved(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "write", "topic": "../escape", "body": "x"}),
+        )
         .await
         .unwrap_err();
     assert!(err.contains("invalid topic"), "{err}");
-    let err = tool(json!({"op": "write", "topic": "index", "body": "x"}))
+    let err = h
+        .tool_approved(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "write", "topic": "index", "body": "x"}),
+        )
         .await
         .unwrap_err();
     assert!(err.contains("INDEX.md is generated"), "{err}");
-    let err = tool(json!({"op": "write", "topic": "fine-topic", "body": "  "}))
+    let err = h
+        .tool_approved(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "write", "topic": "fine-topic", "body": "  "}),
+        )
         .await
         .unwrap_err();
     assert!(err.contains("body is required"), "{err}");
-    let err = tool(json!({"op": "remove", "topic": "fine-topic"}))
+    let err = h
+        .tool_approved(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "remove", "topic": "fine-topic"}),
+        )
         .await
         .unwrap_err();
     assert!(err.contains("op must be"), "{err}");
-    let err = tool(json!({"op": "delete", "topic": "fine-topic"}))
+    let err = h
+        .tool_approved(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "delete", "topic": "fine-topic"}),
+        )
         .await
         .unwrap_err();
     assert!(err.contains("not_found"), "{err}");
 
-    let listed = tool(json!({})).await.unwrap();
+    let listed = h
+        .core
+        .tool(bot_scope, "chat_knowledge", json!({}))
+        .await
+        .unwrap();
     assert_eq!(listed["notes"], json!([]), "nothing was written: {listed}");
     assert!(!root.join("escape.md").exists());
     let _ = std::fs::remove_dir_all(&root);
@@ -341,14 +364,13 @@ async fn knowledge_requires_channel_membership_for_every_operation() {
     let member_scope = scope(&h, bot.id);
     let outsider_scope = scope(&h, MemberId(-1));
     let original = "# Existing note\nOriginal text\n";
-    h.core
-        .tool(
-            member_scope,
-            "chat_knowledge",
-            json!({"op": "write", "topic": "guide", "body": original}),
-        )
-        .await
-        .unwrap();
+    h.tool_approved(
+        member_scope,
+        "chat_knowledge",
+        json!({"op": "write", "topic": "guide", "body": original}),
+    )
+    .await
+    .unwrap();
 
     for args in [
         json!({}),

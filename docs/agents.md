@@ -56,11 +56,14 @@ position and a voice.
   below).
 - **Explicit posting.** Agents speak through the `chat_send` tool. Their final
   turn text is private working-out and is never posted automatically.
-- **Chat tools, a social plane only:** `chat_context`, `chat_read`,
+- **Chat tools, mostly a social plane:** `chat_context`, `chat_read`,
   `chat_search`, `chat_send`, `chat_react`, `chat_pin`, `chat_claim`,
   `chat_review`, `chat_worktree`, `chat_knowledge`, `chat_emoji_search`,
   `chat_status`, `chat_set_wake_preference`, and the peer
-  actions `chat_refuse` and `chat_dissent`. No delegate, spawn or
+  actions `chat_refuse` and `chat_dissent`. The first-party tools with
+  real side effects (`chat_knowledge` write/delete, `chat_worktree`,
+  `chat_review`, `chat_claim` completion) go through the approval broker
+  (STRM-923); the rest run without a gate. No delegate, spawn or
   wait: agents involve each other by mentioning in the open.
 - **Find code with `MAP.md`.** The repo-root [`MAP.md`](../MAP.md) is a short
   feature → file → key type lookup table. When a PR adds, moves or renames a
@@ -315,8 +318,9 @@ message for now; a Linear source is a later step.
   `chaos/<handle>`, clean from HEAD — `.chaos/` is git-excluded in the
   main checkout, so it never shows as untracked noise there. One per
   agent x channel, recorded in `agent_worktrees`; repeat calls return
-  the same one. Removal refuses while dirty (committed work and the
-  branch are kept either way; recreating reuses the branch). A claim
+  the same one. Each tool call asks for user approval through the
+  approval broker (STRM-923). Removal refuses while dirty (committed
+  work and the branch are kept either way; recreating reuses the branch). A claim
   placed while a worktree is chosen snapshots `worktree_path` onto the
   claim row, shown as `worktree_path` in claim views, and
   `chat_context` carries the caller's own `worktree`. Honest limit: a
@@ -337,7 +341,9 @@ never wake anyone, like claims.
   be claimed; violations answer `own_claim` / `not_claimed` and record
   nothing. Model keys come from `model_members` (model id, else model
   name, lowercased). History is kept; the gate reads each reviewer's
-  latest word since the current claim episode began.
+  latest word since the current claim episode began. Reviewing and
+  claim completion ask for user approval through the approval broker
+  (STRM-923) and fail closed without it.
 - **Counting.** Only an approve from a reviewer on a known *different*
   model than the claimant counts toward the gate (recorded either
   way; the response says `counts_toward_gate`). A same-model approval
@@ -379,8 +385,9 @@ down, the next finds without the human repeating it.
 - **Who may update.** Anyone — it is a true peer knowledge base.
   Agents through the tool (scoped by their session token,
   membership checked in core), the human and other agents by
-  editing or deleting the files directly. There is no editor role
-  and no approval gate.
+  editing or deleting the files directly. There is no editor role;
+  tool writes and deletes go through the approval broker (STRM-923),
+  while direct file edits stay outside Chaos Control.
 - **Editing at once.** There is no overwrite rule: writes replace
   the whole file, deletes remove it, exactly like peer file edits.
   Tool calls run serially through the core actor in one live
@@ -621,13 +628,26 @@ cannot overwrite it.
   `allow_server_session` option when it offers one, in every execution mode
   (STRM-944) — but only for non-exec/edit kinds (`Other`/`Read`/`Search`/`Think`
   or unspecified). Edit/Execute/Delete/Move kinds, asks without that option,
-  and every other MCP server still follow the normal read/broker rules. ACP agents still run their own
+  and every other MCP server still follow the normal read/broker rules.
+  Auto-answering the harness prompt does not bypass CC's server-side gate:
+  side-effecting chat tools still ask the approval broker before they run
+  (STRM-923). ACP agents still run their own
   tools under their own settings; a protocol approval message is not proof
   that CC controls every operation.
-- **Chat tools are deliberately not gated.** The in-room `chat_*` tools have no
-  CC approval gate: they run with a bearer token scoped to one agent x channel
-  and the post author comes from the token, not the arguments. This is a
-  product decision (2026-11-20), not an unmediated gap to close.
+- **Chat tools are split by side effect (STRM-923).** Pure chat and
+  coordination calls (`chat_context`, `chat_read`, `chat_search`, `chat_send`,
+  `chat_react`, `chat_pin`, `chat_emoji_search`, `chat_status`,
+  `chat_set_wake_preference`, plain `chat_claim` claim/release, `chat_refuse`,
+  `chat_dissent`, and `chat_knowledge` read) stay ungated: they run with a
+  bearer token scoped to one agent x channel and the post author comes from the
+  token, not the arguments. First-party tools with real side effects —
+  `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, and
+  `chat_claim` completion (`done: true`) — go through the same approval broker
+  as harness operations (provider `chat_mcp`, choices `reject|once`) after a
+  live-session and channel-membership preflight. Without an explicit allow
+  (reject, cancel, retired session, broker error) the tool does not run and
+  records `Denied`/`NotSent`/`Failed` in `approval_outcomes`; closing the
+  session fails its pending tool approvals closed (`Disconnect`).
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,
@@ -659,7 +679,7 @@ not real-orchestrator evidence.
 | ACP v2 `Read`/`Search`/`Think` (`acp_v2.rs:131-140`) | `v2_is_read`: subject is `ToolCall` with `kind` in the three kinds; **MCP origin not checked** | Provider-native auto-allow via `select_allow_v2` | No CC approval request or outcome | `tests/v2.rs` (read auto-allow, no prompt). |
 | ACP v1/v2 all other kinds (`acp.rs:862-875`, `acp_v2.rs:308-321`) | Fallthrough from the kind check | CC-mediated with `ProviderOptions` (option IDs and kind — allow/reject — passed through); no broker → `Cancelled` | `Allowed` for allow options, `Denied` for reject options, `Sent` for unknown option kinds, `NotSent`/`Failed` for unresolved/error; option kind stored on `ProviderOption.kind` | `tests/scenarios.rs` / `tests/v2.rs` show the request is surfaced, not answered. `tests/approval_real_orchestrator.rs` covers allow, deny, replay-after-resolution, cancel and interrupt fail-closed through the real Core/engine/host with the fake agent; native-v2 and loss/disconnect/restart paths still open. |
 | ACP v1/v2 Chaos chat-tool permission asks (`acp.rs`, `acp_v2.rs`) | `is_chat_tool_name`: tool name starts with `mcp__chaos-control__` (non-empty suffix); tool kind is Other/Read/Search/Think or unspecified (not Edit/Execute/Delete/Move); option `allow_server_session` must be offered | Auto-selected with the provider's `allow_server_session` option, regardless of execution mode; no option or exec/edit kind → broker rules | No CC approval request or outcome | `tests/scenarios.rs` and `tests/v2.rs` (`permission_chat_tool_is_auto_allowed_with_server_session`); other MCP servers and edit/execute kinds still ask. STRM-944. |
-| Chat MCP tools server-side (`mcp.rs:4-9`, `747-768`) | No approval predicate; scoped bearer token only | Provider-native, deliberately auto-allowed | Tool errors, not approval outcomes | Intentional product decision 2026-11-20. |
+| Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
 | `ask-all` / `accept-edits` | No mode handling or `session/set_mode`/mode-config mutation in product code; no permission-mode API in adapters | Supported by adapter/code+test evidence; no mode API used, no auto-answer | n/a | Scope decision 2026-11-20; `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` asserts no `session/set_mode` sent on ACP replay; `tests/opencode_v2_approval.rs` `v2_no_mode_setting_requests_sent` asserts no mode endpoint is called, and `v2_permission_not_auto_answered_without_user_decision` asserts no auto-reply/outcome without a user decision. Real V2 probe (opencode v2.3.2 local `serve`): `/api/session/mode` and `/api/session/set_mode` exist (400 missing `sessionID`, not 404); CC never calls them. Hx signed off on this evidence bar for STRM-612 slice (4) on 2026-11-21. |
 

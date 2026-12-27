@@ -12,10 +12,39 @@ use chaos_core::{
     fake::{self, FakeAgent, Script},
     host::{AgentSpec, Core, HostConfig, ManualClock},
     lifecycle::LifecycleState,
+    mcp::Scope,
     store,
     types::*,
 };
+use serde_json::Value;
 use tokio::sync::mpsc;
+
+/// Runs a chat tool and resolves any approval request it raises with "once".
+/// For tests whose subject is not the STRM-923 gate itself.
+pub async fn tool_approved_on(
+    core: &Core,
+    events: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    seen: &mut Vec<CoreEvent>,
+    scope: Scope,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let fut = core.tool(scope, name, args);
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return res,
+            event = events.recv() => match event {
+                Some(CoreEvent::ApprovalRequested(request)) => {
+                    core.resolve_approval(&request.cc_request_id, "once")
+                        .expect("resolve tool approval");
+                }
+                Some(event) => seen.push(event),
+                None => return fut.await,
+            },
+        }
+    }
+}
 
 /// Activate an agent explicitly in tests whose subject is delivery, not
 /// lifecycle. New agents start globally Sleeping (STRM-670).
@@ -161,6 +190,19 @@ impl Harness {
             .post(self.hx.id, self.main, body, Some(to))
             .await
             .unwrap()
+    }
+
+    /// Runs a chat tool and auto-approves any approval request it raises.
+    pub async fn tool_approved(
+        &mut self,
+        scope: Scope,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let Harness {
+            core, events, seen, ..
+        } = self;
+        tool_approved_on(core, events, seen, scope, name, args).await
     }
 
     /// Waits (real time, bounded) for an event matching `pred`, in order.

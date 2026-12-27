@@ -114,7 +114,7 @@ Agents run under their own permission settings, the same as when you use them in
 - If anything goes wrong while asking (an error, a mix-up, no answer), the request is **refused**, never quietly allowed.
 - Denied, dismissed and failed requests are listed under **Blocked approvals** in the right sidebar.
 
-Agents can't use the chat to grant themselves more access: the chat tools only post, read and coordinate inside the agent's own chat.
+Agents can't use the chat to grant themselves more access: the chat tools only post, read and coordinate inside the agent's own chat. Chat tools that change real things — writing or deleting project knowledge, creating or removing a worktree, recording a review, or completing a claim — also ask you for permission in the same pane before they run.
 
 ## Stop, sleep and wake
 
