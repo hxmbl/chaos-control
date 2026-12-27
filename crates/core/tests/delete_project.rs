@@ -87,3 +87,60 @@ fn delete_active_project_among_two_keeps_other() {
     assert!(store.project(&p2).unwrap().is_some());
     assert!(store.channel_in_project(&p2, "main").unwrap().is_some());
 }
+
+#[test]
+fn delete_project_removes_its_scoped_mode_overrides() {
+    use chaos_core::execution_mode::{ExecutionMode, ModeScope};
+
+    let data = tmp("modes");
+    let mut store = Store::open(&data).unwrap();
+    let p1 = pid(1);
+    let p2 = pid(2);
+    seed_project(&mut store, &p1, "One");
+    seed_project(&mut store, &p2, "Two");
+    let now: Millis = 1_000_000;
+    let p1_channel = store.channel_in_project(&p1, "main").unwrap().unwrap().id;
+
+    // A dead project's override must not revive when the folder reopens:
+    // the project id is reused from .chaos/project.toml.
+    store
+        .set_mode_override(
+            ModeScope::Project,
+            p1.as_str(),
+            Some(ExecutionMode::Yolo),
+            "hx",
+            now,
+        )
+        .unwrap();
+    store
+        .set_mode_override(
+            ModeScope::Chat,
+            &p1_channel.to_string(),
+            Some(ExecutionMode::Yolo),
+            "hx",
+            now,
+        )
+        .unwrap();
+    // The other project's override survives the deletion.
+    store
+        .set_mode_override(
+            ModeScope::Project,
+            p2.as_str(),
+            Some(ExecutionMode::AcceptEdits),
+            "hx",
+            now,
+        )
+        .unwrap();
+
+    let gone = store.delete_project(&p1).unwrap();
+    assert!(gone.is_some());
+
+    let overrides = store.mode_overrides().unwrap();
+    assert_eq!(
+        overrides.len(),
+        1,
+        "only the other project's override remains: {overrides:?}"
+    );
+    assert_eq!(overrides[0].scope, ModeScope::Project);
+    assert_eq!(overrides[0].scope_id, p2.as_str());
+}

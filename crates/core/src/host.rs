@@ -2751,9 +2751,21 @@ impl Core {
     /// Deletes `id` if it has no folder, no messages and isn't the unclaimed
     /// import (see `store::forget_empty_project`). Returns whether it went.
     pub async fn forget_empty_project(&self, id: ProjectId) -> Result<bool, String> {
-        self.with_engine(move |e, _| e.forget_empty_project(&id))
-            .await?
-            .map_err(|e| e.to_string())
+        let approvals = self.approvals.clone();
+        let forgotten = self
+            .with_engine(move |e, _| -> Result<bool, String> {
+                let forgotten = e.forget_empty_project(&id).map_err(|e| e.to_string())?;
+                if forgotten {
+                    // The project's scoped overrides are gone from the store;
+                    // publish the fresh snapshot in commit order so the broker
+                    // never enforces a dead project's mode.
+                    let overrides = e.mode_overrides().map_err(|e| e.to_string())?;
+                    approvals.replace_mode_overrides(overrides);
+                }
+                Ok(forgotten)
+            })
+            .await??;
+        Ok(forgotten)
     }
 
     /// Deletes a project and all its data (STRM-952). Unlike
@@ -2762,9 +2774,21 @@ impl Core {
     /// touched. Fails if this is the last remaining project. Returns whether
     /// it went.
     pub async fn delete_project(&self, id: ProjectId) -> Result<bool, String> {
-        self.with_engine(move |e, _| e.delete_project(&id))
-            .await?
-            .map_err(|e| e.to_string())
+        let approvals = self.approvals.clone();
+        let deleted = self
+            .with_engine(move |e, _| -> Result<bool, String> {
+                let deleted = e.delete_project(&id).map_err(|e| e.to_string())?;
+                if deleted {
+                    // The project's scoped overrides are gone from the store;
+                    // publish the fresh snapshot in commit order so the broker
+                    // never enforces a dead project's mode.
+                    let overrides = e.mode_overrides().map_err(|e| e.to_string())?;
+                    approvals.replace_mode_overrides(overrides);
+                }
+                Ok(deleted)
+            })
+            .await??;
+        Ok(deleted)
     }
 
     /// Archives a project (STRM-951): hidden from project lists, full history

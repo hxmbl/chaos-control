@@ -1638,7 +1638,7 @@ impl Store {
         // Drop open project DB connections before removing files.
         self.projects.remove(id);
         // Delete core rows (all tables that reference the project).
-        delete_project_core(&self.core, id)?;
+        delete_project_core(&self.core, id, &channels)?;
         // Remove in-memory indexes.
         self.channel_project.retain(|_, p| p != id);
         self.message_project.retain(|_, (p, _)| p != id);
@@ -4001,7 +4001,7 @@ fn project_has_messages_db(ws: &Connection) -> Result<bool> {
 fn forget_empty_project_core(
     core: &Connection,
     project: &ProjectId,
-    _channels: &[ChannelId],
+    channels: &[ChannelId],
 ) -> Result<Option<Vec<ChannelId>>> {
     let forgettable = core
         .query_row(
@@ -4035,8 +4035,23 @@ fn forget_empty_project_core(
         "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = chats.id)",
         [],
     )?;
+    // A reopened folder reuses the project id, so the project-scope mode
+    // override must not survive the forget either (STRM-920). The project's
+    // chat-scope overrides go with its channels.
+    exec_ignore_missing_table(
+        core,
+        "DELETE FROM execution_mode_overrides WHERE scope = 'project' AND scope_id = ?1",
+        [project.as_str()],
+    )?;
+    for channel in channels {
+        exec_ignore_missing_table(
+            core,
+            "DELETE FROM execution_mode_overrides WHERE scope = 'chat' AND scope_id = ?1",
+            [channel.0.to_string()],
+        )?;
+    }
     core.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
-    Ok(Some(_channels.to_vec()))
+    Ok(Some(channels.to_vec()))
 }
 
 fn exec_ignore_missing_table(
@@ -4057,8 +4072,13 @@ fn exec_ignore_missing_table(
 /// `forget_empty_project_core`, this has no `root_path IS NULL` or
 /// `unclaimed_import` guard and no message check — it deletes everything.
 /// The caller is responsible for the last-project guard and for removing
-/// the on-disk `Projects/<id>/` directory.
-fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
+/// the on-disk `Projects/<id>/` directory. `channels` are the project's
+/// channel ids, collected from the project DB before it is removed.
+fn delete_project_core(
+    core: &Connection,
+    project: &ProjectId,
+    channels: &[ChannelId],
+) -> Result<()> {
     // Messages and everything hanging off them (mentions, reactions,
     // triggers, obligations) live in the project's own DB which is removed
     // separately. Here we clean the core catalog tables.
@@ -4070,6 +4090,23 @@ fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
                  (SELECT id FROM channels WHERE project_id = ?1)"
             ),
             [project.as_str()],
+        )?;
+    }
+    // Mode overrides scoped to the project or its channels die with it: a
+    // reopened folder reuses the project id from .chaos/project.toml, so a
+    // stale override would re-apply a dead project's mode (STRM-920). The
+    // audit log in execution_mode_changes stays as history. Channels live in
+    // the project DB, so their ids come from the caller.
+    exec_ignore_missing_table(
+        core,
+        "DELETE FROM execution_mode_overrides WHERE scope = 'project' AND scope_id = ?1",
+        [project.as_str()],
+    )?;
+    for channel in channels {
+        exec_ignore_missing_table(
+            core,
+            "DELETE FROM execution_mode_overrides WHERE scope = 'chat' AND scope_id = ?1",
+            [channel.0.to_string()],
         )?;
     }
     exec_ignore_missing_table(
