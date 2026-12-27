@@ -1505,16 +1505,13 @@ async fn run_v1(
     let t_main = tracker.clone();
     let session_cwd = req.cwd.clone();
     let protected_paths = req.protected_paths.clone();
-<<<<<<< HEAD
     let project = req.project.clone();
     let harness_for_permission = harness.clone();
-=======
     // The model the session runs, once session/new reported it. Used to
     // attribute usage updates that omit the model field.
     let session_model = Arc::new(Mutex::new(None::<Arc<str>>));
     let session_model_notif = session_model.clone();
     let session_model_connect = session_model.clone();
->>>>>>> gh/main
 
     let result = Client
         .v1()
