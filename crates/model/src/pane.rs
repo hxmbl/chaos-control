@@ -184,8 +184,16 @@ pub struct ApprovalQuestion {
     pub project: Arc<str>,
     /// Where the request came from: channel name.
     pub channel: Arc<str>,
+    /// Tool name when the request names one.
+    pub tool: Option<Arc<str>>,
+    /// The exact step being approved (command or target paths), when exposed.
+    pub step: Option<Arc<str>>,
     pub summary: Option<Arc<str>>,
     pub arguments: Option<Arc<str>>,
+    /// Whether the request may be remembered as a CC-owned grant (session or
+    /// always). Protected paths, side-effect chat gates and delegated work
+    /// leave this false and always ask (STRM-925 / STRM-1012).
+    pub grantable: bool,
     pub choices: Vec<ApprovalChoice>,
 }
 
@@ -513,8 +521,11 @@ mod tests {
             action: Arc::from("shell"),
             project: Arc::from("Chaos Control"),
             channel: Arc::from("main"),
+            tool: None,
+            step: Some(Arc::from("command: echo OK")),
             summary: Some(Arc::from("echo OK")),
             arguments: Some(Arc::from(r#"{"command":"echo OK"}"#)),
+            grantable: true,
             choices: vec![
                 ApprovalChoice {
                     id: Arc::from("reject"),

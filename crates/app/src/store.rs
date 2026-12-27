@@ -13,7 +13,8 @@ use std::{
 };
 
 use chaos_core::{
-    approval::{ApprovalChoices, ApprovalId, ApprovalOutcomeState, ApprovalRequest},
+    approval::{ApprovalId, ApprovalOutcomeState, ApprovalRequest, card_choices, exact_step},
+    approval_rules::ApprovalRule,
     engine::CoreEvent,
     harness::{self, Catalog, HarnessModels, ModelInfo, ModelSource},
     host::AliasRefusal,
@@ -429,6 +430,10 @@ struct Attached {
     /// STRM-922), and the last error from adding an entry.
     protected_paths: Option<chaos_core::protected_paths::ProtectedPathsView>,
     protected_paths_error: Option<Arc<str>>,
+    /// CC-owned approval rules (STRM-925) for Settings, and the last error
+    /// from adding or removing one.
+    approval_rules: Option<Vec<ApprovalRule>>,
+    approval_rules_error: Option<Arc<str>>,
     /// Each linked agent's nicknames (STRM-560; only those that have any),
     /// and the last error from changing one.
     nicknames: HashMap<ct::MemberId, Vec<Arc<str>>>,
@@ -491,6 +496,13 @@ pub fn parse_ping_answers_input(text: &str) -> PingAnswersInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtectedPathsSetting {
     pub view: chaos_core::protected_paths::ProtectedPathsView,
+    pub error: Option<Arc<str>>,
+}
+
+/// The Settings pane's view of CC-owned approval rules (STRM-925).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRulesSetting {
+    pub rules: Vec<ApprovalRule>,
     pub error: Option<Arc<str>>,
 }
 
@@ -2691,6 +2703,8 @@ impl ChatStore {
             member_ping_answers_error: None,
             protected_paths: None,
             protected_paths_error: None,
+            approval_rules: None,
+            approval_rules_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
             held_live: None,
@@ -2700,6 +2714,7 @@ impl ChatStore {
         self.refresh_models(cx);
         self.load_ping_answers(cx);
         self.load_protected_paths(cx);
+        self.load_approval_rules(cx);
         self.load_nicknames(cx);
         self.load_former_project_agents(cx);
         let project_id = self
@@ -3099,6 +3114,75 @@ impl ChatStore {
                         a.protected_paths_error = None;
                     }
                     Err(e) => a.protected_paths_error = Some(Arc::from(e)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// CC-owned approval rules in effect, for Settings (STRM-925).
+    pub fn approval_rules(&self) -> Option<ApprovalRulesSetting> {
+        let attached = self.core.as_ref()?;
+        Some(ApprovalRulesSetting {
+            rules: attached.approval_rules.clone().unwrap_or_default(),
+            error: attached.approval_rules_error.clone(),
+        })
+    }
+
+    /// Reads the CC-owned approval rules from core.
+    fn load_approval_rules(&mut self, cx: &mut Context<Self>) {
+        let Some(attached) = &self.core else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            let result = core.approval_rules();
+            this.update(cx, |store, cx| {
+                let Some(a) = &mut store.core else {
+                    return;
+                };
+                match result {
+                    Ok(rules) => {
+                        a.approval_rules = Some(rules);
+                        a.approval_rules_error = None;
+                    }
+                    Err(e) => a.approval_rules_error = Some(Arc::from(e)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies one Settings rule line (`allow|ask|deny [@handle] <pattern>`,
+    /// `remove <id>`). Core validates; a refusal shows under the field.
+    /// Returns whether a save was started (blank input does nothing).
+    pub fn submit_approval_rule(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let Some(attached) = &self.core else {
+            return false;
+        };
+        let core = attached.link.core.clone();
+        let text = text.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = core.apply_approval_rule_input(&text).await;
+            this.update(cx, |store, cx| {
+                let Some(a) = &mut store.core else {
+                    return;
+                };
+                match result {
+                    Ok(rules) => {
+                        a.approval_rules = Some(rules);
+                        a.approval_rules_error = None;
+                    }
+                    Err(e) => a.approval_rules_error = Some(Arc::from(e)),
                 }
                 cx.notify();
             })
@@ -4040,27 +4124,13 @@ impl ChatStore {
             .iter()
             .find(|agent| agent.member == request.agent)
             .map_or_else(|| Arc::from("Agent"), |agent| agent.name.clone());
-        let choices = match &request.choices {
-            ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
-                .iter()
-                .map(|id| ApprovalChoice {
-                    id: id.clone(),
-                    label: Arc::from(match id.as_ref() {
-                        "once" => "Allow once",
-                        "always" => "Always allow",
-                        "reject" => "Reject",
-                        other => other,
-                    }),
-                })
-                .collect(),
-            ApprovalChoices::ProviderOptions { options } => options
-                .iter()
-                .map(|option| ApprovalChoice {
-                    id: option.id.clone(),
-                    label: option.label.clone().unwrap_or_else(|| option.id.clone()),
-                })
-                .collect(),
-        };
+        let choices = card_choices(request)
+            .into_iter()
+            .map(|choice| ApprovalChoice {
+                id: choice.id,
+                label: choice.label,
+            })
+            .collect();
         let (project, channel) = self.approval_source(request.channel);
         Some(PaneContent::Approval(ApprovalQuestion {
             id: Arc::from(request.cc_request_id.as_str()),
@@ -4068,12 +4138,15 @@ impl ChatStore {
             action: request.operation.action.clone(),
             project,
             channel,
+            tool: request.operation.tool_name.clone(),
+            step: exact_step(request).map(Arc::from),
             summary: request.operation.summary.clone(),
             arguments: request
                 .operation
                 .arguments
                 .as_ref()
                 .map(|value| Arc::from(value.to_string())),
+            grantable: request.grantable,
             choices,
         }))
     }
@@ -4658,6 +4731,8 @@ impl ChatStore {
         attached.member_ping_answers_error = None;
         attached.protected_paths = None;
         attached.protected_paths_error = None;
+        attached.approval_rules = None;
+        attached.approval_rules_error = None;
         attached.nicknames.clear();
         attached.nicknames_error = None;
         attached.held_live = Some(Vec::new());
@@ -4673,6 +4748,7 @@ impl ChatStore {
         self.core = Some(attached);
         self.load_ping_answers_for(generation, project_id.clone(), cx);
         self.load_protected_paths_for(generation, project_id.clone(), cx);
+        self.load_approval_rules(cx);
         self.load_nicknames_for(generation, project_id.clone(), cx);
         self.load_former_project_agents_for(generation, project_id.clone(), cx);
         self.load_agent_statuses_for(generation, project_id.clone(), channels, cx);
@@ -7414,6 +7490,8 @@ mod apply_core_event_tests {
             member_ping_answers_error: None,
             protected_paths: None,
             protected_paths_error: None,
+            approval_rules: None,
+            approval_rules_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
             held_live: None,
@@ -7864,6 +7942,7 @@ mod apply_core_event_tests {
             },
             requested_at: 1,
             context: None,
+            grantable: false,
         };
         let row = pending_approval_row(
             &request,
@@ -7919,6 +7998,7 @@ mod apply_core_event_tests {
             },
             requested_at: 1,
             context: None,
+            grantable: false,
         };
 
         let mut pending = vec![request("first"), request("second")];

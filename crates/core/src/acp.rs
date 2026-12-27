@@ -1006,6 +1006,7 @@ async fn v1_broker_answer(
         },
         requested_at: now,
         context: Some(serde_json::json!({ "path_policy": classification })),
+        grantable: false,
     };
     let decision = match broker.request_decision(request).await {
         Ok(decision) => decision,

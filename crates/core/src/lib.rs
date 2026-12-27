@@ -11,6 +11,7 @@
 //! - [`approval`]: CC-owned permission requests and decisions. Native OpenCode
 //!   v2 uses the runtime/UI broker; ACP auto-allows only Read/Search/Think
 //!   requests and brokers other approval-required requests (STRM-612).
+//! - [`approval_rules`]: CC-owned approval grants and stored rules (STRM-925).
 //! - [`knowledge`]: persistent project knowledge, one Markdown file per
 //!   topic under `.chaos/knowledge/` (STRM-674).
 //! - [`host`]: the in-process runtime behind the [`host::Core`] handle.
@@ -22,6 +23,7 @@ pub mod acp;
 mod acp_v2;
 pub mod adapter;
 pub mod approval;
+pub mod approval_rules;
 pub mod devin;
 pub mod emoji;
 pub mod engine;

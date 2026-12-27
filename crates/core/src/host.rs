@@ -21,8 +21,10 @@ use crate::{
     approval::{
         ApprovalBroker, ApprovalBrokerError, ApprovalChoices, ApprovalDecision,
         ApprovalDecisionKind, ApprovalId, ApprovalOperation, ApprovalOutcome, ApprovalOutcomeState,
-        ApprovalProvider, ApprovalRequest, ApprovalResolution, ApprovalScope, next_request_id,
+        ApprovalProvider, ApprovalRequest, ApprovalResolution, ApprovalScope, GRANT_ALWAYS,
+        GRANT_ONCE, GRANT_SESSION, next_request_id,
     },
+    approval_rules::{self, ApprovalRule, RuleAction, RuleDecision, RuleHit, RuleScope, RuleSpec},
     engine::{
         AgentStatus, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError, PostRequest,
         Reacted, StanceRequest,
@@ -399,6 +401,9 @@ pub(crate) struct RuntimeApprovalBroker {
     /// recording an outcome are atomic. The first recorded outcome for an id
     /// is final; later writes are ignored.
     outcomes: std::sync::Mutex<OutcomeState>,
+    /// CC-owned approval rules (STRM-925), loaded from the store at start and
+    /// kept in step with every add/remove/session retirement.
+    rules: std::sync::Mutex<Vec<ApprovalRule>>,
 }
 
 /// State protected by `RuntimeApprovalBroker::outcomes`.
@@ -412,6 +417,9 @@ struct OutcomeState {
     /// Ids with an in-flight `record_outcome` persist. Claims the first writer
     /// before it awaits the engine so a concurrent duplicate cannot race it.
     recording: HashSet<ApprovalId>,
+    /// Requests auto-decided by a stored rule. They never enter the pending
+    /// table, so this keeps a same-process replay from reopening them.
+    auto_resolved: HashSet<ApprovalId>,
 }
 
 /// State protected by `RuntimeApprovalBroker::pending`.
@@ -452,8 +460,74 @@ impl RuntimeApprovalBroker {
                 outcomes,
                 unpersisted: HashSet::new(),
                 recording: HashSet::new(),
+                auto_resolved: HashSet::new(),
             }),
+            rules: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn rules_snapshot(&self) -> Vec<ApprovalRule> {
+        self.rules
+            .lock()
+            .map(|rules| rules.clone())
+            .unwrap_or_default()
+    }
+
+    fn replace_rules(&self, rules: Vec<ApprovalRule>) {
+        if let Ok(mut current) = self.rules.lock() {
+            *current = rules;
+        }
+    }
+
+    /// Sends a persist of one card-created rule to the engine. Returns an
+    /// error only when the runtime is gone (nothing was stored or queued).
+    fn queue_persist_rule(&self, rule: ApprovalRule) -> Result<(), String> {
+        let Some(tx) = &self.engine_tx else {
+            return Ok(());
+        };
+        let f: EngineFn = Box::new(move |engine, _now| {
+            if let Err(error) = engine.store_mut().insert_approval_rule(&rule) {
+                chaos_log::log(
+                    chaos_log::Level::Error,
+                    "chaos-core.approval",
+                    format!("approval rule persist failed: {error}"),
+                );
+            }
+        });
+        tx.send(Cmd::Engine(f))
+            .map_err(|_| "core runtime is gone".to_string())
+    }
+
+    fn queue_delete_rule(&self, id: String) {
+        let Some(tx) = &self.engine_tx else {
+            return;
+        };
+        let f: EngineFn = Box::new(move |engine, _now| {
+            if let Err(error) = engine.store_mut().delete_approval_rule(&id) {
+                chaos_log::log(
+                    chaos_log::Level::Error,
+                    "chaos-core.approval",
+                    format!("approval rule delete failed: {error}"),
+                );
+            }
+        });
+        let _ = tx.send(Cmd::Engine(f));
+    }
+
+    fn queue_rule_hit(&self, hit: RuleHit) {
+        let Some(tx) = &self.engine_tx else {
+            return;
+        };
+        let f: EngineFn = Box::new(move |engine, _now| {
+            if let Err(error) = engine.record_approval_rule_hit(&hit) {
+                chaos_log::log(
+                    chaos_log::Level::Error,
+                    "chaos-core.approval",
+                    format!("approval rule hit persist failed: {error}"),
+                );
+            }
+        });
+        let _ = tx.send(Cmd::Engine(f));
     }
 
     /// Fail closed the pending requests accepted by `matches`. Called from
@@ -513,24 +587,103 @@ impl RuntimeApprovalBroker {
         let request = pending_state
             .requests
             .get(id)
-            .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?;
-        let choices = match &request.request.choices {
-            crate::approval::ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
-                .iter()
-                .any(|candidate| candidate.as_ref() == choice),
-            crate::approval::ApprovalChoices::ProviderOptions { options } => {
-                options.iter().any(|option| option.id.as_ref() == choice)
+            .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?
+            .request
+            .clone();
+        // Map the card/API choice to a provider-honored one-time choice and
+        // decide whether a Chaos Control rule is remembered (STRM-925).
+        let mut new_rule: Option<(RuleAction, RuleScope)> = None;
+        let mapped: Arc<str> = if request.grantable {
+            match choice {
+                GRANT_ONCE => request
+                    .choices
+                    .allow_once_choice()
+                    .ok_or_else(|| "provider offered no one-time allow choice".to_string())?,
+                GRANT_SESSION => {
+                    new_rule = Some((RuleAction::Allow, RuleScope::Session));
+                    request
+                        .choices
+                        .allow_once_choice()
+                        .ok_or_else(|| "provider offered no one-time allow choice".to_string())?
+                }
+                GRANT_ALWAYS => {
+                    new_rule = Some((RuleAction::Allow, RuleScope::Agent));
+                    request
+                        .choices
+                        .allow_once_choice()
+                        .ok_or_else(|| "provider offered no one-time allow choice".to_string())?
+                }
+                other if request.choices.is_always_choice(other) => {
+                    // A harness's own "always": CC remembers it as a rule and
+                    // answers the harness with a one-time allow.
+                    new_rule = Some((RuleAction::Allow, RuleScope::Agent));
+                    request
+                        .choices
+                        .allow_once_choice()
+                        .ok_or_else(|| "provider offered no one-time allow choice".to_string())?
+                }
+                other if request.choices.is_reject_always_choice(other) => {
+                    new_rule = Some((RuleAction::Deny, RuleScope::Agent));
+                    request
+                        .choices
+                        .reject_once_choice()
+                        .unwrap_or_else(|| Arc::from(other))
+                }
+                other if request.choices.contains_choice(other) => Arc::from(other),
+                other => {
+                    return Err(format!("choice {other:?} is not valid for this approval"));
+                }
             }
+        } else {
+            if choice == GRANT_ONCE || choice == GRANT_SESSION || choice == GRANT_ALWAYS {
+                return Err("this request always asks: no session or lasting grant applies".into());
+            }
+            if !request.choices.contains_choice(choice) {
+                return Err(format!("choice {choice:?} is not valid for this approval"));
+            }
+            if request.choices.is_always_choice(choice) {
+                return Err(
+                    "lasting grants are not available for this request: protected paths and side-effect gates always ask"
+                        .into(),
+                );
+            }
+            Arc::from(choice)
         };
-        if !choices {
-            return Err(format!("choice {choice:?} is not valid for this approval"));
+        let decided_at = self.clock.now();
+        let rule = match new_rule {
+            Some((action, scope)) => {
+                let spec = approval_rules::rule_spec_from_request(action, scope, &request)?;
+                Some(spec.into_rule(decided_at))
+            }
+            None => None,
+        };
+        if let Some(rule) = &rule {
+            // Queue the persist before taking the pending entry: if the
+            // runtime is gone, refuse the choice instead of granting without
+            // a record.
+            self.queue_persist_rule(rule.clone())?;
         }
         let entry = pending_state
             .requests
             .remove(id)
             .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?;
         drop(pending_state);
-        let decided_at = self.clock.now();
+        if let Some(rule) = &rule {
+            if let Ok(mut rules) = self.rules.lock() {
+                rules.push(rule.clone());
+            }
+            chaos_log::log_with(
+                chaos_log::Level::Info,
+                "chaos-core.approval",
+                format_args!(
+                    "approval grant stored rule={} action={} scope={}",
+                    rule.id,
+                    rule.action.as_str(),
+                    rule.scope.as_str()
+                ),
+                approval_log_context(&request),
+            );
+        }
         chaos_log::log_with(
             chaos_log::Level::Info,
             "chaos-core.approval",
@@ -544,9 +697,7 @@ impl RuntimeApprovalBroker {
             .decision
             .send(ApprovalDecision {
                 cc_request_id: id.clone(),
-                decision: ApprovalDecisionKind::Selected {
-                    choice: Arc::from(choice),
-                },
+                decision: ApprovalDecisionKind::Selected { choice: mapped },
                 decided_at,
                 actor: None,
             })
@@ -675,6 +826,7 @@ async fn request_chat_tool_approval(
         },
         requested_at: now,
         context: Some(serde_json::json!({"epoch": scope.epoch})),
+        grantable: false,
     };
     let decision = match approvals.request_decision(request).await {
         Ok(decision) => decision,
@@ -826,13 +978,19 @@ async fn gated_chat_tool(
 impl ApprovalBroker for RuntimeApprovalBroker {
     fn request_decision(
         &self,
-        request: ApprovalRequest,
+        mut request: ApprovalRequest,
     ) -> futures::future::BoxFuture<'_, Result<ApprovalDecision, ApprovalBrokerError>> {
         Box::pin(async move {
             let id = request.cc_request_id.clone();
-            let context = approval_log_context(&request);
             let provider = request.provider.as_str();
             let (decision, wait) = oneshot::channel();
+            // Grant eligibility: protected paths (STRM-922), first-party
+            // side-effect gates (STRM-923) and delegated work (STRM-744) always
+            // ask; a grant also needs a concrete one-time allow choice to
+            // answer the harness with.
+            request.grantable = approval_rules::grants_apply_to(&request)
+                && request.choices.allow_once_choice().is_some();
+            let mut auto: Option<(ApprovalRule, Arc<str>)> = None;
             let retired = {
                 let mut pending_state = self
                     .pending
@@ -845,9 +1003,9 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                     )));
                 }
                 // Replay guard: an id that already resolved — user decision,
-                // fail-closed cleanup, an outcome recovered from the store, or
-                // one whose store write failed — must never reopen as a new
-                // request.
+                // fail-closed cleanup, a rule auto-decision, an outcome
+                // recovered from the store, or one whose store write failed —
+                // must never reopen as a new request.
                 let recorded = {
                     let outcomes = self
                         .outcomes
@@ -856,6 +1014,7 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                     outcomes.outcomes.contains_key(&id)
                         || outcomes.unpersisted.contains(&id)
                         || outcomes.recording.contains(&id)
+                        || outcomes.auto_resolved.contains(&id)
                 };
                 if recorded {
                     return Err(ApprovalBrokerError::new(format!(
@@ -873,13 +1032,46 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 if pending_state.closed_scopes.contains(&scope_key) {
                     true
                 } else {
-                    pending_state.requests.insert(
-                        id.clone(),
-                        PendingApproval {
-                            request: request.clone(),
-                            decision,
-                        },
-                    );
+                    if request.grantable {
+                        let rules = self.rules_snapshot();
+                        match approval_rules::evaluate(&rules, &request) {
+                            RuleDecision::Allow(rule) => {
+                                if let Some(choice) = request.choices.allow_once_choice() {
+                                    auto = Some((rule, choice));
+                                }
+                            }
+                            RuleDecision::Deny(rule) => {
+                                if let Some(choice) = request.choices.reject_choice() {
+                                    auto = Some((rule, choice));
+                                }
+                            }
+                            RuleDecision::Ask { .. } => {}
+                        }
+                    }
+                    if let Some((rule, _)) = &auto {
+                        chaos_log::log_with(
+                            chaos_log::Level::Info,
+                            "chaos-core.approval",
+                            format_args!(
+                                "approval auto-decided rule={} action={}",
+                                rule.id,
+                                rule.action.as_str()
+                            ),
+                            approval_log_context(&request),
+                        );
+                        let mut outcomes = self.outcomes.lock().map_err(|_| {
+                            ApprovalBrokerError::new("approval broker lock poisoned")
+                        })?;
+                        outcomes.auto_resolved.insert(id.clone());
+                    } else {
+                        pending_state.requests.insert(
+                            id.clone(),
+                            PendingApproval {
+                                request: request.clone(),
+                                decision,
+                            },
+                        );
+                    }
                     false
                 }
             };
@@ -902,15 +1094,30 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                     chaos_log::Level::Warn,
                     "chaos-core.approval",
                     format_args!("approval request rejected: session retired provider={provider}"),
-                    context,
+                    approval_log_context(&request),
                 );
                 return Err(ApprovalBrokerError::new(error));
+            }
+            if let Some((rule, choice)) = auto {
+                let decided_at = self.clock.now();
+                self.queue_rule_hit(RuleHit {
+                    cc_request_id: id.as_str().to_string(),
+                    rule_id: rule.id.clone(),
+                    action: rule.action,
+                    decided_at,
+                });
+                return Ok(ApprovalDecision {
+                    cc_request_id: id,
+                    decision: ApprovalDecisionKind::Selected { choice },
+                    decided_at,
+                    actor: Some(Arc::from(format!("rule:{}", rule.id))),
+                });
             }
             chaos_log::log_with(
                 chaos_log::Level::Info,
                 "chaos-core.approval",
                 format_args!("approval requested provider={provider}"),
-                context,
+                approval_log_context(&request),
             );
             if self
                 .events
@@ -1112,6 +1319,22 @@ impl RuntimeApprovalBroker {
                 })
                 .map_err(|_| ApprovalBrokerError::new("approval request was already abandoned"))?;
         }
+        // Session-scoped grants die with their session.
+        let mut expired = Vec::new();
+        if let Ok(mut rules) = self.rules.lock() {
+            rules.retain(|rule| {
+                let matches = rule.scope == RuleScope::Session
+                    && rule.provider.as_deref() == Some(scope.provider.as_str())
+                    && rule.session_id.as_deref() == Some(scope.session_id.as_ref());
+                if matches {
+                    expired.push(rule.id.clone());
+                }
+                !matches
+            });
+        }
+        for id in expired {
+            self.queue_delete_rule(id);
+        }
         Ok(())
     }
 }
@@ -1147,6 +1370,7 @@ mod approval_tests {
             },
             requested_at: 1,
             context: None,
+            grantable: false,
         }
     }
 
@@ -1803,6 +2027,82 @@ mod approval_tests {
             );
         }
     }
+
+    /// STRM-925: a stored rule answers without a card, a same-process replay
+    /// of that request is refused (fail closed, never re-executed), and a
+    /// session-scoped grant expires when the session scope retires.
+    #[tokio::test]
+    async fn rule_auto_decision_blocks_replay_and_session_grant_expires_with_scope() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = RuntimeApprovalBroker::in_memory_for_tests(
+            events_tx,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        );
+        let mut req = request();
+        req.cc_request_id = ApprovalId::from("req-auto");
+        req.operation.arguments = Some(serde_json::json!({"command": "cargo test"}));
+        req.context = Some(serde_json::json!({
+            "path_policy": {
+                "decision": "approval",
+                "reason": "unclassified_operation",
+                "targets": [],
+                "matched": []
+            }
+        }));
+        req.grantable = false;
+        let provider = req.provider.clone();
+        let session_id = req.session_id.clone();
+        let rule = ApprovalRule {
+            id: "rule-session-1".into(),
+            action: RuleAction::Allow,
+            scope: RuleScope::Session,
+            provider: Some(req.provider.as_str().to_string()),
+            session_id: Some(req.session_id.to_string()),
+            agent: Some(req.agent),
+            channel: Some(req.channel),
+            action_kind: None,
+            tool_name: None,
+            command_exact: Some("cargo test".into()),
+            command_pattern: None,
+            created_at: 1,
+            source: "card".into(),
+            source_request_id: None,
+        };
+        broker.replace_rules(vec![rule]);
+        // Even though the caller left `grantable` false, the broker computes
+        // eligibility itself and the stored rule answers the request.
+        let decision = broker.request_decision(req.clone()).await.unwrap();
+        assert_eq!(
+            decision.decision,
+            ApprovalDecisionKind::Selected {
+                choice: Arc::from("once")
+            }
+        );
+        assert!(
+            events_rx.try_recv().is_err(),
+            "rule-resolved request never raises a card"
+        );
+        let replay = broker.request_decision(req.clone()).await.unwrap_err();
+        assert!(
+            replay.message.as_ref().contains("already resolved"),
+            "{}",
+            replay.message
+        );
+        // A second, fresh request in the closed session is rejected as
+        // retired and the session-scoped rule is dropped.
+        let mut late = req;
+        late.cc_request_id = ApprovalId::from("req-auto-2");
+        broker
+            .cancel_scope_now(
+                ApprovalScope::new(provider, session_id),
+                ApprovalResolution::Disconnect,
+            )
+            .unwrap();
+        assert!(broker.rules_snapshot().is_empty());
+        let err = broker.request_decision(late).await.unwrap_err();
+        assert!(err.message.as_ref().contains("retired"), "{}", err.message);
+    }
 }
 
 /// Runs a `chat_worktree` tool call (STRM-692) around the actor: plan
@@ -1920,12 +2220,16 @@ impl Core {
         let approval_outcomes = engine
             .approval_outcomes()
             .map_err(|e| format!("recover approval outcomes: {e}"))?;
+        let approval_rules = engine
+            .approval_rules()
+            .map_err(|e| format!("recover approval rules: {e}"))?;
         let approvals = Arc::new(RuntimeApprovalBroker::new(
             events_tx.clone(),
             Some(tx.clone()),
             clock.clone(),
             approval_outcomes,
         ));
+        approvals.replace_rules(approval_rules);
         let tokens = Arc::new(Tokens::default());
         let caller_tx = tx.clone();
         let worktree_operations = Arc::new(tokio::sync::Mutex::new(()));
@@ -2007,6 +2311,66 @@ impl Core {
     /// Leave a pending provider permission unanswered, closing the provider path.
     pub fn cancel_approval(&self, id: &ApprovalId) -> Result<(), String> {
         self.approvals.cancel(id)
+    }
+
+    /// CC-owned approval rules currently in effect (STRM-925), oldest first.
+    pub fn approval_rules(&self) -> Result<Vec<ApprovalRule>, String> {
+        self.approvals
+            .rules
+            .lock()
+            .map(|rules| rules.clone())
+            .map_err(|_| "approval rules lock poisoned".to_string())
+    }
+
+    /// Parses and applies one Settings line (`allow|ask|deny [@handle] <pattern>`,
+    /// `remove <id>`) and returns the rules now in effect.
+    pub async fn apply_approval_rule_input(&self, text: &str) -> Result<Vec<ApprovalRule>, String> {
+        let text = text.to_string();
+        let rules = self
+            .with_engine(move |engine, now| {
+                engine
+                    .apply_approval_rule_input(now, &text)
+                    .map_err(|e| e.to_string())
+            })
+            .await??;
+        self.approvals.replace_rules(rules.clone());
+        Ok(rules)
+    }
+
+    /// Adds one rule through the API (same validation as Settings) and
+    /// returns the rules now in effect.
+    pub async fn add_approval_rule(&self, spec: RuleSpec) -> Result<Vec<ApprovalRule>, String> {
+        let all = self
+            .with_engine(move |engine, now| {
+                engine
+                    .add_approval_rule(now, spec)
+                    .map_err(|e| e.to_string())?;
+                engine.approval_rules().map_err(|e| e.to_string())
+            })
+            .await??;
+        self.approvals.replace_rules(all.clone());
+        Ok(all)
+    }
+
+    /// Revokes one rule by id; returns whether a rule was removed.
+    pub async fn remove_approval_rule(&self, id: &str) -> Result<bool, String> {
+        let id = id.to_string();
+        let removed = self
+            .with_engine(move |engine, _| {
+                engine.remove_approval_rule(&id).map_err(|e| e.to_string())
+            })
+            .await??;
+        let all = self
+            .with_engine(|engine, _| engine.approval_rules().map_err(|e| e.to_string()))
+            .await??;
+        self.approvals.replace_rules(all);
+        Ok(removed)
+    }
+
+    /// Audit join: which stored rule auto-decided each approval request.
+    pub async fn approval_rule_hits(&self) -> Result<Vec<RuleHit>, String> {
+        self.with_engine(|engine, _| engine.approval_rule_hits().map_err(|e| e.to_string()))
+            .await?
     }
 
     /// Most recently recorded handling outcome for a provider permission.

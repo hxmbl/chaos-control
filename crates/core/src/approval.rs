@@ -134,6 +134,219 @@ pub enum ApprovalChoices {
     },
 }
 
+impl ApprovalChoices {
+    /// The provider's one-time allow choice (ACP `allow_once` option id, or
+    /// the v2 `once` token), if the provider offered one.
+    pub fn allow_once_choice(&self) -> Option<Arc<str>> {
+        match self {
+            ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
+                .iter()
+                .find(|candidate| candidate.as_ref() == "once")
+                .cloned(),
+            ApprovalChoices::ProviderOptions { options } => options
+                .iter()
+                .find(|option| option.kind.as_deref() == Some("allow_once"))
+                .map(|option| option.id.clone()),
+        }
+    }
+
+    /// The provider's own lasting allow option (which CC records as a rule
+    /// instead of handing the harness memory), if offered.
+    pub fn allow_always_choice(&self) -> Option<Arc<str>> {
+        match self {
+            ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
+                .iter()
+                .find(|candidate| candidate.as_ref() == "always")
+                .cloned(),
+            ApprovalChoices::ProviderOptions { options } => options
+                .iter()
+                .find(|option| option.kind.as_deref() == Some("allow_always"))
+                .map(|option| option.id.clone()),
+        }
+    }
+
+    /// The provider's one-time reject choice.
+    pub fn reject_once_choice(&self) -> Option<Arc<str>> {
+        match self {
+            ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
+                .iter()
+                .find(|candidate| candidate.as_ref() == "reject")
+                .cloned(),
+            ApprovalChoices::ProviderOptions { options } => options
+                .iter()
+                .find(|option| option.kind.as_deref() == Some("reject_once"))
+                .map(|option| option.id.clone()),
+        }
+    }
+
+    /// The provider's reject choice, preferring the one-time one.
+    pub fn reject_choice(&self) -> Option<Arc<str>> {
+        self.reject_once_choice().or_else(|| match self {
+            ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
+                .iter()
+                .find(|candidate| candidate.as_ref() != "once" && candidate.as_ref() != "always")
+                .cloned(),
+            ApprovalChoices::ProviderOptions { options } => options
+                .iter()
+                .find(|option| option.kind.as_deref() == Some("reject_always"))
+                .map(|option| option.id.clone()),
+        })
+    }
+
+    /// The provider's lasting reject choice, if it has one distinct from the
+    /// one-time reject.
+    pub fn reject_always_choice(&self) -> Option<Arc<str>> {
+        match self {
+            ApprovalChoices::DecisionVocabulary { .. } => None,
+            ApprovalChoices::ProviderOptions { options } => options
+                .iter()
+                .find(|option| option.kind.as_deref() == Some("reject_always"))
+                .map(|option| option.id.clone()),
+        }
+    }
+
+    /// Whether `choice` is the provider's lasting allow option.
+    pub fn is_always_choice(&self, choice: &str) -> bool {
+        self.allow_always_choice()
+            .is_some_and(|candidate| candidate.as_ref() == choice)
+    }
+
+    /// Whether `choice` is the provider's lasting reject option.
+    pub fn is_reject_always_choice(&self, choice: &str) -> bool {
+        self.reject_always_choice()
+            .is_some_and(|candidate| candidate.as_ref() == choice)
+    }
+
+    pub fn contains_choice(&self, choice: &str) -> bool {
+        match self {
+            ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
+                .iter()
+                .any(|candidate| candidate.as_ref() == choice),
+            ApprovalChoices::ProviderOptions { options } => {
+                options.iter().any(|option| option.id.as_ref() == choice)
+            }
+        }
+    }
+
+    /// A readable label for a provider choice id.
+    pub fn choice_label(&self, id: &str) -> String {
+        match self {
+            ApprovalChoices::DecisionVocabulary { .. } => match id {
+                "once" => "Allow once".into(),
+                "always" => "Always allow".into(),
+                "reject" => "Reject".into(),
+                other => other.into(),
+            },
+            ApprovalChoices::ProviderOptions { options } => {
+                if let Some(option) = options.iter().find(|option| option.id.as_ref() == id) {
+                    if let Some(label) = &option.label {
+                        return label.to_string();
+                    }
+                    return match option.kind.as_deref() {
+                        Some("allow_once") => "Allow once".into(),
+                        Some("allow_always") => "Always allow".into(),
+                        Some("reject_once") => "Reject".into(),
+                        Some("reject_always") => "Always reject".into(),
+                        _ => id.into(),
+                    };
+                }
+                id.into()
+            }
+        }
+    }
+}
+
+/// CC-owned choice tokens the approval card uses for grants. The broker maps
+/// them to a provider-honored one-time choice before any adapter sees them.
+pub const GRANT_ONCE: &str = "grant:once";
+pub const GRANT_SESSION: &str = "grant:session";
+pub const GRANT_ALWAYS: &str = "grant:always";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardChoice {
+    pub id: Arc<str>,
+    pub label: Arc<str>,
+}
+
+/// The choices an approval card offers (STRM-1012).
+///
+/// A grantable request offers allow once / session / always plus the
+/// provider's reject choice: session and always are remembered by Chaos
+/// Control and the harness gets a one-time answer. Everything else (protected
+/// paths, side-effect chat gates, delegated work) shows only the provider's
+/// one-time choices, so it asks every time.
+pub fn card_choices(request: &ApprovalRequest) -> Vec<CardChoice> {
+    if request.grantable {
+        let mut choices = vec![
+            CardChoice {
+                id: Arc::from(GRANT_ONCE),
+                label: Arc::from("Allow once"),
+            },
+            CardChoice {
+                id: Arc::from(GRANT_SESSION),
+                label: Arc::from("Allow for this session"),
+            },
+            CardChoice {
+                id: Arc::from(GRANT_ALWAYS),
+                label: Arc::from("Always allow (Chaos Control rule)"),
+            },
+        ];
+        if let Some(reject) = request.choices.reject_choice() {
+            choices.push(CardChoice {
+                id: reject.clone(),
+                label: Arc::from(request.choices.choice_label(&reject)),
+            });
+        }
+        return choices;
+    }
+    match &request.choices {
+        ApprovalChoices::DecisionVocabulary { decisions, .. } => decisions
+            .iter()
+            .filter(|id| id.as_ref() != "always")
+            .map(|id| CardChoice {
+                id: id.clone(),
+                label: Arc::from(request.choices.choice_label(id)),
+            })
+            .collect(),
+        ApprovalChoices::ProviderOptions { options } => options
+            .iter()
+            .filter(|option| option.kind.as_deref() != Some("allow_always"))
+            .map(|option| CardChoice {
+                id: option.id.clone(),
+                label: Arc::from(request.choices.choice_label(&option.id)),
+            })
+            .collect(),
+    }
+}
+
+/// The exact step the user is approving: the command when exposed, else the
+/// exposed target paths, else the summary/tool name.
+pub fn exact_step(request: &ApprovalRequest) -> Option<String> {
+    if let Some(command) = crate::approval_rules::extract_command(request) {
+        return Some(format!("command: {command}"));
+    }
+    if let Some(context) = &request.context
+        && let Some(policy) = context.get("path_policy")
+        && let Ok(classification) =
+            serde_json::from_value::<crate::protected_paths::PathClassification>(policy.clone())
+        && !classification.targets.is_empty()
+    {
+        return Some(format!("paths: {}", classification.targets.join(", ")));
+    }
+    request
+        .operation
+        .summary
+        .as_ref()
+        .map(|summary| summary.to_string())
+        .or_else(|| {
+            request
+                .operation
+                .tool_name
+                .as_ref()
+                .map(|tool| tool.to_string())
+        })
+}
+
 /// Operation details for an approval request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalOperation {
@@ -170,6 +383,11 @@ pub struct ApprovalRequest {
     /// Additional correlation/context (e.g. v2 `source`, child/subagent origin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
+    /// Set by the broker when this request may be remembered as a CC-owned
+    /// grant (STRM-925). Protected paths, first-party side-effect gates and
+    /// delegated work leave this false and always ask.
+    #[serde(default)]
+    pub grantable: bool,
 }
 
 /// Why an approval could not produce a provider reply.

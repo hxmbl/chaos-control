@@ -1026,6 +1026,7 @@ async fn answer_permission(
         },
         requested_at: now,
         context,
+        grantable: false,
     };
     // A retired session's approvals were failed closed; don't raise new ones
     // from frames it read before retiring (STRM-855).
@@ -2456,6 +2457,7 @@ mod tests {
             },
             requested_at: 1,
             context: None,
+            grantable: false,
         }
     }
 

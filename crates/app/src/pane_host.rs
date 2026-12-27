@@ -27,7 +27,8 @@ use crate::{
     mention_highlight::KnownMentions,
     settings,
     store::{
-        ChatStore, MemberPingAnswers, NicknamesSetting, PingAnswersSetting, ProtectedPathsSetting,
+        ApprovalRulesSetting, ChatStore, MemberPingAnswers, NicknamesSetting, PingAnswersSetting,
+        ProtectedPathsSetting,
     },
 };
 
@@ -90,6 +91,7 @@ enum PaneInputs {
         ping_answers: Option<PingAnswersSetting>,
         member_ping_answers: Option<MemberPingAnswers>,
         protected_paths: Option<ProtectedPathsSetting>,
+        approval_rules: Option<ApprovalRulesSetting>,
         nicknames: Option<NicknamesSetting>,
     },
     Other,
@@ -120,6 +122,7 @@ fn pane_inputs(store: &ChatStore, content: Option<&PaneContent>) -> PaneInputs {
             ping_answers: store.ping_answers(),
             member_ping_answers: store.member_ping_answers(),
             protected_paths: store.protected_paths(),
+            approval_rules: store.approval_rules(),
             nicknames: store.nicknames(),
         },
         _ => PaneInputs::Other,
@@ -167,6 +170,8 @@ pub struct PaneHost {
     member_ping_input: Entity<TextInput>,
     /// Settings: add a protected path/glob entry (STRM-922).
     protected_path_input: Entity<TextInput>,
+    /// Settings: add or remove an approval rule (STRM-925).
+    approval_rule_input: Entity<TextInput>,
     /// Settings: an agent's nicknames (`@handle cody -cx`).
     nickname_input: Entity<TextInput>,
     /// Settings: the terminal command to use.
@@ -183,6 +188,12 @@ impl PaneHost {
             cx.new(|cx| TextInput::new("e.g. @codex ✅ 👍, or @codex default", cx));
         let protected_path_input =
             cx.new(|cx| TextInput::new("e.g. deploy/ or *.secret, then Enter", cx));
+        let approval_rule_input = cx.new(|cx| {
+            TextInput::new(
+                "e.g. allow cargo test *, deny @bot rm -rf *, remove rule-…",
+                cx,
+            )
+        });
         let nickname_input = cx.new(|cx| TextInput::new("e.g. @codex cody, or @codex -cody", cx));
         let terminal_input = cx.new(|cx| {
             let placeholder = if cfg!(target_os = "macos") {
@@ -221,6 +232,17 @@ impl PaneHost {
                     let started = this
                         .store
                         .update(cx, |store, cx| store.add_protected_path(&text, cx));
+                    if started {
+                        input.update(cx, |input, cx| input.clear(cx));
+                    }
+                }
+            }),
+            cx.subscribe(&approval_rule_input, |this, input, event, cx| {
+                if let TextInputEvent::Submit = event {
+                    let text = input.read(cx).text().to_string();
+                    let started = this
+                        .store
+                        .update(cx, |store, cx| store.submit_approval_rule(&text, cx));
                     if started {
                         input.update(cx, |input, cx| input.clear(cx));
                     }
@@ -275,6 +297,7 @@ impl PaneHost {
             ping_input,
             member_ping_input,
             protected_path_input,
+            approval_rule_input,
             nickname_input,
             terminal_input,
             _subscriptions: subscriptions,
@@ -675,6 +698,7 @@ impl PaneHost {
             .into_any_element(),
             row("Shortcuts", shortcut.into(), true).into_any_element(),
             self.protected_paths_row(cx),
+            self.approval_rules_row(cx),
             self.ping_answers_row(cx),
             self.member_ping_answers_row(cx),
             self.nicknames_row(cx),
@@ -699,7 +723,7 @@ impl PaneHost {
                 .type_style(text::CAPTION)
                 .text_color(t.faint)
                 .child(icon(IconName::GearSix, icons::SM, t.faint))
-                .child("Settings aren't saved between launches yet, except protected paths, reactions that answer a ping and nicknames (kept with the project and its members).")
+                .child("Settings aren't saved between launches yet, except protected paths, approval rules, reactions that answer a ping and nicknames (kept with the project and its members).")
                 .into_any_element(),
         ]
     }
@@ -772,6 +796,101 @@ impl PaneHost {
                     .type_style(text::BODY)
                     .text_color(t.ink)
                     .child(self.protected_path_input.clone()),
+            );
+            if let Some(e) = s.error {
+                column = column.child(
+                    div()
+                        .type_style(text::SMALL)
+                        .text_color(t.ink_soft)
+                        .child(SharedString::from(e.to_string())),
+                );
+            }
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(space::X4)
+            .px(space::X3)
+            .py(space::X2)
+            .rounded(radius::MD)
+            .bg(well)
+            .child(column)
+            .into_any_element()
+    }
+
+    /// "Approval rules": CC-owned grants remembered from the approval card
+    /// and command-pattern rules typed here (STRM-925). Visible and
+    /// revocable; protected paths and side-effect chat gates always ask no
+    /// matter what is listed here.
+    fn approval_rules_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.theme();
+        let well = t.glass().well;
+        let setting = self.store.read(cx).approval_rules();
+        let about: SharedString = match &setting {
+            None => "Approval grants and command rules. Not available yet: no agents are running."
+                .into(),
+            Some(s) => {
+                let listed: Vec<String> = s
+                    .rules
+                    .iter()
+                    .map(|rule| {
+                        format!(
+                            "{} {}: {}",
+                            rule.id,
+                            chaos_core::approval_rules::display_rule(rule),
+                            if rule.source.is_empty() {
+                                "rule"
+                            } else {
+                                rule.source.as_str()
+                            }
+                        )
+                    })
+                    .collect();
+                let now = if listed.is_empty() {
+                    "No stored grants or rules. Protected paths and side-effect chat tools always ask.".to_string()
+                } else {
+                    format!(
+                        "{}. Protected paths and side-effect chat tools still ask every time.",
+                        listed.join(" · ")
+                    )
+                };
+                format!(
+                    "{now} Type `allow|ask|deny [@handle] <command pattern>` to add, or `remove <id>` to revoke."
+                )
+                .into()
+            }
+        };
+        let available = setting.is_some();
+        let mut column = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(space::X1)
+            .child(
+                div()
+                    .type_style(text::BODY)
+                    .font_weight(text::MEDIUM)
+                    .text_color(if available { t.ink } else { t.muted })
+                    .child("Approval rules"),
+            )
+            .child(
+                div()
+                    .type_style(text::SMALL)
+                    .text_color(t.muted)
+                    .child(about),
+            );
+        if let Some(s) = setting {
+            column = column.child(
+                div()
+                    .px(space::X2)
+                    .py(space::X1)
+                    .rounded(radius::MD)
+                    .border_1()
+                    .border_color(t.faint)
+                    .type_style(text::BODY)
+                    .text_color(t.ink)
+                    .child(self.approval_rule_input.clone()),
             );
             if let Some(e) = s.error {
                 column = column.child(
@@ -1226,13 +1345,29 @@ fn approval_text(q: &model::ApprovalQuestion) -> String {
         format!("#{}", q.channel)
     };
     text.push_str(&format!("\n\nSource: {} / {}", q.project, channel));
-    if let Some(summary) = &q.summary {
+    if let Some(tool) = &q.tool {
+        text.push_str(&format!("\n\nTool: {tool}"));
+    }
+    if let Some(step) = &q.step {
+        text.push_str(&format!("\n\nExact step: {step}"));
+    }
+    if let Some(summary) = &q.summary
+        && q.step.as_deref() != Some(summary.as_ref())
+    {
         text.push_str(&format!("\n\nRequested operation: {summary}"));
     }
     if let Some(arguments) = &q.arguments {
         text.push_str(&format!("\n\nArguments:\n{arguments}"));
     }
-    text.push_str("\n\nChoose a provider-supported decision. Cancel sends no reply.");
+    if q.grantable {
+        text.push_str(
+            "\n\nAllow once answers this request only. Allow for this session or Always allow stores a Chaos Control rule (visible and revocable in Settings) and gives the harness a one-time answer. Cancel sends no reply.",
+        );
+    } else {
+        text.push_str(
+            "\n\nThis always asks: protected paths, first-party side-effect chat tools and delegated work cannot be remembered as grants. Cancel sends no reply.",
+        );
+    }
     text
 }
 
@@ -1391,5 +1526,53 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2048), "2.0 KB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn approval_text_shows_the_exact_step_and_grant_choices() {
+        let question = model::ApprovalQuestion {
+            id: Arc::from("approval-1"),
+            agent: Arc::from("bot"),
+            action: Arc::from("acp_permission"),
+            project: Arc::from("CC"),
+            channel: Arc::from("main"),
+            tool: Some(Arc::from("Bash")),
+            step: Some(Arc::from("command: cargo test")),
+            summary: Some(Arc::from("Run tests")),
+            arguments: Some(Arc::from(r#"{"command":"cargo test"}"#)),
+            grantable: true,
+            choices: vec![
+                model::ApprovalChoice {
+                    id: Arc::from("grant:once"),
+                    label: Arc::from("Allow once"),
+                },
+                model::ApprovalChoice {
+                    id: Arc::from("grant:session"),
+                    label: Arc::from("Allow for this session"),
+                },
+                model::ApprovalChoice {
+                    id: Arc::from("grant:always"),
+                    label: Arc::from("Always allow (Chaos Control rule)"),
+                },
+            ],
+        };
+        let text = approval_text(&question);
+        assert!(text.contains("Tool: Bash"), "{text}");
+        assert!(text.contains("Exact step: command: cargo test"), "{text}");
+        assert!(text.contains("Allow for this session"), "{text}");
+        assert!(text.contains("one-time answer"), "{text}");
+        assert_eq!(
+            PaneContent::Approval(question.clone()).actions()[0].label,
+            Arc::from("Allow once")
+        );
+
+        let protected = model::ApprovalQuestion {
+            grantable: false,
+            step: Some(Arc::from("paths: /work/.git/hooks/pre-commit")),
+            ..question
+        };
+        let text = approval_text(&protected);
+        assert!(text.contains("This always asks"), "{text}");
+        assert!(text.contains("delegated work"), "{text}");
     }
 }
