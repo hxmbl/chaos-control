@@ -443,6 +443,9 @@ pub struct ClaimOutcome {
     /// The previous holder's claim had passed [`CLAIM_TTL_MS`] and was
     /// released as timed out to make room for this one.
     pub timed_out_previous: bool,
+    /// Acceptance is separate from completion: a live claim means the work
+    /// was accepted/taken, but not executed/done. A chat ack is not done.
+    pub accepted: bool,
     /// Completion (STRM-342): the claim was released as done (the gate
     /// passed) or as an override (a human completed it past the gate).
     /// Plain releases are not completions.
@@ -1784,6 +1787,7 @@ impl Engine {
                         changed: false,
                         claim: Some(open.clone()),
                         timed_out_previous: false,
+                        accepted: true,
                         completed: false,
                         gate: None,
                     });
@@ -1793,6 +1797,7 @@ impl Engine {
                         changed: false,
                         claim: Some(open.clone()),
                         timed_out_previous: false,
+                        accepted: true,
                         completed: false,
                         gate: None,
                     });
@@ -1811,9 +1816,11 @@ impl Engine {
                         "timeout",
                     )?;
                     if !closed {
+                        let claim = self.store.open_claim(m.channel, message)?;
                         return Ok(ClaimOutcome {
                             changed: false,
-                            claim: self.store.open_claim(m.channel, message)?,
+                            accepted: claim.is_some(),
+                            claim,
                             timed_out_previous: false,
                             completed: false,
                             gate: None,
@@ -1853,6 +1860,7 @@ impl Engine {
                 })));
                 Ok(ClaimOutcome {
                     changed: true,
+                    accepted: true,
                     claim: Some(mine),
                     timed_out_previous,
                     completed: false,
@@ -1862,9 +1870,11 @@ impl Engine {
                 // An open claim appeared between the read and the insert;
                 // report whoever holds it now.
                 // (fallthrough to the shared outcome below)
+                let claim = self.store.open_claim(m.channel, message)?;
                 Ok(ClaimOutcome {
                     changed: false,
-                    claim: self.store.open_claim(m.channel, message)?,
+                    accepted: claim.is_some(),
+                    claim,
                     timed_out_previous,
                     completed: false,
                     gate: None,
@@ -1878,6 +1888,7 @@ impl Engine {
             match &open {
                 None => Ok(ClaimOutcome {
                     changed: false,
+                    accepted: false,
                     claim: None,
                     timed_out_previous: false,
                     completed: false,
@@ -1893,6 +1904,7 @@ impl Engine {
                     if !gate.passes() && mine && !is_human {
                         return Ok(ClaimOutcome {
                             changed: false,
+                            accepted: true,
                             claim: Some(open.clone()),
                             timed_out_previous: false,
                             completed: false,
@@ -1902,6 +1914,7 @@ impl Engine {
                     if !mine && !is_human {
                         return Ok(ClaimOutcome {
                             changed: false,
+                            accepted: true,
                             claim: Some(open.clone()),
                             timed_out_previous: false,
                             completed: false,
@@ -1922,6 +1935,7 @@ impl Engine {
                     }
                     Ok(ClaimOutcome {
                         changed,
+                        accepted: false,
                         claim: None,
                         timed_out_previous: false,
                         completed: changed,
@@ -1933,6 +1947,7 @@ impl Engine {
             match &open {
                 None => Ok(ClaimOutcome {
                     changed: false,
+                    accepted: false,
                     claim: None,
                     timed_out_previous: false,
                     completed: false,
@@ -1941,6 +1956,7 @@ impl Engine {
                 Some(open) if expected_claim.is_some_and(|cid| open.id != cid) => {
                     Ok(ClaimOutcome {
                         changed: false,
+                        accepted: true,
                         claim: Some(open.clone()),
                         timed_out_previous: false,
                         completed: false,
@@ -1956,6 +1972,7 @@ impl Engine {
                     }
                     Ok(ClaimOutcome {
                         changed,
+                        accepted: false,
                         claim: None,
                         timed_out_previous: false,
                         completed: false,
@@ -1972,6 +1989,7 @@ impl Engine {
                     if !is_human {
                         return Ok(ClaimOutcome {
                             changed: false,
+                            accepted: true,
                             claim: Some(open.clone()),
                             timed_out_previous: false,
                             completed: false,
@@ -1989,6 +2007,7 @@ impl Engine {
                     }
                     Ok(ClaimOutcome {
                         changed,
+                        accepted: false,
                         claim: None,
                         timed_out_previous: false,
                         completed: false,
