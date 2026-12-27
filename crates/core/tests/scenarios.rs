@@ -72,6 +72,14 @@ async fn single_mention_gets_exactly_one_reply() {
         prompt.contains("You are @bot"),
         "fresh session gets the room norms"
     );
+    assert!(
+        prompt.contains("knowledge index through chat_context before answering"),
+        "room norms make reading the knowledge base the default"
+    );
+    assert!(
+        prompt.contains("by default, not only when asked"),
+        "room norms make writing notes the default"
+    );
     assert!(prompt.contains(&format!("You owe a reply to id:{}", ping.id)));
 }
 
