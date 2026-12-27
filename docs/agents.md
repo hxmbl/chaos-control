@@ -411,7 +411,11 @@ down, the next finds without the human repeating it.
   to list them, without naming topics or titles — both are
   peer-supplied text, and session guidance stays fixed text
   (topics and titles remain available as data in
-  `chat_context`/`chat_knowledge`). With no folder, context
+  `chat_context`/`chat_knowledge`). The room norms in the
+  orientation (STRM-953) make this the default behaviour: read
+  the knowledge index through `chat_context` before answering,
+  and write a note when you learn something the next agent will
+  need — by default, not only when asked. With no folder, context
   answers `knowledge: null` rather than inventing notes.
 - **Shared in git.** Notes are committed with the repo: the rest
   of `.chaos/` (identity, worktrees) stays local, but
@@ -863,7 +867,9 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   plain rewrites and deletes need no version or gate, bad
   topics/bodies/ops write nothing, no-folder projects answer
   honestly, and the fresh-session orientation and the
-  context-refresh instruction name the filed notes.
+  context-refresh instruction name the filed notes. `tests/scenarios.rs`
+  also asserts the room norms tell fresh sessions to read the index through
+  `chat_context` and write notes by default (STRM-953).
 - `tests/reactions.rs`: reactions against the fake agent: add and remove
   are idempotent with one event per real change, a reaction wakes nobody
   (the author, a mentioned agent, another agent's message), by default ✅
