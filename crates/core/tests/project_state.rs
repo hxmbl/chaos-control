@@ -6,7 +6,7 @@
 
 mod common;
 
-use chaos_core::types::ProjectId;
+use chaos_core::{host::DeleteProjectOutcome, types::ProjectId};
 use common::*;
 
 #[tokio::test]
@@ -31,14 +31,64 @@ async fn delete_project_enforces_last_project_boundary() {
     let main = h.core.channel(&second, "main").await.unwrap();
     assert_eq!(main.ordinal, 1);
 
-    let went = h.core.delete_project(first.clone()).await.unwrap();
-    assert!(went, "non-last project should delete");
+    let outcome = h.core.delete_project(first.clone()).await.unwrap();
+    assert_eq!(outcome, DeleteProjectOutcome::Deleted);
+    assert!(outcome.deleted());
+    assert!(outcome.cleanup_error().is_none());
     assert!(h.core.project(first.clone()).await.unwrap().is_none());
     assert!(h.core.project(second.clone()).await.unwrap().is_some());
 
     // Deleting the now-last project is refused.
     let err = h.core.delete_project(second.clone()).await.unwrap_err();
     assert!(err.contains("last project cannot be deleted"));
+    assert!(h.core.project(second).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn delete_project_reports_committed_cleanup_failure_as_outcome() {
+    let h = Harness::new().await;
+    let first = project_id();
+    let second = ProjectId::parse("44444444-5555-4666-8777-888888888888").unwrap();
+    h.core
+        .ensure_project(second.clone(), "Other", None)
+        .await
+        .unwrap();
+    h.core.channel(&second, "main").await.unwrap();
+
+    // An unknown project is NotFound, not an error.
+    let unknown = ProjectId::parse("99999999-9999-4999-8999-999999999999").unwrap();
+    assert_eq!(
+        h.core.delete_project(unknown).await.unwrap(),
+        DeleteProjectOutcome::NotFound
+    );
+
+    // Replace the project's data directory with a file so post-commit
+    // directory removal fails.
+    let data_dir = h
+        .core
+        .with_engine(|e, _| e.store().data_dir().to_path_buf())
+        .await
+        .unwrap();
+    let project_dir = data_dir.join("Projects").join(first.to_string());
+    std::fs::remove_dir_all(&project_dir).unwrap();
+    std::fs::write(&project_dir, "not a directory").unwrap();
+
+    let outcome = h.core.delete_project(first.clone()).await.unwrap();
+    assert!(
+        matches!(outcome, DeleteProjectOutcome::DeletedWithCleanupError(_)),
+        "unexpected outcome: {outcome:?}"
+    );
+    assert!(outcome.deleted());
+    assert!(
+        outcome
+            .cleanup_error()
+            .is_some_and(|err| err.contains("failed to remove project data")),
+        "unexpected outcome: {outcome:?}"
+    );
+    assert!(
+        h.core.project(first).await.unwrap().is_none(),
+        "catalog deletion commits even when cleanup fails"
+    );
     assert!(h.core.project(second).await.unwrap().is_some());
 }
 

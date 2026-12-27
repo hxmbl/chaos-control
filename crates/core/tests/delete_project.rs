@@ -72,6 +72,38 @@ fn delete_last_project_is_refused_and_data_untouched() {
 }
 
 #[test]
+fn delete_project_reports_cleanup_error_after_catalog_removal() {
+    let data = tmp("cleanup-error");
+    let mut store = Store::open(&data).unwrap();
+    let p1 = pid(1);
+    let p2 = pid(2);
+    seed_project(&mut store, &p1, "One");
+    seed_project(&mut store, &p2, "Two");
+    let channel = store.channel_in_project(&p1, "main").unwrap().unwrap().id;
+
+    // Replace the project DB directory with a regular file so remove_dir_all
+    // fails after the catalog rows have already been deleted.
+    let p1_dir = data.join("Projects").join(p1.to_string());
+    fs::remove_dir_all(&p1_dir).unwrap();
+    fs::write(&p1_dir, "not a directory").unwrap();
+
+    let deleted = store
+        .delete_project(&p1)
+        .unwrap()
+        .expect("catalog deletion should commit");
+    assert_eq!(deleted.channels, vec![channel]);
+    let err = deleted
+        .cleanup_error
+        .expect("filesystem cleanup failure must be reported");
+    assert!(
+        err.contains("failed to remove project data"),
+        "unexpected error: {err}"
+    );
+    assert!(store.project(&p1).unwrap().is_none());
+    assert!(store.project(&p2).unwrap().is_some());
+}
+
+#[test]
 fn delete_active_project_among_two_keeps_other() {
     let data = tmp("active");
     let mut store = Store::open(&data).unwrap();
