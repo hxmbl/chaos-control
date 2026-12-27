@@ -143,7 +143,7 @@ fn delete_project_retains_channels_and_defers_cleanup_error() {
 
 #[test]
 fn delete_project_removes_its_scoped_mode_overrides() {
-    use chaos_core::execution_mode::{ExecutionMode, ModeScope};
+    use chaos_core::execution_mode::{ExecutionMode, ModeChange, ModeScope};
 
     let data = tmp("modes");
     let mut store = Store::open(&data).unwrap();
@@ -153,6 +153,7 @@ fn delete_project_removes_its_scoped_mode_overrides() {
     seed_project(&mut store, &p2, "Two");
     let now: Millis = 1_000_000;
     let p1_channel = store.channel_in_project(&p1, "main").unwrap().unwrap().id;
+    let p2_channel = store.channel_in_project(&p2, "main").unwrap().unwrap().id;
 
     // A dead project's override must not revive when the folder reopens:
     // the project id is reused from .chaos/project.toml.
@@ -174,7 +175,9 @@ fn delete_project_removes_its_scoped_mode_overrides() {
             now,
         )
         .unwrap();
-    // The other project's override survives the deletion.
+    // The other project's overrides survive the deletion. Both a project-
+    // scoped and a chat-scoped row are seeded so the preservation assertion
+    // also detects an implementation that deletes every chat-scoped override.
     store
         .set_mode_override(
             ModeScope::Project,
@@ -184,6 +187,32 @@ fn delete_project_removes_its_scoped_mode_overrides() {
             now,
         )
         .unwrap();
+    store
+        .set_mode_override(
+            ModeScope::Chat,
+            &p2_channel.to_string(),
+            Some(ExecutionMode::Yolo),
+            "hx",
+            now,
+        )
+        .unwrap();
+    // Audit history is retained even for the deleted project's scopes.
+    for (scope, scope_id) in [
+        (ModeScope::Project, p1.as_str().to_string()),
+        (ModeScope::Chat, p1_channel.to_string()),
+    ] {
+        store
+            .record_mode_change(&ModeChange {
+                id: 0,
+                scope,
+                scope_id,
+                old_mode: None,
+                new_mode: Some(ExecutionMode::Yolo),
+                actor: "hx".into(),
+                changed_at: now,
+            })
+            .unwrap();
+    }
 
     let gone = store.delete_project(&p1).unwrap();
     assert!(gone.is_some());
@@ -191,9 +220,23 @@ fn delete_project_removes_its_scoped_mode_overrides() {
     let overrides = store.mode_overrides().unwrap();
     assert_eq!(
         overrides.len(),
-        1,
-        "only the other project's override remains: {overrides:?}"
+        2,
+        "only the other project's overrides remain: {overrides:?}"
     );
-    assert_eq!(overrides[0].scope, ModeScope::Project);
-    assert_eq!(overrides[0].scope_id, p2.as_str());
+    assert!(
+        overrides
+            .iter()
+            .any(|o| o.scope == ModeScope::Project && o.scope_id == p2.as_str()),
+        "p2 project override must survive: {overrides:?}"
+    );
+    assert!(
+        overrides
+            .iter()
+            .any(|o| o.scope == ModeScope::Chat && o.scope_id == p2_channel.to_string()),
+        "p2 chat override must survive: {overrides:?}"
+    );
+    let changes = store.mode_changes().unwrap();
+    assert_eq!(changes.len(), 2, "audit rows must survive: {changes:?}");
+    assert!(changes.iter().any(|c| c.scope_id == p1.as_str()));
+    assert!(changes.iter().any(|c| c.scope_id == p1_channel.to_string()));
 }

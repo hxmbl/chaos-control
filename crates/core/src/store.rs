@@ -4064,24 +4064,27 @@ fn forget_empty_project_core(
     if !forgettable {
         return Ok(None);
     }
+    // All deletions commit in one transaction: a failure mid-way must not
+    // leave the catalog half-deleted while the caller sees an error.
+    let tx = core.unchecked_transaction()?;
     // caller checked no messages and provides channels; delete core records
-    core.execute(
+    tx.execute(
         "DELETE FROM project_members WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM roster WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM roster_seeded WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM chat_members WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = chats.id)",
         [],
     )?;
@@ -4089,18 +4092,19 @@ fn forget_empty_project_core(
     // override must not survive the forget either (STRM-920). The project's
     // chat-scope overrides go with its channels.
     exec_ignore_missing_table(
-        core,
+        &tx,
         "DELETE FROM execution_mode_overrides WHERE scope = 'project' AND scope_id = ?1",
         [project.as_str()],
     )?;
     for channel in channels {
         exec_ignore_missing_table(
-            core,
+            &tx,
             "DELETE FROM execution_mode_overrides WHERE scope = 'chat' AND scope_id = ?1",
             [channel.0.to_string()],
         )?;
     }
-    core.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
+    tx.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
+    tx.commit()?;
     Ok(Some(channels.to_vec()))
 }
 
@@ -4123,7 +4127,9 @@ fn exec_ignore_missing_table(
 /// `unclaimed_import` guard and no message check — it deletes everything.
 /// The caller is responsible for the last-project guard and for removing
 /// the on-disk `Projects/<id>/` directory. `channels` are the project's
-/// channel ids, collected from the project DB before it is removed.
+/// channel ids, collected from the project DB before it is removed. All
+/// deletions run in a single transaction, so a failure leaves the catalog
+/// and the override table unchanged instead of half-deleted.
 fn delete_project_core(
     core: &Connection,
     project: &ProjectId,
@@ -4132,9 +4138,10 @@ fn delete_project_core(
     // Messages and everything hanging off them (mentions, reactions,
     // triggers, obligations) live in the project's own DB which is removed
     // separately. Here we clean the core catalog tables.
+    let tx = core.unchecked_transaction()?;
     for table in ["sessions", "cursors", "batches", "memberships"] {
         exec_ignore_missing_table(
-            core,
+            &tx,
             &format!(
                 "DELETE FROM {table} WHERE channel_id IN
                  (SELECT id FROM channels WHERE project_id = ?1)"
@@ -4148,19 +4155,19 @@ fn delete_project_core(
     // audit log in execution_mode_changes stays as history. Channels live in
     // the project DB, so their ids come from the caller.
     exec_ignore_missing_table(
-        core,
+        &tx,
         "DELETE FROM execution_mode_overrides WHERE scope = 'project' AND scope_id = ?1",
         [project.as_str()],
     )?;
     for channel in channels {
         exec_ignore_missing_table(
-            core,
+            &tx,
             "DELETE FROM execution_mode_overrides WHERE scope = 'chat' AND scope_id = ?1",
             [channel.0.to_string()],
         )?;
     }
     exec_ignore_missing_table(
-        core,
+        &tx,
         "DELETE FROM channels WHERE project_id = ?1",
         [project.as_str()],
     )?;
@@ -4172,22 +4179,23 @@ fn delete_project_core(
         "chat_members",
     ] {
         exec_ignore_missing_table(
-            core,
+            &tx,
             &format!("DELETE FROM {table} WHERE project_id = ?1"),
             [project.as_str()],
         )?;
     }
     // Clean up orphaned chats (chats with no members).
     exec_ignore_missing_table(
-        core,
+        &tx,
         "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = chats.id)",
         [],
     )?;
     exec_ignore_missing_table(
-        core,
+        &tx,
         "DELETE FROM projects WHERE id = ?1",
         [project.as_str()],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
