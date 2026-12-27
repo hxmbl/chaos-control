@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-agent-client-protocol = { version = "3.5.0", features = ["process", "stdio", "unstable_protocol_v2"] }
+agent-client-protocol = { version = "5.10.0", features = ["process", "stdio", "unstable_protocol_v2", "unstable_token_usage"] }
 rmcp = { version = "3.7.0", features = ["server", "transport-streamable-http-server", "macros"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }

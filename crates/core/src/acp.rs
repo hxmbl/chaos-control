@@ -50,8 +50,11 @@ use std::{
 };
 
 use agent_client_protocol::{
-    self as acp, Agent, Client, ConnectTo, ConnectionTo, DynConnectTo,
-    schema::{ProtocolVersion, v1, v2},
+    self as acp, Agent, Client, ConnectTo, DynConnectTo,
+    schema::{MaybeUndefined, ProtocolVersion},
+    v1::ConnectionTo as V1ConnectionTo,
+    v1::schema as v1,
+    v2::schema as v2,
 };
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
@@ -67,6 +70,10 @@ use crate::protected_paths::{
     self, PathClassification, PathMatchContext, ProtectedPathsHandle, operation_from_acp_kind,
 };
 use crate::types::{BatchId, ChannelId, MemberId};
+use crate::usage::{
+    CumulativeUsage, FieldUpdate, ModelCallUsage, ModelUsage, SessionUsageUpdate, TokenUsage,
+    UsageCost,
+};
 
 /// How to reach the agent process.
 pub trait AcpTransport: Send + Sync {
@@ -365,7 +372,12 @@ pub(crate) fn model_option(config_options: &serde_json::Value) -> Option<ModelOp
         }
     }
     Some(ModelOption {
-        config_id: pick.get("id")?.as_str()?.to_string(),
+        // v1 spells the key `id`; the v2 draft spells it `configId`.
+        config_id: pick
+            .get("id")
+            .or_else(|| pick.get("configId"))?
+            .as_str()?
+            .to_string(),
         current: pick
             .get("currentValue")
             .and_then(|v| v.as_str())
@@ -431,9 +443,9 @@ async fn discover_v1(
     };
     let send_main = send.clone();
     let result = Client
-        .builder()
+        .v1()
         .name("chaos-control")
-        .connect_with(transport, async move |conn: ConnectionTo<Agent>| {
+        .connect_with(transport, async move |conn: V1ConnectionTo<Agent>| {
             let init = conn
                 .send_request(
                     v1::InitializeRequest::new(ProtocolVersion::V1)
@@ -776,6 +788,204 @@ fn v1_mcp_servers(kind: ChatToolsTransport, ep: &ChatToolsEndpoint) -> Vec<v1::M
             )]
         }
         ChatToolsTransport::None => Vec::new(),
+    }
+}
+
+pub(crate) fn token_usage_from_parts(
+    total_tokens: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    thought_tokens: Option<u64>,
+    cached_read_tokens: Option<u64>,
+    cached_write_tokens: Option<u64>,
+) -> TokenUsage {
+    TokenUsage {
+        total_tokens,
+        input_tokens,
+        output_tokens,
+        thought_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+    }
+}
+
+pub(crate) fn field_from_maybe<T: Clone>(value: &MaybeUndefined<T>) -> FieldUpdate<T> {
+    match value {
+        MaybeUndefined::Undefined => FieldUpdate::Unchanged,
+        MaybeUndefined::Null => FieldUpdate::Clear,
+        MaybeUndefined::Value(value) => FieldUpdate::Set(value.clone()),
+    }
+}
+
+fn usage_cost(amount: f64, currency: &str) -> UsageCost {
+    UsageCost {
+        amount,
+        currency: Arc::from(currency),
+    }
+}
+
+fn cumulative_usage_v1(value: &v1::CumulativeUsage) -> CumulativeUsage {
+    let usage = token_usage_from_parts(
+        value.usage.total_tokens,
+        value.usage.input_tokens,
+        value.usage.output_tokens,
+        value.usage.thought_tokens,
+        value.usage.cached_read_tokens,
+        value.usage.cached_write_tokens,
+    );
+    let models = value
+        .models
+        .as_ref()
+        .map(|models| {
+            models
+                .iter()
+                .map(|model| ModelUsage {
+                    model: Arc::from(model.model.as_str()),
+                    usage: token_usage_from_parts(
+                        model.usage.total_tokens,
+                        model.usage.input_tokens,
+                        model.usage.output_tokens,
+                        model.usage.thought_tokens,
+                        model.usage.cached_read_tokens,
+                        model.usage.cached_write_tokens,
+                    ),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    CumulativeUsage { usage, models }
+}
+
+/// Normalise a v1 `usage_update` into a protocol-neutral session snapshot
+/// patch. The session's model, when known, attributes the reported cost.
+pub(crate) fn session_usage_v1(
+    update: &v1::UsageUpdate,
+    session_model: Option<&Arc<str>>,
+) -> SessionUsageUpdate {
+    SessionUsageUpdate {
+        model: session_model
+            .map(|model| FieldUpdate::Set(model.clone()))
+            .unwrap_or(FieldUpdate::Unchanged),
+        used_tokens: FieldUpdate::Set(update.used),
+        context_size: FieldUpdate::Set(update.size),
+        cost: match &update.cost {
+            Some(cost) => FieldUpdate::Set(usage_cost(cost.amount, &cost.currency)),
+            None => FieldUpdate::Unchanged,
+        },
+        cumulative: match &update.cumulative_usage {
+            MaybeUndefined::Undefined => FieldUpdate::Unchanged,
+            MaybeUndefined::Null => FieldUpdate::Clear,
+            MaybeUndefined::Value(value) => FieldUpdate::Set(cumulative_usage_v1(value)),
+        },
+    }
+}
+
+/// Normalise a v1 `token_usage` update into one model-call record.
+pub(crate) fn model_call_usage_v1(
+    token: &v1::TokenUsage,
+    turn: Option<BatchId>,
+    session_model: Option<&Arc<str>>,
+) -> ModelCallUsage {
+    let model = token
+        .model
+        .as_deref()
+        .map(Arc::from)
+        .or_else(|| session_model.cloned());
+    ModelCallUsage {
+        turn,
+        model,
+        usage: token_usage_from_parts(
+            token.usage.total_tokens,
+            token.usage.input_tokens,
+            token.usage.output_tokens,
+            token.usage.thought_tokens,
+            token.usage.cached_read_tokens,
+            token.usage.cached_write_tokens,
+        ),
+    }
+}
+
+fn cumulative_usage_v2(value: &v2::CumulativeUsage) -> CumulativeUsage {
+    let usage = token_usage_from_parts(
+        value.usage.total_tokens,
+        value.usage.input_tokens,
+        value.usage.output_tokens,
+        value.usage.thought_tokens,
+        value.usage.cached_read_tokens,
+        value.usage.cached_write_tokens,
+    );
+    let models = value
+        .models
+        .as_ref()
+        .map(|models| {
+            models
+                .iter()
+                .map(|model| ModelUsage {
+                    model: Arc::from(model.model.as_str()),
+                    usage: token_usage_from_parts(
+                        model.usage.total_tokens,
+                        model.usage.input_tokens,
+                        model.usage.output_tokens,
+                        model.usage.thought_tokens,
+                        model.usage.cached_read_tokens,
+                        model.usage.cached_write_tokens,
+                    ),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    CumulativeUsage { usage, models }
+}
+
+/// Normalise a v2 `usage_update` patch. Omitted fields stay unchanged, null
+/// clears them, and a value replaces them.
+pub(crate) fn session_usage_v2(
+    update: &v2::UsageUpdate,
+    session_model: Option<&Arc<str>>,
+) -> SessionUsageUpdate {
+    SessionUsageUpdate {
+        model: session_model
+            .map(|model| FieldUpdate::Set(model.clone()))
+            .unwrap_or(FieldUpdate::Unchanged),
+        used_tokens: field_from_maybe(&update.used),
+        context_size: field_from_maybe(&update.size),
+        cost: match &update.cost {
+            MaybeUndefined::Undefined => FieldUpdate::Unchanged,
+            MaybeUndefined::Null => FieldUpdate::Clear,
+            MaybeUndefined::Value(cost) => {
+                FieldUpdate::Set(usage_cost(cost.amount, &cost.currency))
+            }
+        },
+        cumulative: match &update.cumulative_usage {
+            MaybeUndefined::Undefined => FieldUpdate::Unchanged,
+            MaybeUndefined::Null => FieldUpdate::Clear,
+            MaybeUndefined::Value(value) => FieldUpdate::Set(cumulative_usage_v2(value)),
+        },
+    }
+}
+
+/// Normalise a v2 `token_usage` update into one model-call record.
+pub(crate) fn model_call_usage_v2(
+    token: &v2::TokenUsage,
+    turn: Option<BatchId>,
+    session_model: Option<&Arc<str>>,
+) -> ModelCallUsage {
+    let model = token
+        .model
+        .as_deref()
+        .map(Arc::from)
+        .or_else(|| session_model.cloned());
+    ModelCallUsage {
+        turn,
+        model,
+        usage: token_usage_from_parts(
+            token.usage.total_tokens,
+            token.usage.input_tokens,
+            token.usage.output_tokens,
+            token.usage.thought_tokens,
+            token.usage.cached_read_tokens,
+            token.usage.cached_write_tokens,
+        ),
     }
 }
 
@@ -1197,13 +1407,19 @@ async fn run_v1(
     let t_main = tracker.clone();
     let session_cwd = req.cwd.clone();
     let protected_paths = req.protected_paths.clone();
+    // The model the session runs, once session/new reported it. Used to
+    // attribute usage updates that omit the model field.
+    let session_model = Arc::new(Mutex::new(None::<Arc<str>>));
+    let session_model_notif = session_model.clone();
+    let session_model_connect = session_model.clone();
 
     let result = Client
-        .builder()
+        .v1()
         .name("chaos-control")
         .on_receive_notification(
             async move |n: v1::SessionNotification, _cx| {
                 let mut out = Vec::new();
+                let session_model = session_model_notif.lock().expect("lock").clone();
                 {
                     let mut t = t_notif.lock().expect("lock");
                     if t.turn.is_some() && is_turn_content(&n.update) {
@@ -1235,6 +1451,19 @@ async fn run_v1(
                         }
                         v1::SessionUpdate::ToolCallUpdate(update) if t.turn.is_some() => {
                             t.observe_v1_tool_call_update(update);
+                        }
+                        v1::SessionUpdate::UsageUpdate(update) => {
+                            out.push(AgentEvent::SessionUsage(session_usage_v1(
+                                update,
+                                session_model.as_ref(),
+                            )));
+                        }
+                        v1::SessionUpdate::TokenUsage(token) => {
+                            out.push(AgentEvent::ModelCallUsage(model_call_usage_v1(
+                                token,
+                                t.turn,
+                                session_model.as_ref(),
+                            )));
                         }
                         _ => {}
                     }
@@ -1277,16 +1506,19 @@ async fn run_v1(
             },
             acp::on_receive_request!(),
         )
-        .connect_with(transport, async move |conn: ConnectionTo<Agent>| {
+        .connect_with(transport, async move |conn: V1ConnectionTo<Agent>| {
             let fail = |e: AgentError| {
                 if let Some(tx) = ready_for_main.lock().expect("lock").take() {
                     let _ = tx.send(Err(e));
                 }
             };
+            let client_capabilities = v1::ClientCapabilities::new().session(
+                v1::ClientSessionCapabilities::new().token_usage(v1::TokenUsageCapabilities::new()),
+            );
             let init = match conn
                 .send_request(
                     v1::InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(v1::ClientCapabilities::new())
+                        .client_capabilities(client_capabilities)
                         .client_info(v1::Implementation::new(
                             "chaos-control",
                             env!("CARGO_PKG_VERSION"),
@@ -1349,6 +1581,7 @@ async fn run_v1(
                 }
                 ModelPlan::Keep { current, applied } => (current, applied),
             };
+            *session_model_connect.lock().expect("lock") = current.clone();
             let models = offered.map(|o| o.models).unwrap_or_default();
             let model_note = model_outcome(model.as_deref(), &models, applied);
             let info = SessionInfo {
@@ -1647,5 +1880,131 @@ mod tests {
                 with_server_session(v1_req(Some("mcp__chaos-control__chat_context"), Some(kind)));
             assert!(v1_chat_tool_allow(&req).is_none(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn v1_token_usage_frame_normalizes_and_falls_back_to_session_model() {
+        let update: v1::SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "token_usage",
+            "usage": {
+                "totalTokens": 120,
+                "inputTokens": 90,
+                "outputTokens": 30,
+                "thoughtTokens": 5,
+                "cachedReadTokens": 40,
+                "cachedWriteTokens": 10
+            },
+            "model": "provider/model-a"
+        }))
+        .unwrap();
+        let v1::SessionUpdate::TokenUsage(token) = update else {
+            panic!("expected token_usage");
+        };
+        let fallback: Arc<str> = Arc::from("session-model");
+        let call = model_call_usage_v1(&token, Some(BatchId(7)), Some(&fallback));
+        assert_eq!(call.turn, Some(BatchId(7)));
+        assert_eq!(call.model.as_deref(), Some("provider/model-a"));
+        assert_eq!(
+            call.usage,
+            TokenUsage {
+                total_tokens: 120,
+                input_tokens: Some(90),
+                output_tokens: Some(30),
+                thought_tokens: Some(5),
+                cached_read_tokens: Some(40),
+                cached_write_tokens: Some(10),
+            }
+        );
+
+        let update: v1::SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "token_usage",
+            "usage": {"totalTokens": 10}
+        }))
+        .unwrap();
+        let v1::SessionUpdate::TokenUsage(token) = update else {
+            panic!("expected token_usage");
+        };
+        let call = model_call_usage_v1(&token, None, Some(&fallback));
+        assert_eq!(call.model.as_deref(), Some("session-model"));
+        assert_eq!(call.usage.total_tokens, 10);
+        assert_eq!(call.usage.input_tokens, None);
+    }
+
+    #[test]
+    fn v1_usage_update_frame_normalizes_cost_cumulative_and_model() {
+        let update: v1::SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "usage_update",
+            "used": 53000,
+            "size": 200000,
+            "cost": {"amount": 0.045, "currency": "USD"},
+            "cumulativeUsage": {
+                "totalTokens": 170,
+                "inputTokens": 120,
+                "outputTokens": 50,
+                "models": [{
+                    "model": "gpt-x",
+                    "usage": {"totalTokens": 170, "inputTokens": 120, "outputTokens": 50}
+                }]
+            }
+        }))
+        .unwrap();
+        let v1::SessionUpdate::UsageUpdate(update) = update else {
+            panic!("expected usage_update");
+        };
+        let model: Arc<str> = Arc::from("gpt-x");
+        let parsed = session_usage_v1(&update, Some(&model));
+        assert_eq!(parsed.model, FieldUpdate::Set(model));
+        assert_eq!(parsed.used_tokens, FieldUpdate::Set(53000));
+        assert_eq!(parsed.context_size, FieldUpdate::Set(200000));
+        assert_eq!(
+            parsed.cost,
+            FieldUpdate::Set(UsageCost {
+                amount: 0.045,
+                currency: "USD".into(),
+            })
+        );
+        let FieldUpdate::Set(cumulative) = parsed.cumulative else {
+            panic!("expected cumulative usage");
+        };
+        assert_eq!(cumulative.usage.total_tokens, 170);
+        assert_eq!(cumulative.usage.input_tokens, Some(120));
+        assert_eq!(cumulative.usage.output_tokens, Some(50));
+        assert_eq!(cumulative.models.len(), 1);
+        assert_eq!(cumulative.models[0].model.as_ref(), "gpt-x");
+        assert_eq!(cumulative.models[0].usage.total_tokens, 170);
+    }
+
+    #[test]
+    fn model_option_reads_the_v2_config_id_spelling() {
+        let options = serde_json::json!([{
+            "configId": "model",
+            "name": "Model",
+            "type": "select",
+            "category": "model",
+            "currentValue": "gpt-6-luna",
+            "options": [{"value": "gpt-6-luna", "name": "6 Luna"}]
+        }]);
+        let option = model_option(&options).expect("model option");
+        assert_eq!(option.config_id, "model");
+        assert_eq!(option.current.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(option.models.len(), 1);
+        assert_eq!(option.models[0].id.as_deref(), Some("gpt-6-luna"));
+    }
+
+    #[test]
+    fn v1_usage_update_without_cost_leaves_it_unchanged() {
+        let update: v1::SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "usage_update",
+            "used": 10,
+            "size": 100
+        }))
+        .unwrap();
+        let v1::SessionUpdate::UsageUpdate(update) = update else {
+            panic!("expected usage_update");
+        };
+        let parsed = session_usage_v1(&update, None);
+        assert_eq!(parsed.cost, FieldUpdate::Unchanged);
+        assert_eq!(parsed.model, FieldUpdate::Unchanged);
+        assert_eq!(parsed.cumulative, FieldUpdate::Unchanged);
     }
 }

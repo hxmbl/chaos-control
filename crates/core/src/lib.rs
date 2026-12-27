@@ -14,6 +14,8 @@
 //! - [`approval_rules`]: CC-owned approval grants and stored rules (STRM-925).
 //! - [`knowledge`]: persistent project knowledge, one Markdown file per
 //!   topic under `.chaos/knowledge/` (STRM-674).
+//! - [`usage`]: harness-reported token usage and cost, normalised across
+//!   protocols and stored per session and per model call (STRM-1004).
 //! - [`host`]: the in-process runtime behind the [`host::Core`] handle.
 //! - [`fake`]: a scripted ACP agent for tests.
 //!
@@ -45,4 +47,5 @@ pub mod reaction;
 pub mod roster;
 pub mod store;
 pub mod types;
+pub mod usage;
 pub mod worktree;

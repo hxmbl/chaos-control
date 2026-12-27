@@ -22,8 +22,9 @@
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::{
-    self as acp, Agent, Client, DynConnectTo, InitializeOutcome, V2ConnectionTo,
-    schema::{MaybeUndefined, ProtocolVersion, v2},
+    self as acp, Agent, Client, DynConnectTo,
+    schema::{MaybeUndefined, ProtocolVersion},
+    v2::{ConnectionTo as V2ConnectionTo, InitializeOutcome, schema as v2},
 };
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
@@ -304,7 +305,7 @@ fn select_allow_v2(req: &v2::RequestPermissionRequest) -> v2::RequestPermissionR
 }
 
 fn v2_cancelled() -> v2::RequestPermissionResponse {
-    v2::RequestPermissionResponse::new(v2::RequestPermissionOutcome::Cancelled)
+    v2::RequestPermissionResponse::new(v2::CancelledPermissionOutcome::new().into())
 }
 
 fn now_ms() -> u64 {
@@ -594,6 +595,11 @@ async fn run(
     let (t_notif, t_main) = (tracker.clone(), tracker.clone());
     let (ev_notif, ev_main) = (events.clone(), events.clone());
     let session_cwd = cwd.clone();
+    // The model the session runs, once session/new reported it. Used to
+    // attribute usage updates that omit the model field.
+    let session_model = Arc::new(Mutex::new(None::<Arc<str>>));
+    let session_model_notif = session_model.clone();
+    let session_model_connect = session_model.clone();
     // Set once the session is handed out; only then do exits become events.
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let started_main = started.clone();
@@ -615,6 +621,7 @@ async fn run(
         .on_receive_notification(
             async move |n: v2::UpdateSessionNotification, _cx: V2ConnectionTo<Agent>| {
                 let mut out = Vec::new();
+                let session_model = session_model_notif.lock().expect("lock").clone();
                 {
                     let mut t = t_notif.lock().expect("lock");
                     match &n.update {
@@ -709,6 +716,19 @@ async fn run(
                                     });
                                 }
                             }
+                        }
+                        v2::SessionUpdate::UsageUpdate(update) => {
+                            out.push(AgentEvent::SessionUsage(crate::acp::session_usage_v2(
+                                update,
+                                session_model.as_ref(),
+                            )));
+                        }
+                        v2::SessionUpdate::TokenUsage(token) => {
+                            out.push(AgentEvent::ModelCallUsage(crate::acp::model_call_usage_v2(
+                                token,
+                                t.turn,
+                                session_model.as_ref(),
+                            )));
                         }
                         _ => {}
                     }
@@ -821,6 +841,7 @@ async fn run(
                 }
                 crate::acp::ModelPlan::Keep { current, applied } => (current, applied),
             };
+            *session_model_connect.lock().expect("lock") = current.clone();
             let models = offered.map(|o| o.models).unwrap_or_default();
             let model_note = crate::adapter::model_outcome(model.as_deref(), &models, applied);
             send_ready(Ready::Session(SessionInfo {
@@ -1121,5 +1142,57 @@ mod tests {
                 with_server_session(v2_req(Some("mcp__chaos-control__chat_context"), Some(kind)));
             assert!(v2_chat_tool_allow(&req).is_none(), "{label}");
         }
+    }
+
+    #[test]
+    fn v2_usage_frames_normalize_patches_and_model_calls() {
+        let update: v2::SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "usage_update",
+            "used": 10,
+            "cost": {"amount": 1.25, "currency": "USD"}
+        }))
+        .unwrap();
+        let v2::SessionUpdate::UsageUpdate(update) = update else {
+            panic!("expected usage_update");
+        };
+        let parsed = crate::acp::session_usage_v2(&update, None);
+        assert_eq!(parsed.used_tokens, crate::usage::FieldUpdate::Set(10));
+        assert_eq!(parsed.context_size, crate::usage::FieldUpdate::Unchanged);
+        assert_eq!(
+            parsed.cost,
+            crate::usage::FieldUpdate::Set(crate::usage::UsageCost {
+                amount: 1.25,
+                currency: "USD".into(),
+            })
+        );
+        assert_eq!(parsed.cumulative, crate::usage::FieldUpdate::Unchanged);
+
+        let clear: v2::SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "usage_update",
+            "used": null
+        }))
+        .unwrap();
+        let v2::SessionUpdate::UsageUpdate(clear) = clear else {
+            panic!("expected usage_update");
+        };
+        let parsed = crate::acp::session_usage_v2(&clear, None);
+        assert_eq!(parsed.used_tokens, crate::usage::FieldUpdate::Clear);
+        assert_eq!(parsed.context_size, crate::usage::FieldUpdate::Unchanged);
+
+        let token: v2::SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "token_usage",
+            "usage": {"totalTokens": 12, "inputTokens": 9, "outputTokens": 3}
+        }))
+        .unwrap();
+        let v2::SessionUpdate::TokenUsage(token) = token else {
+            panic!("expected token_usage");
+        };
+        let fallback: Arc<str> = Arc::from("session-model");
+        let call = crate::acp::model_call_usage_v2(&token, Some(BatchId(3)), Some(&fallback));
+        assert_eq!(call.turn, Some(BatchId(3)));
+        assert_eq!(call.model.as_deref(), Some("session-model"));
+        assert_eq!(call.usage.total_tokens, 12);
+        assert_eq!(call.usage.input_tokens, Some(9));
+        assert_eq!(call.usage.output_tokens, Some(3));
     }
 }

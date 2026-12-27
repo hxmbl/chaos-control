@@ -166,8 +166,9 @@ The selected version is cached per adapter, so later sessions skip straight to
 it. Everything on v2 is labelled `acp/v2-draft`. **claude-agent-acp 0.97.0
 selects ACP v2 when it is offered** (recorded live, signed out:
 `crates/core/tests/fixtures/claude-agent-acp-0.97.0-v2-live.ndjson`).
-codex-acp 0.16.0 answers v1. An agent config can turn the v2 offer off
-(`"acp_v2": false`).
+codex-acp 0.16.0 answers v1; **codex-acp 2.18.0 selects ACP v2 when it is
+offered** (live-verified 2026-12-27, signed in). An agent config can turn the
+v2 offer off (`"acp_v2": false`).
 
 ACP has no standard steering or queueing, so `STEER` and `QUEUE` are never set
 for ACP. On v1, vendor extensions that offer them (claude-agent-acp's
@@ -701,6 +702,25 @@ cannot overwrite it.
   requests record the rule in `approval_rule_hits` (`cc_request_id`,
   `rule_id`, `action`) and the log, and count as resolved for the replay
   guard. Tests: `approval_rules.rs` unit tests, `tests/approval_grants.rs`.
+- **Harness usage (STRM-1004).** ACP `usage_update` (context used/size,
+  optional cumulative `cost` and `cumulativeUsage`) and per-model-call
+  `token_usage` updates are normalised by the adapter into protocol-neutral
+  `AgentEvent::SessionUsage` / `AgentEvent::ModelCallUsage` events; other
+  harnesses can emit the same events later. The v1 client advertises
+  `session.tokenUsage` so agents send per-call `token_usage`; the v2 draft
+  carries the same update shapes. Core stores them in the project's
+  `agents.db`: `session_usage` keeps the latest snapshot per agent × channel
+  (a reopen starts a fresh snapshot), and `model_call_usage` keeps one row per
+  reported model call (turn, optional model, token breakdown). When a
+  per-call update omits `model`, the session's configured model is used as
+  the attribution. A harness that sends no usage updates writes nothing.
+  Live-verified 2026-12-27 with **codex-acp 2.18.0** (ACP v2 selected,
+  signed in, `INITIAL_AGENT_MODE=read-only`): `token_usage` arrives with
+  total/input/output/thought/cachedRead/cachedWrite tokens (no `model` field)
+  and `usage_update` with `used`/`size`; no `cost` on the ChatGPT plan. The
+  capability matrix row below pins the verified version. Tests: `usage.rs`
+  unit tests, `tests/usage.rs` (v1 + v2 parsing/storage, no-usage harness,
+  ignored live codex-acp check).
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,
@@ -737,6 +757,7 @@ not real-orchestrator evidence.
 | Approval grants and rules (`approval_rules.rs`, `host.rs`, STRM-925/1012) | `request_decision` computes `grantable` (not chat_mcp, not delegated, path classification present, no protected targets/reason, concrete command for unclassified ops, provider allow-once exists); stored allow/ask/deny rules evaluate only when grantable; card grants `grant:once/session/always` and provider `always` map to a one-time allow plus a stored rule in `approval_rules`; grants never apply to protected paths (922), side-effect gates (923) or delegated contexts (744) | Auto-decided: `Selected` allow-once/reject with `actor=rule:<id>`; card grants: `Selected` provider one-time choice plus `approval_rules` row; outcomes recorded by adapters as before; hit recorded in `approval_rule_hits` | `approval_rules.rs` unit tests (segments, glob, precedence, protected/delegated exemption, input parsing); `tests/approval_grants.rs` (session grant answered once then reused without a card, protected paths always ask and refuse grant tokens, command pattern allow/deny/revoke, agent-scoped always grant + protected still asks, chat_mcp gate never grantable) |
 | Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
+| Harness usage (`usage_update`, `token_usage`; STRM-1004) | ACP v1/v2 parse `usage_update` (used/size, optional cost/cumulativeUsage) and `token_usage` (per-call token counts + optional model) into normalised `SessionUsage` / `ModelCallUsage` events; v1 advertises `session.tokenUsage` | Informational, not an approval path: stored in project `agents.db` (`session_usage` per agent × channel; `model_call_usage` per call) and logged; no mode or permission decision reads it | Session context used/size, cost amount/currency, cumulative total; per-call token breakdown, optional model, turn | Live verification 2026-12-27: **codex-acp 2.18.0** (ACP v2 selected, signed in, read-only pin) arrived with `token_usage` total/input/output/thought/cachedRead/cachedWrite (no model field; attributed to configured session model) and `usage_update` used/size; no cost on the ChatGPT plan. `tests/usage.rs` covers v1+v2 parsing/storage, fallback model attribution, and a harness that sends none; `usage.rs` unit tests cover patches/cost/cumulative. |
 | `ask-all` / `accept-edits` | No mode handling or `session/set_mode`/mode-config mutation in product code; no permission-mode API in adapters | Supported by adapter/code+test evidence; no mode API used, no auto-answer | n/a | Scope decision 2026-11-20; `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` asserts no `session/set_mode` sent on ACP replay; `tests/opencode_v2_approval.rs` `v2_no_mode_setting_requests_sent` asserts no mode endpoint is called, and `v2_permission_not_auto_answered_without_user_decision` asserts no auto-reply/outcome without a user decision. Real V2 probe (opencode v2.3.2 local `serve`): `/api/session/mode` and `/api/session/set_mode` exist (400 missing `sessionID`, not 404); CC never calls them. Hx signed off on this evidence bar for STRM-612 slice (4) on 2026-11-21. |
 
 ### Retained ACP guarantees
@@ -1023,6 +1044,10 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   goes red, one note, no retry).
 - **Recorded:** codex-acp 0.16.0 v1 (`session/new` needs sign-in) and
   claude-agent-acp 0.97.0 answering a v1-only client.
+- **Live usage:** codex-acp 2.18.0, signed in, read-only pin, over the selected
+  ACP v2 draft: per-call `token_usage` and session `usage_update` arrived and
+  were stored by `tests/usage.rs` (`live_codex_acp_2_18_reports_per_call_usage`,
+  ignored by default).
 - **Against the fake only:** agent output, keyed message and tool-call
   upserts, auto-allowed permission requests and cancel over v2
   (`tests/v2.rs`).
