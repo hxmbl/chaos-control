@@ -647,7 +647,17 @@ impl RuntimeApprovalBroker {
                         .into(),
                 );
             }
-            Arc::from(choice)
+            // CC owns the memory on this path too: a provider's lasting deny
+            // is answered once with its one-time reject, never remembered by
+            // the harness.
+            if request.choices.is_reject_always_choice(choice) {
+                request
+                    .choices
+                    .reject_once_choice()
+                    .ok_or_else(|| "provider offered no one-time reject choice".to_string())?
+            } else {
+                Arc::from(choice)
+            }
         };
         let decided_at = self.clock.now();
         let rule = match new_rule {
@@ -1049,6 +1059,10 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                         }
                     }
                     if let Some((rule, _)) = &auto {
+                        // The adapter records the provider outcome after
+                        // replying (first recorder wins); `auto_resolved` keeps
+                        // the replay guard closed in this process and the hit
+                        // row persists which rule decided it.
                         chaos_log::log_with(
                             chaos_log::Level::Info,
                             "chaos-core.approval",
@@ -2102,6 +2116,82 @@ mod approval_tests {
         assert!(broker.rules_snapshot().is_empty());
         let err = broker.request_decision(late).await.unwrap_err();
         assert!(err.message.as_ref().contains("retired"), "{}", err.message);
+    }
+
+    /// Review follow-up: on an always-ask request (protected path), a
+    /// provider's lasting reject is answered once with its one-time reject and
+    /// the card never offers lasting provider options.
+    #[tokio::test]
+    async fn non_grantable_request_maps_provider_reject_always_to_one_time_reject() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::in_memory_for_tests(
+            events_tx,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+        let mut req = request();
+        req.cc_request_id = ApprovalId::from("req-protected-reject-always");
+        req.choices = ApprovalChoices::ProviderOptions {
+            options: vec![
+                crate::approval::ProviderOption {
+                    id: Arc::from("allow"),
+                    label: None,
+                    kind: Some(Arc::from("allow_once")),
+                    raw: None,
+                },
+                crate::approval::ProviderOption {
+                    id: Arc::from("deny-once"),
+                    label: None,
+                    kind: Some(Arc::from("reject_once")),
+                    raw: None,
+                },
+                crate::approval::ProviderOption {
+                    id: Arc::from("deny-always"),
+                    label: None,
+                    kind: Some(Arc::from("reject_always")),
+                    raw: None,
+                },
+            ],
+        };
+        req.context = Some(serde_json::json!({
+            "path_policy": {
+                "decision": "approval",
+                "reason": "protected_path",
+                "targets": ["/work/.git/hooks/pre-commit"],
+                "matched": ["**/.git/hooks"]
+            }
+        }));
+        let card_ids: Vec<String> = crate::approval::card_choices(&req)
+            .into_iter()
+            .map(|choice| choice.id.to_string())
+            .collect();
+        assert!(
+            !card_ids.contains(&"deny-always".to_string()),
+            "{card_ids:?}"
+        );
+        assert!(card_ids.contains(&"deny-once".to_string()), "{card_ids:?}");
+        let request_broker = broker.clone();
+        let pending = tokio::spawn(async move { request_broker.request_decision(req).await });
+        let event = events_rx.recv().await.expect("approval event");
+        let CoreEvent::ApprovalRequested(request) = event else {
+            panic!("unexpected event");
+        };
+        assert!(!request.grantable);
+        assert!(
+            broker
+                .resolve(&request.cc_request_id, "grant:always")
+                .is_err()
+        );
+        broker
+            .resolve(&request.cc_request_id, "deny-always")
+            .unwrap();
+        let decision = pending.await.unwrap().unwrap();
+        assert_eq!(
+            decision.decision,
+            ApprovalDecisionKind::Selected {
+                choice: Arc::from("deny-once")
+            }
+        );
     }
 }
 

@@ -695,7 +695,9 @@ cannot overwrite it.
   with a delegation marker in their context (STRM-744: grants never carry
   across a delegation), and unclassified/fetch/unknown requests always ask —
   no rule or grant applies, the card offers no grant buttons, and the broker
-  rejects grant tokens and lasting provider choices for them. Auto-decided
+  refuses grant tokens and lasting allow choices (a provider's lasting reject
+  is answered once with its one-time reject, never remembered by the harness)
+  for them. Auto-decided
   requests record the rule in `approval_rule_hits` (`cc_request_id`,
   `rule_id`, `action`) and the log, and count as resolved for the replay
   guard. Tests: `approval_rules.rs` unit tests, `tests/approval_grants.rs`.

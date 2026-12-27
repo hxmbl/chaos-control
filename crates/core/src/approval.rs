@@ -310,7 +310,12 @@ pub fn card_choices(request: &ApprovalRequest) -> Vec<CardChoice> {
             .collect(),
         ApprovalChoices::ProviderOptions { options } => options
             .iter()
-            .filter(|option| option.kind.as_deref() != Some("allow_always"))
+            .filter(|option| {
+                !matches!(
+                    option.kind.as_deref(),
+                    Some("allow_always" | "reject_always")
+                )
+            })
             .map(|option| CardChoice {
                 id: option.id.clone(),
                 label: Arc::from(request.choices.choice_label(&option.id)),

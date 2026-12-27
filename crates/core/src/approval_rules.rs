@@ -130,7 +130,9 @@ pub struct ApprovalRule {
 impl ApprovalRule {
     pub fn matches(&self, request: &ApprovalRequest) -> bool {
         // Allow rules never apply to protected paths, side-effect gates or
-        // delegated requests. Deny/ask rules are restrictions, so they may.
+        // delegated requests. Deny/ask rules are restrictions and may match
+        // here; the broker only evaluates stored rules when `grants_apply_to`
+        // holds, so protected/chat/delegated gates always surface and ask.
         if self.action == RuleAction::Allow && !grants_apply_to(request) {
             return false;
         }
