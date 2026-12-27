@@ -75,6 +75,11 @@ pub trait AcpTransport: Send + Sync {
     fn probe(&self) -> Probe;
     /// A fresh connection (spawns a process for a real agent).
     fn connect(&self) -> Result<DynConnectTo<Client>, AgentError>;
+    /// A fresh connection carrying the stable harness id. Transports can use
+    /// it to pin harness-specific session behavior before first use.
+    fn connect_for_harness(&self, _harness: &str) -> Result<DynConnectTo<Client>, AgentError> {
+        self.connect()
+    }
     /// The agent binary, when this transport spawns one (used to recognise
     /// harnesses that need setup before a session, like Devin).
     fn command(&self) -> Option<&std::path::Path> {
@@ -107,9 +112,18 @@ impl AcpTransport for SpawnTransport {
     }
 
     fn connect(&self) -> Result<DynConnectTo<Client>, AgentError> {
+        self.connect_for_harness("unknown")
+    }
+
+    fn connect_for_harness(&self, harness: &str) -> Result<DynConnectTo<Client>, AgentError> {
+        let mut env = self.env.clone();
+        if harness == "codex" {
+            env.retain(|(key, _)| key != "INITIAL_AGENT_MODE");
+            env.push(("INITIAL_AGENT_MODE".to_string(), "read-only".to_string()));
+        }
         let config = acp::AcpAgentConfig::new(self.command.clone())
             .args(self.args.clone())
-            .envs(self.env.iter().cloned())
+            .envs(env.iter().cloned())
             .envs(crate::proxy_env::loopback_exclusions(&self.env));
         let mut agent = acp::AcpAgent::new(config);
         if let Some(path) = self.record.clone() {
@@ -181,6 +195,7 @@ pub enum ChatToolsPreference {
 
 pub struct AcpAdapter {
     transport: Arc<dyn AcpTransport>,
+    harness: Arc<str>,
     prefer_v2: bool,
     chat_tools: ChatToolsPreference,
     /// The version the agent selected last time (1 or 2).
@@ -194,9 +209,15 @@ pub struct AcpAdapter {
 }
 
 impl AcpAdapter {
+    pub fn harness(mut self, harness: impl Into<Arc<str>>) -> Self {
+        self.harness = harness.into();
+        self
+    }
+
     pub fn new(transport: Arc<dyn AcpTransport>) -> Self {
         AcpAdapter {
             transport,
+            harness: Arc::from("unknown"),
             prefer_v2: true,
             chat_tools: ChatToolsPreference::Auto,
             negotiated: Mutex::new(None),
@@ -268,10 +289,11 @@ impl AgentAdapter for AcpAdapter {
     fn open(&self, req: OpenSession) -> BoxFuture<'_, Result<Arc<dyn AgentSession>, AgentError>> {
         Box::pin(async move {
             self.before_start(&req.cwd);
+            let harness = self.harness.clone();
             let cached = self.negotiated_version();
             if self.prefer_v2 && cached != Some(1) {
                 match crate::acp_v2::open(
-                    self.transport.connect()?,
+                    self.transport.connect_for_harness(&harness)?,
                     &req,
                     self.chat_tools,
                     self.model.clone(),
@@ -289,8 +311,9 @@ impl AgentAdapter for AcpAdapter {
                 }
             }
             let session = open_v1(
-                self.transport.connect()?,
+                self.transport.connect_for_harness(&harness)?,
                 req,
+                harness,
                 self.chat_tools,
                 self.model.clone(),
             )
@@ -971,6 +994,7 @@ async fn v1_broker_answer(
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
+    harness: &str,
     broker: Arc<dyn ApprovalBroker>,
     classification: &PathClassification,
     kind: OperationKind,
@@ -1016,6 +1040,7 @@ async fn v1_broker_answer(
             "path_policy": classification,
             "operation_kind": kind.as_str(),
             "project": project.as_ref().map(|p| p.as_str()),
+            "harness": harness,
         })),
         grantable: false,
     };
@@ -1127,6 +1152,7 @@ async fn answer_v1(
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
+    harness: &str,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
     policy: &ProtectedPathsHandle,
     cwd: &std::path::Path,
@@ -1149,6 +1175,7 @@ async fn answer_v1(
                 agent,
                 channel,
                 turn,
+                harness,
                 broker,
                 &classification,
                 kind,
@@ -1163,6 +1190,7 @@ async fn answer_v1(
 async fn open_v1(
     transport: DynConnectTo<Client>,
     req: OpenSession,
+    harness: Arc<str>,
     pref: ChatToolsPreference,
     model: Option<Arc<str>>,
 ) -> Result<Arc<dyn AgentSession>, AgentError> {
@@ -1176,6 +1204,7 @@ async fn open_v1(
     tokio::spawn(run_v1(
         transport,
         req,
+        harness,
         pref,
         model,
         tracker,
@@ -1196,6 +1225,7 @@ async fn open_v1(
 async fn run_v1(
     transport: DynConnectTo<Client>,
     req: OpenSession,
+    harness: Arc<str>,
     pref: ChatToolsPreference,
     model: Option<Arc<str>>,
     tracker: Arc<Mutex<Tracker>>,
@@ -1293,6 +1323,7 @@ async fn run_v1(
                             agent,
                             channel,
                             turn,
+                            &harness,
                             approval_broker.clone(),
                             &protected_paths,
                             &session_cwd,

@@ -518,6 +518,7 @@ impl Default for AdapterOptions {
 /// The adapter for one member: `command args` spoken over `transport`,
 /// running `model` (`None`: the harness default).
 pub fn adapter_for(
+    harness: &str,
     transport: Transport,
     command: PathBuf,
     args: Vec<String>,
@@ -532,6 +533,7 @@ pub fn adapter_for(
                 env: opts.env,
                 record: opts.record,
             }))
+            .harness(harness)
             .prefer_v2(opts.acp_v2)
             .chat_tools(opts.chat_tools)
             .model(model),
@@ -561,6 +563,7 @@ impl Detected {
     ) -> Arc<dyn crate::adapter::AgentAdapter> {
         let opts = self.preset.with_launch_env(opts);
         adapter_for(
+            self.preset.id,
             self.preset.transport,
             self.command.clone(),
             self.args.clone(),

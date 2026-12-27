@@ -128,10 +128,12 @@ impl Harness {
     ) -> Member {
         let fake = FakeAgent::new(script);
         let f = fake.clone();
-        let adapter = Arc::new(AcpAdapter::new(Arc::new(FnTransport(
-            format!("fake:{handle}"),
-            move || fake::in_process(f.clone()),
-        ))));
+        let adapter = Arc::new(
+            AcpAdapter::new(Arc::new(FnTransport(format!("fake:{handle}"), move || {
+                fake::in_process(f.clone())
+            })))
+            .harness("codex"),
+        );
         let member = self
             .core
             .add_agent(

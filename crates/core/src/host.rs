@@ -108,7 +108,7 @@ pub struct HostConfig {
     pub bridge: Option<BridgeCommand>,
     /// Working directory for agents that don't set their own.
     pub default_cwd: PathBuf,
-    /// Providers with a live-verified execution-mode contract (STRM-920
+    /// Harness/provider pairs with a live-verified execution-mode contract (STRM-920
     /// slice 1). Defaults to [`crate::execution_mode::LIVE_VERIFIED_PROVIDERS`]
     /// (empty until a harness and protocol version are verified live);
     /// anything not listed fails closed and modes have no effect on it.
@@ -538,10 +538,16 @@ impl RuntimeApprovalBroker {
         &self,
         request: &ApprovalRequest,
     ) -> Option<(ExecutionMode, OperationKind)> {
+        let harness = request
+            .context
+            .as_ref()
+            .and_then(|c| c.get("harness"))
+            .and_then(|v| v.as_str());
+        let verified_key = harness.map(|h| format!("{}:{}", request.provider.as_str(), h));
         if !self
             .mode_verified_providers
             .iter()
-            .any(|p| p == request.provider.as_str())
+            .any(|p| verified_key.as_deref() == Some(p.as_str()))
         {
             return None;
         }

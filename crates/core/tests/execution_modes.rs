@@ -2,8 +2,8 @@
 //! through the approval broker. Modes only loosen the baseline for operations
 //! the 922/923/925 hard edges already consider safe — a hard edge always asks
 //! in every mode, rules win in every mode, and unknown kinds fail closed.
-//! Live verification of a real harness is pending, so tests pin the ACP v1
-//! provider as mode-verified through the same setter startup uses.
+//! Tests pin the verified `(ACP v1, codex)` harness key through the same host
+//! config startup uses.
 
 mod common;
 
@@ -17,12 +17,10 @@ use chaos_core::{
 use common::*;
 use serde_json::{Value, json};
 
-/// The harness with the ACP v1 provider pinned as mode-verified (live
-/// verification of a real harness is pending; tests pin it through the same
-/// host config startup uses).
+/// The harness with the `(ACP v1, codex)` pair pinned as mode-verified.
 async fn harness_with_modes() -> Harness {
     Harness::new_with_config(chaos_core::host::HostConfig {
-        mode_verified_providers: vec!["acp_v1".to_string()],
+        mode_verified_providers: vec!["acp_v1:codex".to_string()],
         ..Default::default()
     })
     .await
