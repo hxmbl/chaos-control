@@ -27,8 +27,8 @@ use crate::{
     mention_highlight::KnownMentions,
     settings,
     store::{
-        ApprovalRulesSetting, ChatStore, MemberPingAnswers, NicknamesSetting, PingAnswersSetting,
-        ProtectedPathsSetting,
+        ApprovalRulesSetting, ChatStore, MemberPingAnswers, ModeSetting, NicknamesSetting,
+        PingAnswersSetting, ProtectedPathsSetting,
     },
 };
 
@@ -93,6 +93,7 @@ enum PaneInputs {
         protected_paths: Option<ProtectedPathsSetting>,
         approval_rules: Option<ApprovalRulesSetting>,
         nicknames: Option<NicknamesSetting>,
+        mode: Option<ModeSetting>,
     },
     Other,
 }
@@ -124,6 +125,7 @@ fn pane_inputs(store: &ChatStore, content: Option<&PaneContent>) -> PaneInputs {
             protected_paths: store.protected_paths(),
             approval_rules: store.approval_rules(),
             nicknames: store.nicknames(),
+            mode: store.mode_setting(),
         },
         _ => PaneInputs::Other,
     }
@@ -939,17 +941,28 @@ impl PaneHost {
     fn mode_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.theme();
         let well = t.glass().well;
-        let setting = self.store.read(cx).mode_setting();
+        let (setting, open_project) = {
+            let store = self.store.read(cx);
+            (store.mode_setting(), store.open_project_id())
+        };
         let about: SharedString = match &setting {
             None => "Execution modes (Ask all / Accept edits / YOLO). Not available yet: no agents are running.".into(),
             Some(s) => {
-                let project_override = s
-                    .overrides
-                    .iter()
-                    .find(|o| o.scope == chaos_core::execution_mode::ModeScope::Project);
+                // Only the open project's own override describes "this
+                // project"; another project's project-scope override must not
+                // show up here.
+                let project_override = open_project.as_ref().and_then(|project| {
+                    s.overrides.iter().find(|o| {
+                        o.scope == chaos_core::execution_mode::ModeScope::Project
+                            && o.scope_id == project.as_str()
+                    })
+                });
                 let current = match project_override {
                     Some(o) => format!("this project: {}", o.mode.label()),
-                    None => "this project: default (Ask all)".to_string(),
+                    // With no project override the effective mode is inherited
+                    // (workspace or model default may win before ask-all); do
+                    // not label it "Ask all".
+                    None => "this project: inherited (no project override)".to_string(),
                 };
                 let changes = if s.changes.is_empty() {
                     "no mode changes yet".to_string()

@@ -1137,27 +1137,32 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 } else {
                     if request.grantable {
                         let rules = self.rules_snapshot();
-                        match approval_rules::evaluate(&rules, &request) {
+                        // A stored rule governs the request even when it cannot
+                        // be answered automatically (an ask rule, or a deny with
+                        // no reject choice): the mode fallback must not take over
+                        // a decision the rules reserved for a human.
+                        let governed = match approval_rules::evaluate(&rules, &request) {
                             RuleDecision::Allow(rule) => {
                                 if let Some(choice) = request.choices.allow_once_choice() {
                                     auto = Some((AutoDecision::Rule(Box::new(rule)), choice));
                                 }
+                                true
                             }
                             RuleDecision::Deny(rule) => {
                                 if let Some(choice) = request.choices.reject_choice() {
                                     auto = Some((AutoDecision::Rule(Box::new(rule)), choice));
                                 }
+                                true
                             }
-                            RuleDecision::Ask { .. } => {}
-                        }
-                        // STRM-920 slice 1: when no stored rule decided the
-                        // request, the execution mode may auto-allow it. Rules
-                        // win in every mode — an explicit ask rule still asks,
-                        // and deny/allow rules keep their decision — and the
-                        // mode only ever auto-allows requests `grants_apply_to`
-                        // has already cleared of every hard edge (protected
-                        // paths, side-effect chat gates, delegated work).
-                        if auto.is_none()
+                            RuleDecision::Ask { rule } => rule.is_some(),
+                        };
+                        // STRM-920 slice 1: only when no stored rule governs the
+                        // request may the execution mode auto-allow it. Rules
+                        // win in every mode, and the mode only ever auto-allows
+                        // requests `grants_apply_to` has already cleared of
+                        // every hard edge (protected paths, side-effect chat
+                        // gates, delegated work).
+                        if !governed
                             && let Some((mode, kind)) = self.mode_for_request(&request)
                             && crate::execution_mode::mode_verdict(mode, kind)
                                 == crate::execution_mode::ModeVerdict::Allow
@@ -2629,14 +2634,19 @@ impl Core {
     ) -> Result<Vec<ModeOverride>, String> {
         let scope_id = scope_id.to_string();
         let actor = actor.to_string();
+        let approvals = self.approvals.clone();
         let overrides = self
-            .with_engine(move |engine, now| {
-                engine
+            .with_engine(move |engine, now| -> Result<Vec<ModeOverride>, String> {
+                let overrides = engine
                     .set_execution_mode(now, scope, &scope_id, mode, &actor)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                // Publish in commit order inside the engine actor: a slow or
+                // dropped caller cannot leave the broker on a stale snapshot
+                // after the commit.
+                approvals.replace_mode_overrides(overrides.clone());
+                Ok(overrides)
             })
             .await??;
-        self.approvals.replace_mode_overrides(overrides.clone());
         Ok(overrides)
     }
 

@@ -276,6 +276,11 @@ async fn accept_edits_allows_edits_and_asks_commands() {
     h.say("@bot edit the file").await;
     let outcomes = wait_outcomes(&h, "bot", 1).await;
     assert_eq!(outcomes.len(), 1, "accept-edits allowed the edit");
+    assert!(
+        outcomes[0].to_string().contains("allow"),
+        "the harness got its one-time allow: {}",
+        outcomes[0]
+    );
     h.drain();
     assert!(!h.seen.iter().any(|e| approval_request(e).is_some()));
 
@@ -418,6 +423,79 @@ async fn deny_rules_still_win_in_yolo() {
         "a deny rule auto-decides without a card: {:#?}",
         h.seen
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_rule_still_asks_in_yolo() {
+    let mut h = harness_with_modes().await;
+    let _bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [{"steps": [
+                perm(
+                    "Run tests",
+                    "execute",
+                    json!({"command": "cargo test"}),
+                    Some(vec!["src/main.rs"]),
+                ),
+                {"text": "Done."}
+            ]}]})),
+        )
+        .await;
+
+    // An explicit ask rule governs the request in every mode, yolo included:
+    // the mode fallback must not auto-allow over a decision the rules
+    // reserved for a human.
+    h.core
+        .apply_approval_rule_input("ask cargo test")
+        .await
+        .unwrap();
+    h.core
+        .set_execution_mode(
+            ModeScope::Chat,
+            &chat_scope(&h),
+            Some(ExecutionMode::Yolo),
+            "hx",
+        )
+        .await
+        .unwrap();
+
+    h.say("@bot run the tests").await;
+    h.wait_for("ask rule still asks in yolo", |e| {
+        matches!(e, CoreEvent::ApprovalRequested(_))
+    })
+    .await;
+    // The card is up; nothing was auto-answered.
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert!(
+        outcomes.is_empty(),
+        "no auto-allow over an ask rule: {outcomes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_scope_ids_are_canonicalized() {
+    let h = harness_with_modes().await;
+    // An uppercase, braced UUID names the same project and is stored and
+    // audited in canonical form, so equivalent forms cannot diverge.
+    let upper = format!("{{{}}}", PROJECT.to_uppercase());
+    h.core
+        .set_execution_mode(ModeScope::Project, &upper, Some(ExecutionMode::Yolo), "hx")
+        .await
+        .unwrap();
+
+    let overrides = h.core.mode_overrides().await.unwrap();
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].scope_id, PROJECT);
+    let changes = h.core.mode_changes().await.unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].scope_id, PROJECT);
 }
 
 #[allow(dead_code)]

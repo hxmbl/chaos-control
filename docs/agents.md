@@ -725,9 +725,11 @@ cannot overwrite it.
   by `grants_apply_to`/`hard_edges_clear` (protected paths 922, side-effect
   chat gates 923, delegation 744, missing or protected path classification)
   always ask, and an unclassified operation (command/fetch/unknown kind) with
-  no exposed target path also always asks — `matched.is_empty()` alone does
-  not prove exposure. Stored allow/ask/deny rules are evaluated first and win
-  in every mode. Providers with no live-verified mode contract (the
+  no exposed target path cannot be auto-allowed by a mode —
+  `matched.is_empty()` alone does not prove exposure. Stored allow/ask/deny
+  rules are evaluated first and win in every mode: a matching allow rule can
+  still allow such an operation without a card. Providers with no
+  live-verified mode contract (the
   `HostConfig::mode_verified_providers` list, default
   `execution_mode::LIVE_VERIFIED_PROVIDERS`, currently empty) fail closed:
   modes have no effect on their requests until a harness and protocol version

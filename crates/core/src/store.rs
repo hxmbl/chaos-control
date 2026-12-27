@@ -652,6 +652,64 @@ pub struct Store {
     project_errors: Vec<OpenError>,
 }
 
+/// Sets or clears (None) the mode override at one scope on `c`. The engine's
+/// mode write path runs this and [`record_mode_change_db`] in one transaction,
+/// so a mode change can never commit without its audit entry.
+pub fn set_mode_override_db(
+    c: &Connection,
+    scope: ModeScope,
+    scope_id: &str,
+    mode: Option<ExecutionMode>,
+    updated_by: &str,
+    updated_at: Millis,
+) -> Result<()> {
+    match mode {
+        Some(mode) => {
+            c.execute(
+                "INSERT INTO execution_mode_overrides
+                 (scope, scope_id, mode, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(scope, scope_id) DO UPDATE SET
+                 mode = excluded.mode, updated_by = excluded.updated_by,
+                 updated_at = excluded.updated_at",
+                params![
+                    scope.as_str(),
+                    scope_id,
+                    mode.as_str(),
+                    updated_by,
+                    updated_at as i64
+                ],
+            )?;
+        }
+        None => {
+            c.execute(
+                "DELETE FROM execution_mode_overrides WHERE scope = ?1 AND scope_id = ?2",
+                params![scope.as_str(), scope_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends one audited mode change (STRM-920 item 8) on `c`. Pair with
+/// [`set_mode_override_db`] in one transaction.
+pub fn record_mode_change_db(c: &Connection, change: &ModeChange) -> Result<()> {
+    c.execute(
+        "INSERT INTO execution_mode_changes
+         (scope, scope_id, old_mode, new_mode, actor, changed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            change.scope.as_str(),
+            change.scope_id,
+            change.old_mode.map(|m| m.as_str()),
+            change.new_mode.map(|m| m.as_str()),
+            change.actor,
+            change.changed_at as i64,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Opens the split store in `data_dir` (`core.db` + `Projects/<id>/*.db`).
     /// Migrates from legacy `<data_dir>/core.sqlite` if present and the new
@@ -1192,54 +1250,12 @@ impl Store {
         updated_by: &str,
         updated_at: Millis,
     ) -> rusqlite::Result<()> {
-        self.tx(|conn| -> rusqlite::Result<()> {
-            match mode {
-                Some(mode) => {
-                    conn.execute(
-                        "INSERT INTO execution_mode_overrides
-                         (scope, scope_id, mode, updated_by, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(scope, scope_id) DO UPDATE SET
-                         mode = excluded.mode, updated_by = excluded.updated_by,
-                         updated_at = excluded.updated_at",
-                        params![
-                            scope.as_str(),
-                            scope_id,
-                            mode.as_str(),
-                            updated_by,
-                            updated_at as i64
-                        ],
-                    )?;
-                }
-                None => {
-                    conn.execute(
-                        "DELETE FROM execution_mode_overrides WHERE scope = ?1 AND scope_id = ?2",
-                        params![scope.as_str(), scope_id],
-                    )?;
-                }
-            }
-            Ok(())
-        })
+        self.tx(|conn| set_mode_override_db(conn, scope, scope_id, mode, updated_by, updated_at))
     }
 
     /// Appends one audited mode change (STRM-920 item 8).
     pub fn record_mode_change(&mut self, change: &ModeChange) -> rusqlite::Result<()> {
-        self.tx(|conn| {
-            conn.execute(
-                "INSERT INTO execution_mode_changes
-                 (scope, scope_id, old_mode, new_mode, actor, changed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    change.scope.as_str(),
-                    change.scope_id,
-                    change.old_mode.map(|m| m.as_str()),
-                    change.new_mode.map(|m| m.as_str()),
-                    change.actor,
-                    change.changed_at as i64,
-                ],
-            )?;
-            Ok(())
-        })
+        self.tx(|conn| record_mode_change_db(conn, change))
     }
 
     /// The mode-change audit log, oldest first.

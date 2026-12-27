@@ -3221,6 +3221,14 @@ impl ChatStore {
         })
     }
 
+    /// The project open in the attached core, if any — the scope the Settings
+    /// pane's mode row writes and reads.
+    pub fn open_project_id(&self) -> Option<ct::ProjectId> {
+        self.core
+            .as_ref()
+            .and_then(|a| a.link.open.as_ref().map(|o| o.project.id.clone()))
+    }
+
     /// Reads the mode overrides and the audited change log from core.
     fn load_mode_setting(&mut self, cx: &mut Context<Self>) {
         let Some(attached) = &self.core else {

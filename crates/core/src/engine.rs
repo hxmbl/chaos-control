@@ -769,14 +769,17 @@ impl Engine {
         mode: Option<ExecutionMode>,
         actor: &str,
     ) -> Result<Vec<ModeOverride>, SettingError> {
-        // Validate the scope id names something that exists.
-        match scope {
+        // Validate the scope id names something that exists, and canonicalize
+        // it: equivalent forms (braced/uppercase UUIDs, signed or padded
+        // numbers) must not create divergent overrides or audit rows.
+        let canonical: String = match scope {
             ModeScope::Workspace => {
                 if !scope_id.is_empty() {
                     return Err(SettingError::InvalidModeScope(
                         "workspace scope id must be empty".into(),
                     ));
                 }
+                String::new()
             }
             ModeScope::Model => {
                 let id: i64 = scope_id.parse().map_err(|_| {
@@ -787,6 +790,7 @@ impl Engine {
                         "no such member for model scope".into(),
                     ));
                 }
+                id.to_string()
             }
             ModeScope::Chat => {
                 let id: i64 = scope_id.parse().map_err(|_| {
@@ -797,6 +801,7 @@ impl Engine {
                         "no such channel for chat scope".into(),
                     ));
                 }
+                id.to_string()
             }
             ModeScope::Project => {
                 let Some(project) = ProjectId::parse(scope_id) else {
@@ -809,24 +814,31 @@ impl Engine {
                         "no such project for project scope".into(),
                     ));
                 }
+                project.as_str().to_string()
             }
-        }
+        };
         let old_mode = self
             .store
             .mode_overrides()?
             .into_iter()
-            .find(|o| o.scope == scope && o.scope_id == scope_id)
+            .find(|o| o.scope == scope && o.scope_id == canonical)
             .map(|o| o.mode);
-        self.store
-            .set_mode_override(scope, scope_id, mode, actor, now)?;
-        self.store.record_mode_change(&ModeChange {
+        let change = ModeChange {
             id: 0,
             scope,
-            scope_id: scope_id.to_string(),
+            scope_id: canonical.clone(),
             old_mode,
             new_mode: mode,
             actor: actor.to_string(),
             changed_at: now,
+        };
+        // One transaction: the override and its audit entry commit or roll
+        // back together, so an enabled broker never runs on an unaudited
+        // policy.
+        self.store.tx(|c| -> rusqlite::Result<()> {
+            crate::store::set_mode_override_db(c, scope, &canonical, mode, actor, now)?;
+            crate::store::record_mode_change_db(c, &change)?;
+            Ok(())
         })?;
         self.mode_overrides().map_err(Into::into)
     }
