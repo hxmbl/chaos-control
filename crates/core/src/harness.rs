@@ -386,6 +386,7 @@ fn is_executable_file(p: &Path) -> bool {
 /// own `bin`).
 pub const USUAL_DIRS: &[&str] = &[
     ".local/bin",
+    ".vite-plus/bin",
     ".fx/bin",
     ".opencode/bin",
     ".bun/bin",
@@ -942,6 +943,18 @@ mod tests {
             found[2].command,
             PathBuf::from("/home/hx/.local/bin/vibe-acp")
         );
+    }
+
+    #[test]
+    fn detects_opencode_from_vite_plus_bin() {
+        let files: HashSet<PathBuf> = ["/home/hx/.vite-plus/bin/opencode"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let exists = |p: &Path| files.contains(p);
+        let env = env_with(&files, &["/usr/bin"], &exists);
+        let d = detect_one(preset("opencode").unwrap(), &env).unwrap();
+        assert_eq!(d.command, PathBuf::from("/home/hx/.vite-plus/bin/opencode"));
     }
 
     #[test]
