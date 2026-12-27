@@ -76,7 +76,15 @@ channels from core and #main is the project's own `main` channel:
   discovery and the picker are in
   [docs/agent-adapters.md](docs/agent-adapters.md);
 - the same binary is the stdio MCP bridge for agents that can't take HTTP:
-  `chaos-control mcp-bridge` (URL and token in its environment).
+  `chaos-control mcp-bridge` (URL and token in its environment);
+- **single host (STRM-948).** The first launch holds the OS-backed `app.lock`
+  in the data directory and listens on a private control socket. A second
+  launch attaches to that running host (asks it to show its window, or reopen
+  one if closed) and exits without starting another host. Closing the last
+  window does not stop the room: the host and core keep running in the
+  background until explicit Quit (menu / Cmd+Q), which awaits `Core::shutdown`
+  before exiting. SIGHUP is ignored, so closing the launching terminal does
+  not stop the host either.
 
 Only #main is wired to post through core so far; other channels arrive with
 channel management. The delivery, batching and obligation rules are in

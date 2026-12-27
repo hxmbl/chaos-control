@@ -1,6 +1,6 @@
 # Test the UI without touching an active workspace
 
-The running app locks its data directory to prevent two processes from writing the same session state. Use a fresh directory to keep the development build away from your persisted rooms and agent roster. Also point `CHAOS_CONTROL_AGENTS` at a missing file in that directory, because an existing shell override can otherwise load your usual roster.
+The running app locks its data directory and listens on a private control socket: a second launch with the same data directory attaches to the running host (shows or reopens its window) instead of starting another process. Closing the window leaves the host running in the background; use Quit (or stop the process) to shut it down. Use a fresh directory to keep the development build away from your persisted rooms and agent roster. Also point `CHAOS_CONTROL_AGENTS` at a missing file in that directory, because an existing shell override can otherwise load your usual roster.
 
 The app normally writes logs to its platform log directory, so the command also puts the log in the scratch directory. Once you've installed the [platform dependencies](../../README.md#develop), run this from the repository root:
 

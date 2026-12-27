@@ -93,9 +93,10 @@ Permission mediation is still being finished (STRM-612): native OpenCode v2 asks
 
 `scripts/macos-smoke` launches the bundled dev app with an isolated data
 directory and smoke mode, then verifies the explicit `CHAOS_CONTROL_SMOKE: …`
-stdout markers and a clean exit for both startup-picker scenarios: dismissing
-the picker (stays in the no-project state) and confirming a valid folder
-(opens it as a project). It bundles the dev app first if needed:
+stdout markers and a clean exit for both startup-picker scenarios (dismissing
+the picker, confirming a valid folder) and for a second launch attaching to
+the running host instead of starting another one (STRM-948). It bundles the
+dev app first if needed:
 
 ```sh
 ./scripts/macos-smoke
