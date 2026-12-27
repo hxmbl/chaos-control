@@ -1236,19 +1236,35 @@ async fn apply_plan(
         );
     }
     // Read-only: never edit the user's Git setup. If local
-    // state is not git-excluded, show the exact rules to add.
-    if folder.join(project::DIR).is_dir() && !project::local_state_is_excluded(folder) {
-        crate::debug::log(
-            crate::debug::Level::Warn,
-            "project",
-            format!(
-                "local .chaos/ state is not excluded by git in {}; add these rules \
-                 yourself to .git/info/exclude (local) or .gitignore (repo policy) \
-                 to keep it out of git status:\n{}",
-                folder.display(),
-                project::RECOMMENDED_EXCLUDE_RULES
-            ),
-        );
+    // state is not git-excluded, or knowledge notes are (they are
+    // meant to be shared with the repo), show the exact rules to add.
+    if folder.join(project::DIR).is_dir() {
+        let local_exposed = !project::local_state_is_excluded(folder);
+        let knowledge_hidden = folder.join(project::DIR).join("knowledge").is_dir()
+            && project::knowledge_notes_are_excluded(folder);
+        if local_exposed || knowledge_hidden {
+            let mut problems = Vec::new();
+            if local_exposed {
+                problems.push("local .chaos/ state is not excluded by git");
+            }
+            if knowledge_hidden {
+                problems.push(
+                    ".chaos/knowledge/ notes are git-ignored but are meant to be shared \
+                     with the repo (a blanket .chaos/ rule cannot be negated)",
+                );
+            }
+            crate::debug::log(
+                crate::debug::Level::Warn,
+                "project",
+                format!(
+                    "{} in {}; add these rules yourself to .git/info/exclude (local) \
+                     or .gitignore (repo policy):\n{}",
+                    problems.join("; "),
+                    folder.display(),
+                    project::RECOMMENDED_EXCLUDE_RULES
+                ),
+            );
+        }
     }
     Ok(project)
 }
