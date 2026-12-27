@@ -1623,17 +1623,31 @@ impl Store {
             .into_iter()
             .map(|c| c.id)
             .collect::<Vec<_>>();
+        // Check forgettable BEFORE invoking the callback: if the project has
+        // a folder or is the unclaimed import, it must not be forgotten and
+        // its approval channels must stay open. The callback retires those
+        // channels, so it must only fire when deletion is certain to proceed.
+        let forgettable = self
+            .core
+            .query_row(
+                "SELECT 1 FROM projects WHERE id = ?1 AND root_path IS NULL AND unclaimed_import = 0",
+                [id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !forgettable {
+            return Ok(None);
+        }
         before_delete(&channels);
         let gone = forget_empty_project_core(&self.core, id, &channels)?;
-        if gone.is_some() {
-            self.projects.remove(id);
-            self.channel_project.retain(|_, p| p != id);
-            self.message_project.retain(|_, (p, _)| p != id);
-            self.batch_project.retain(|_, p| p != id);
-            let dir = self.project_dir(id);
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        Ok(gone)
+        self.projects.remove(id);
+        self.channel_project.retain(|_, p| p != id);
+        self.message_project.retain(|_, (p, _)| p != id);
+        self.batch_project.retain(|_, p| p != id);
+        let dir = self.project_dir(id);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(Some(gone))
     }
 
     /// Deletes a project and all its data (STRM-952). Unlike
@@ -4248,20 +4262,11 @@ fn forget_empty_project_core(
     core: &Connection,
     project: &ProjectId,
     channels: &[ChannelId],
-) -> Result<Option<Vec<ChannelId>>> {
-    let forgettable = core
-        .query_row(
-            "SELECT 1 FROM projects WHERE id = ?1 AND root_path IS NULL AND unclaimed_import = 0",
-            [project.as_str()],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !forgettable {
-        return Ok(None);
-    }
+) -> Result<Vec<ChannelId>> {
     // All deletions commit in one transaction: a failure mid-way must not
     // leave the catalog half-deleted while the caller sees an error.
+    // The caller has already verified forgettable (root_path IS NULL and
+    // unclaimed_import = 0) before invoking the before_delete callback.
     let tx = core.unchecked_transaction()?;
     // caller checked no messages and provides channels; delete core records
     tx.execute(
@@ -4301,7 +4306,7 @@ fn forget_empty_project_core(
     }
     tx.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
     tx.commit()?;
-    Ok(Some(channels.to_vec()))
+    Ok(channels.to_vec())
 }
 
 fn exec_ignore_missing_table(

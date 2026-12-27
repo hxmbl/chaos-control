@@ -240,3 +240,77 @@ fn delete_project_removes_its_scoped_mode_overrides() {
     assert!(changes.iter().any(|c| c.scope_id == p1.as_str()));
     assert!(changes.iter().any(|c| c.scope_id == p1_channel.to_string()));
 }
+
+#[test]
+fn forget_ineligible_project_does_not_invoke_callback() {
+    let data = tmp("forget-ineligible");
+    let mut store = Store::open(&data).unwrap();
+    let p1 = pid(1);
+    let p2 = pid(2);
+    // p1 has a root_path set, so it is NOT forgettable (root_path IS NULL required).
+    store
+        .ensure_project(&p1, "One", Some("/some/folder"), 1_000_000)
+        .unwrap();
+    store.ensure_channel(&p1, "main", 1_000_000).unwrap();
+    seed_project(&mut store, &p2, "Two");
+
+    let mut callback_invoked = false;
+    let result = store
+        .forget_empty_project_with(&p1, |_channels| {
+            callback_invoked = true;
+        })
+        .unwrap();
+    assert!(
+        result.is_none(),
+        "ineligible project (has root_path) should not be forgotten"
+    );
+    assert!(
+        !callback_invoked,
+        "before_delete callback must NOT fire for an ineligible project — its approval channels must stay open"
+    );
+    assert!(
+        store.project(&p1).unwrap().is_some(),
+        "project must remain in catalog"
+    );
+}
+
+#[test]
+fn forget_eligible_project_invokes_callback_before_deletion() {
+    let data = tmp("forget-eligible");
+    let mut store = Store::open(&data).unwrap();
+    let p1 = pid(1);
+    let p2 = pid(2);
+    seed_project(&mut store, &p1, "One");
+    seed_project(&mut store, &p2, "Two");
+    let channel = store.channel_in_project(&p1, "main").unwrap().unwrap().id;
+
+    let mut seen_in_callback: Option<Vec<ChannelId>> = None;
+    let mut still_in_catalog = false;
+    let core_db = data.join("core.db");
+    let result = store
+        .forget_empty_project_with(&p1, |channels| {
+            seen_in_callback = Some(channels.to_vec());
+            let conn = rusqlite::Connection::open(&core_db).unwrap();
+            still_in_catalog = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM projects WHERE id = ?1",
+                    [p1.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1;
+        })
+        .unwrap();
+    assert!(
+        still_in_catalog,
+        "callback must run before catalog deletion"
+    );
+    assert_eq!(seen_in_callback, Some(vec![channel]));
+    assert!(
+        result.is_some(),
+        "eligible empty project should be forgotten"
+    );
+    assert_eq!(result.unwrap(), vec![channel]);
+    assert!(store.project(&p1).unwrap().is_none());
+    assert!(store.project(&p2).unwrap().is_some());
+}

@@ -1595,6 +1595,26 @@ impl RuntimeApprovalBroker {
         Ok(())
     }
 
+    /// Restores channels that were retired by `retire_channels` when the
+    /// corresponding deletion did not go through (e.g. the catalog transaction
+    /// failed after the callback fired). Removes the channels from
+    /// `closed_channels` so new approval requests can be registered again.
+    /// Pending requests already cancelled by `retire_channels` are NOT
+    /// restored — the owning agents must re-issue them.
+    fn restore_channels(&self, channels: &[ChannelId]) -> Result<(), ApprovalBrokerError> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        let mut pending_state = self
+            .pending
+            .lock()
+            .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
+        for channel in channels {
+            pending_state.closed_channels.remove(channel);
+        }
+        Ok(())
+    }
+
     /// Drops mode overrides owned by a deleted project and its channels from
     /// the live snapshot. Callers apply this after durable deletion instead of
     /// re-reading the store, so a failed read cannot leave a revoked permissive
@@ -2651,6 +2671,67 @@ mod approval_tests {
                 choice: Arc::from("deny-once")
             }
         );
+    }
+
+    /// `restore_channels` reopens channels retired by `retire_channels` when
+    /// the corresponding deletion failed after the callback fired. New
+    /// requests from restored channels must be registerable again.
+    #[tokio::test]
+    async fn restore_channels_reopens_retired_gate() {
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::new(
+            events_tx,
+            None,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+        let channel = ChannelId(42);
+
+        // Retire the channel: it goes into closed_channels.
+        broker.retire_channels(&[channel]).unwrap();
+
+        // A new request from the retired channel must be rejected.
+        let mut req = request();
+        req.channel = channel;
+        req.cc_request_id = ApprovalId::from("opencode-v2:s1:after-retire");
+        let result = broker.request_decision(req).await;
+        assert!(
+            result.is_err(),
+            "retired channel must reject new requests, got: {result:?}"
+        );
+
+        // Restore the channel: the gate reopens.
+        broker.restore_channels(&[channel]).unwrap();
+
+        // A new request from the restored channel must NOT be rejected as
+        // retired. Spawn it; if it goes to pending we resolve it, if it was
+        // auto-decided or rejected for another reason that's also acceptable
+        // — the key point is it was not rejected as "retired".
+        let mut req2 = request();
+        req2.channel = channel;
+        req2.cc_request_id = ApprovalId::from("opencode-v2:s1:after-restore");
+        let pending_id = req2.cc_request_id.clone();
+        let pending_broker = broker.clone();
+        let handle = tokio::spawn(async move { pending_broker.request_decision(req2).await });
+
+        // Give the task a chance to run, then check: if it's still pending
+        // (not completed), the channel was restored (not retired). If it
+        // completed with a "retired" error, restore failed.
+        tokio::task::yield_now().await;
+        if handle.is_finished() {
+            let result = handle.await.unwrap();
+            if let Err(e) = result {
+                let msg = e.to_string();
+                assert!(
+                    !msg.contains("retired"),
+                    "restored channel should not be rejected as retired, got: {msg}"
+                );
+            }
+        } else {
+            // Still pending — the channel was restored. Resolve to clean up.
+            broker.resolve(&pending_id, "once").unwrap();
+            let _ = handle.await;
+        }
     }
 }
 
@@ -5703,6 +5784,18 @@ impl Actor {
     /// deferred filesystem cleanup error is returned.
     fn delete_project(&mut self, id: &ProjectId, forget_empty: bool) -> Result<bool, String> {
         let approvals = self.approvals.clone();
+        // Collect the channel ids upfront so the broker gate can be restored
+        // if the deletion fails after the callback retired them (e.g. the
+        // catalog transaction errored). The store re-collects them internally;
+        // this copy is only for error recovery.
+        let channels: Vec<ChannelId> = self
+            .engine
+            .store
+            .channels_in_project(id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
         let close_channels = |channels: &[ChannelId]| {
             // Close the broker gate before durable deletion takes effect, so a
             // session still mid-turn cannot select an automatic decision from
@@ -5715,20 +5808,38 @@ impl Actor {
                 );
             }
         };
+        // On any error from the store after the callback may have fired,
+        // restore the broker gate so the retained project keeps its approval
+        // service. Pending requests already cancelled are not restored.
+        let restore_gate = || {
+            if let Err(error) = approvals.restore_channels(&channels) {
+                chaos_log::log(
+                    chaos_log::Level::Warn,
+                    "chaos-core.host",
+                    format!("could not restore approval channels after failed deletion: {error}"),
+                );
+            }
+        };
         let (gone, cleanup_error) = if forget_empty {
-            let gone = self
-                .engine
-                .forget_empty_project_with(id, close_channels)
-                .map_err(|e| e.to_string())?;
+            let gone = match self.engine.forget_empty_project_with(id, close_channels) {
+                Ok(gone) => gone,
+                Err(e) => {
+                    restore_gate();
+                    return Err(e.to_string());
+                }
+            };
             let Some(gone) = gone else {
                 return Ok(false);
             };
             (gone, None)
         } else {
-            let deleted = self
-                .engine
-                .delete_project_with(id, close_channels)
-                .map_err(|e| e.to_string())?;
+            let deleted = match self.engine.delete_project_with(id, close_channels) {
+                Ok(deleted) => deleted,
+                Err(e) => {
+                    restore_gate();
+                    return Err(e.to_string());
+                }
+            };
             let Some(deleted) = deleted else {
                 return Ok(false);
             };
