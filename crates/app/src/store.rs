@@ -425,6 +425,10 @@ struct Attached {
     /// have one), and the last error from saving one.
     member_ping_answers: HashMap<ct::MemberId, Vec<String>>,
     member_ping_answers_error: Option<Arc<str>>,
+    /// The project's visible protected-path list (built-ins + user entries;
+    /// STRM-922), and the last error from adding an entry.
+    protected_paths: Option<chaos_core::protected_paths::ProtectedPathsView>,
+    protected_paths_error: Option<Arc<str>>,
     /// Each linked agent's nicknames (STRM-560; only those that have any),
     /// and the last error from changing one.
     nicknames: HashMap<ct::MemberId, Vec<Arc<str>>>,
@@ -481,6 +485,13 @@ pub fn parse_ping_answers_input(text: &str) -> PingAnswersInput {
         [one] if one.eq_ignore_ascii_case("default") => PingAnswersInput::Reset,
         _ => PingAnswersInput::Entries(entries),
     }
+}
+
+/// The Settings pane's view of the project's protected paths (STRM-922).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedPathsSetting {
+    pub view: chaos_core::protected_paths::ProtectedPathsView,
+    pub error: Option<Arc<str>>,
 }
 
 /// The Settings pane's view of roster members' own ping-answer lists.
@@ -2678,6 +2689,8 @@ impl ChatStore {
             ping_answers_error: None,
             member_ping_answers: HashMap::new(),
             member_ping_answers_error: None,
+            protected_paths: None,
+            protected_paths_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
             held_live: None,
@@ -2686,6 +2699,7 @@ impl ChatStore {
         // Probe the harnesses without a fresh cached list, in the background.
         self.refresh_models(cx);
         self.load_ping_answers(cx);
+        self.load_protected_paths(cx);
         self.load_nicknames(cx);
         self.load_former_project_agents(cx);
         let project_id = self
@@ -2979,6 +2993,119 @@ impl ChatStore {
             is_default: attached.ping_answers.is_none(),
             error: attached.ping_answers_error.clone(),
         })
+    }
+
+    /// The open project's visible protected-path list (built-ins + user
+    /// entries), for Settings. `None` without core.
+    pub fn protected_paths(&self) -> Option<ProtectedPathsSetting> {
+        let attached = self.core.as_ref()?;
+        let view = attached.protected_paths.clone()?;
+        Some(ProtectedPathsSetting {
+            view,
+            error: attached.protected_paths_error.clone(),
+        })
+    }
+
+    /// Reads the open project's protected-path list from core.
+    fn load_protected_paths(&mut self, cx: &mut Context<Self>) {
+        let Some((generation, project)) = self.core.as_ref().and_then(|a| {
+            a.link
+                .open
+                .as_ref()
+                .map(|o| (a.generation, o.project.id.clone()))
+        }) else {
+            return;
+        };
+        self.load_protected_paths_for(generation, project, cx);
+    }
+
+    fn load_protected_paths_for(
+        &mut self,
+        generation: u64,
+        project: ct::ProjectId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attached) = &self.core else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            let result = core.protected_paths(project.clone()).await;
+            this.update(cx, |store, cx| {
+                store.apply_loaded_protected_paths_result(generation, &project, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_loaded_protected_paths_result(
+        &mut self,
+        generation: u64,
+        project: &ct::ProjectId,
+        result: Result<chaos_core::protected_paths::ProtectedPathsView, String>,
+        cx: &mut impl EventSink,
+    ) {
+        if !self.is_current_generation(generation) {
+            return;
+        }
+        let Some(a) = &mut self.core else {
+            return;
+        };
+        if a.generation != generation
+            || a.link
+                .open
+                .as_ref()
+                .is_none_or(|o| &o.project.id != project)
+        {
+            return;
+        }
+        match result {
+            Ok(view) => {
+                a.protected_paths = Some(view);
+                a.protected_paths_error = None;
+            }
+            Err(e) => a.protected_paths_error = Some(Arc::from(e)),
+        }
+        cx.notify();
+    }
+
+    /// Adds one user entry to the open project's protected-path list
+    /// (STRM-922). Core validates it and keeps built-ins in effect; a refusal
+    /// is shown under the field. Returns whether a save was started (blank
+    /// input does nothing).
+    pub fn add_protected_path(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let entry = text.trim();
+        if entry.is_empty() {
+            return false;
+        }
+        let Some(attached) = &mut self.core else {
+            return false;
+        };
+        let entry = entry.to_string();
+        let Some(project) = attached.link.open.as_ref().map(|o| o.project.id.clone()) else {
+            return false;
+        };
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            let result = core.add_protected_path(project, &entry).await;
+            this.update(cx, |store, cx| {
+                let Some(a) = &mut store.core else {
+                    return;
+                };
+                match result {
+                    Ok(view) => {
+                        a.protected_paths = Some(view);
+                        a.protected_paths_error = None;
+                    }
+                    Err(e) => a.protected_paths_error = Some(Arc::from(e)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
     }
 
     /// Reads the open project's ping-answer list from core.
@@ -4529,6 +4656,8 @@ impl ChatStore {
         attached.ping_answers_error = None;
         attached.member_ping_answers.clear();
         attached.member_ping_answers_error = None;
+        attached.protected_paths = None;
+        attached.protected_paths_error = None;
         attached.nicknames.clear();
         attached.nicknames_error = None;
         attached.held_live = Some(Vec::new());
@@ -4543,6 +4672,7 @@ impl ChatStore {
         attached.link.open = Some(open);
         self.core = Some(attached);
         self.load_ping_answers_for(generation, project_id.clone(), cx);
+        self.load_protected_paths_for(generation, project_id.clone(), cx);
         self.load_nicknames_for(generation, project_id.clone(), cx);
         self.load_former_project_agents_for(generation, project_id.clone(), cx);
         self.load_agent_statuses_for(generation, project_id.clone(), channels, cx);
@@ -7282,6 +7412,8 @@ mod apply_core_event_tests {
             ping_answers_error: None,
             member_ping_answers: HashMap::new(),
             member_ping_answers_error: None,
+            protected_paths: None,
+            protected_paths_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
             held_live: None,

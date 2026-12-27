@@ -28,12 +28,19 @@ use agent_client_protocol::{
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::acp::{ChatToolsPreference, Tracker, V2Open, choose_mcp, error_kind};
+use crate::acp::{
+    ChatToolsPreference, TrackedToolCall, Tracker, V2Open, choose_mcp, error_kind,
+    v2_tool_kind_name,
+};
 use crate::adapter::*;
 use crate::approval::{
     ApprovalBroker, ApprovalChoices, ApprovalDecisionKind, ApprovalOperation, ApprovalOutcome,
     ApprovalOutcomeState, ApprovalProvider, ApprovalRequest, ApprovalResolution, ApprovalScope,
     ProviderOption, next_request_id,
+};
+use crate::execution_mode::OperationKind;
+use crate::protected_paths::{
+    self, PathClassification, PathMatchContext, ProtectedPathsHandle, operation_from_acp_kind,
 };
 use crate::types::{BatchId, ChannelId, MemberId};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -176,16 +183,114 @@ fn v2_chat_tool_allow(req: &v2::RequestPermissionRequest) -> Option<v2::RequestP
         })
 }
 
-fn v2_is_read(req: &v2::RequestPermissionRequest) -> bool {
-    let is_read_kind = matches!(
-        &req.subject,
-        Some(v2::RequestPermissionSubject::ToolCall(s))
-            if matches!(
-                &s.tool_call.kind,
-                MaybeUndefined::Value(v2::ToolKind::Read | v2::ToolKind::Search | v2::ToolKind::Think)
-            )
-    );
-    is_read_kind && !v2_is_mcp_origin(req)
+fn v2_subject_tool_call(req: &v2::RequestPermissionRequest) -> Option<&v2::ToolCallUpdate> {
+    match &req.subject {
+        Some(v2::RequestPermissionSubject::ToolCall(s)) => Some(&s.tool_call),
+        _ => None,
+    }
+}
+
+fn v2_subject_tool_call_id(req: &v2::RequestPermissionRequest) -> Option<&v2::ToolCallId> {
+    match &req.subject {
+        Some(v2::RequestPermissionSubject::ToolCall(s)) => Some(&s.tool_call.tool_call_id),
+        Some(v2::RequestPermissionSubject::Command(c)) => c.tool_call_id.as_ref(),
+        _ => None,
+    }
+}
+
+fn v2_operation(
+    req: &v2::RequestPermissionRequest,
+    tracked: Option<&TrackedToolCall>,
+) -> OperationKind {
+    let kind = match &req.subject {
+        Some(v2::RequestPermissionSubject::ToolCall(s)) => match &s.tool_call.kind {
+            MaybeUndefined::Value(k) => Some(v2_tool_kind_name(k)),
+            _ => tracked.and_then(|t| t.kind.clone()),
+        },
+        Some(v2::RequestPermissionSubject::Command(_)) => return OperationKind::Command,
+        _ => return OperationKind::Unknown,
+    };
+    operation_from_acp_kind(kind.as_deref())
+}
+
+fn v2_target_paths(
+    req: &v2::RequestPermissionRequest,
+    tracked: Option<&TrackedToolCall>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(tracked) = tracked {
+        paths.extend(tracked.locations.iter().cloned());
+        if let Some(raw) = &tracked.raw_input {
+            paths.extend(protected_paths::paths_from_raw_input(raw));
+        }
+    }
+    if let Some(call) = v2_subject_tool_call(req) {
+        if let MaybeUndefined::Value(locations) = &call.locations {
+            paths.extend(locations.iter().map(|l| l.path.0.clone()));
+        }
+        if let MaybeUndefined::Value(raw) = &call.raw_input {
+            paths.extend(protected_paths::paths_from_raw_input(raw));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
+    paths
+}
+
+fn v2_path_classification(
+    req: &v2::RequestPermissionRequest,
+    policy: &ProtectedPathsHandle,
+    ctx: &PathMatchContext,
+    tracked: Option<&TrackedToolCall>,
+) -> PathClassification {
+    let operation = v2_operation(req, tracked);
+    let paths = v2_target_paths(req, tracked);
+    policy.classify(operation, &paths, ctx)
+}
+
+/// Whether a v2 ask may take the read auto-allow fast path: a non-MCP
+/// Read/Search whose exposed target path is classified safe. Everything else
+/// (secret/unknown paths, Think/Other, edits, commands) goes to the broker.
+fn v2_is_read(
+    req: &v2::RequestPermissionRequest,
+    policy: &ProtectedPathsHandle,
+    ctx: &PathMatchContext,
+    tracked: Option<&TrackedToolCall>,
+) -> bool {
+    matches!(
+        v2_operation(req, tracked),
+        OperationKind::Read | OperationKind::Search
+    ) && !v2_is_mcp_origin(req)
+        && v2_path_classification(req, policy, ctx, tracked).is_allowed()
+}
+
+fn track_v2_call(tracker: &mut Tracker, call: &v2::ToolCallUpdate) {
+    let entry = tracker
+        .tool_calls
+        .entry(call.tool_call_id.to_string())
+        .or_default();
+    match &call.name {
+        MaybeUndefined::Value(name) => entry.name = Some(name.clone()),
+        MaybeUndefined::Null => entry.name = None,
+        MaybeUndefined::Undefined => {}
+    }
+    match &call.kind {
+        MaybeUndefined::Value(kind) => entry.kind = Some(v2_tool_kind_name(kind)),
+        MaybeUndefined::Null => entry.kind = None,
+        MaybeUndefined::Undefined => {}
+    }
+    match &call.locations {
+        MaybeUndefined::Value(locations) => {
+            entry.locations = locations.iter().map(|l| l.path.0.clone()).collect();
+        }
+        MaybeUndefined::Null => entry.locations.clear(),
+        MaybeUndefined::Undefined => {}
+    }
+    match &call.raw_input {
+        MaybeUndefined::Value(raw) => entry.raw_input = Some(raw.clone()),
+        MaybeUndefined::Null => entry.raw_input = None,
+        MaybeUndefined::Undefined => {}
+    }
 }
 
 fn select_allow_v2(req: &v2::RequestPermissionRequest) -> v2::RequestPermissionResponse {
@@ -218,6 +323,7 @@ async fn v2_broker_answer(
     channel: ChannelId,
     turn: Option<BatchId>,
     broker: Arc<dyn ApprovalBroker>,
+    classification: &PathClassification,
 ) -> v2::RequestPermissionResponse {
     let now = now_ms();
     let cc_request_id = next_request_id("acp-v2", req.session_id.0.as_ref());
@@ -255,7 +361,7 @@ async fn v2_broker_answer(
                 .collect(),
         },
         requested_at: now,
-        context: None,
+        context: Some(serde_json::json!({ "path_policy": classification })),
     };
     let decision = match broker.request_decision(request).await {
         Ok(decision) => decision,
@@ -359,21 +465,27 @@ async fn v2_broker_answer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     req: &v2::RequestPermissionRequest,
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
+    policy: &ProtectedPathsHandle,
+    cwd: &std::path::Path,
+    tracked: Option<&TrackedToolCall>,
 ) -> v2::RequestPermissionResponse {
     if let Some(allow) = v2_chat_tool_allow(req) {
         return allow;
     }
-    if v2_is_read(req) {
+    let ctx = PathMatchContext::from_env(cwd);
+    let classification = v2_path_classification(req, policy, &ctx, tracked);
+    if v2_is_read(req, policy, &ctx, tracked) {
         return select_allow_v2(req);
     }
     match approval_broker {
-        Some(broker) => v2_broker_answer(req, agent, channel, turn, broker).await,
+        Some(broker) => v2_broker_answer(req, agent, channel, turn, broker, &classification).await,
         None => v2_cancelled(),
     }
 }
@@ -445,6 +557,7 @@ pub(crate) async fn open(
         ready_tx,
         events,
         approval_broker,
+        req.protected_paths.clone(),
         agent,
         channel,
     ));
@@ -471,6 +584,7 @@ async fn run(
     ready_tx: oneshot::Sender<Ready>,
     events: EventSink,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
+    protected_paths: ProtectedPathsHandle,
     agent: MemberId,
     channel: ChannelId,
 ) {
@@ -478,6 +592,7 @@ async fn run(
     let ready_main = ready.clone();
     let (t_notif, t_main) = (tracker.clone(), tracker.clone());
     let (ev_notif, ev_main) = (events.clone(), events.clone());
+    let session_cwd = cwd.clone();
     // Set once the session is handed out; only then do exits become events.
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let started_main = started.clone();
@@ -522,6 +637,7 @@ async fn run(
                         // the agent's activity; a later update to it (e.g. status
                         // `completed`) changes neither.
                         v2::SessionUpdate::ToolCallUpdate(call) if t.turn.is_some() => {
+                            track_v2_call(&mut t, call);
                             if t.calls.insert(call.tool_call_id.to_string()) {
                                 t.messages.clear();
                                 if let Some(turn) = t.turn {
@@ -607,12 +723,30 @@ async fn run(
             {
                 let approval_broker = approval_broker.clone();
                 let t_perm = tracker.clone();
+                let session_cwd = session_cwd.clone();
+                let protected_paths = protected_paths.clone();
                 async move |r: v2::RequestPermissionRequest,
                             responder,
                             _cx: V2ConnectionTo<Agent>| {
-                    let turn = t_perm.lock().expect("lock").turn;
-                    responder
-                        .respond(answer(&r, agent, channel, turn, approval_broker.clone()).await)
+                    let (turn, tracked) = {
+                        let tracker = t_perm.lock().expect("lock");
+                        let tracked = v2_subject_tool_call_id(&r)
+                            .and_then(|id| tracker.tool_calls.get(id.0.as_ref()).cloned());
+                        (tracker.turn, tracked)
+                    };
+                    responder.respond(
+                        answer(
+                            &r,
+                            agent,
+                            channel,
+                            turn,
+                            approval_broker.clone(),
+                            &protected_paths,
+                            &session_cwd,
+                            tracked.as_ref(),
+                        )
+                        .await,
+                    )
                 }
             },
             acp::on_receive_request!(),
@@ -830,25 +964,93 @@ mod tests {
         req
     }
 
+    fn v2_ctx() -> PathMatchContext {
+        PathMatchContext::new("/work", Some(std::path::PathBuf::from("/home/me")))
+    }
+
+    fn v2_req_with_path(
+        name: Option<&str>,
+        kind: Option<v2::ToolKind>,
+        path: &str,
+    ) -> v2::RequestPermissionRequest {
+        let mut req = v2_req(name, kind);
+        if let Some(v2::RequestPermissionSubject::ToolCall(s)) = &mut req.subject {
+            s.tool_call.raw_input = MaybeUndefined::Value(serde_json::json!({"path": path}));
+        }
+        req
+    }
+
     #[test]
-    fn v2_read_kind_builtin_name_is_auto_allowed() {
+    fn v2_read_kind_builtin_name_with_safe_path_is_auto_allowed() {
+        let req = v2_req_with_path(Some("Read"), Some(v2::ToolKind::Read), "src/main.rs");
+        let policy = ProtectedPathsHandle::default();
+        assert!(v2_is_read(&req, &policy, &v2_ctx(), None));
+    }
+
+    #[test]
+    fn v2_read_without_exposed_path_fails_closed() {
         let req = v2_req(Some("Read"), Some(v2::ToolKind::Read));
-        assert!(v2_is_read(&req));
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), None));
+    }
+
+    #[test]
+    fn v2_secret_read_fails_closed_to_approval() {
+        let req = v2_req_with_path(Some("Read"), Some(v2::ToolKind::Read), ".env");
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), None));
     }
 
     #[test]
     fn v2_mcp_tool_claiming_read_is_not_auto_allowed() {
-        let req = v2_req(
+        let req = v2_req_with_path(
             Some("mcp__chaos-control__chat_read"),
             Some(v2::ToolKind::Read),
+            "src/main.rs",
         );
-        assert!(!v2_is_read(&req));
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), None));
     }
 
     #[test]
     fn v2_read_kind_without_name_fails_closed() {
-        let req = v2_req(None, Some(v2::ToolKind::Read));
-        assert!(!v2_is_read(&req));
+        let req = v2_req_with_path(None, Some(v2::ToolKind::Read), "src/main.rs");
+        let policy = ProtectedPathsHandle::default();
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), None));
+    }
+
+    #[test]
+    fn v2_tracked_tool_call_supplies_path_for_a_patch_ask() {
+        let req = v2_req(Some("Read"), Some(v2::ToolKind::Read));
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: vec![std::path::PathBuf::from("/work/.env")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v2_path_classification(&req, &policy, &v2_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v2_protected_edit_classification_is_attached_reason() {
+        let req = v2_req_with_path(
+            Some("Edit"),
+            Some(v2::ToolKind::Edit),
+            ".git/hooks/pre-commit",
+        );
+        let policy = ProtectedPathsHandle::default();
+        let classification = v2_path_classification(&req, &policy, &v2_ctx(), None);
+        assert!(classification.needs_approval());
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::ProtectedPath)
+        );
     }
 
     fn with_server_session(mut req: v2::RequestPermissionRequest) -> v2::RequestPermissionRequest {

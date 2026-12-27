@@ -33,6 +33,7 @@ use crate::{
     },
     mcp::{self, Scope, Tokens},
     policy::Policy,
+    protected_paths::{ProtectedPaths, ProtectedPathsHandle, ProtectedPathsView},
     reaction::PingAnswers,
     store::{OpenError, Store},
     types::*,
@@ -295,6 +296,19 @@ enum Cmd {
     /// Re-enters itself after each awaited stage so the actor keeps answering
     /// engine checks; every stage logs its counts (#207).
     Shutdown(oneshot::Sender<()>),
+    /// Replaces the project's user-added protected path entries and updates
+    /// live sessions' shared policy handle (STRM-922).
+    SetProtectedPaths {
+        project: ProjectId,
+        entries: Option<Vec<String>>,
+        reply: oneshot::Sender<Result<ProtectedPaths, String>>,
+    },
+    /// Appends one user entry to the project's protected path list.
+    AddProtectedPath {
+        project: ProjectId,
+        entry: String,
+        reply: oneshot::Sender<Result<ProtectedPaths, String>>,
+    },
 }
 
 /// A model member to add (or re-register at startup): which model, through
@@ -1960,6 +1974,7 @@ impl Core {
             pending_removals: HashMap::new(),
             cleanup_handoffs: Vec::new(),
             shutdown_step: ShutdownStep::Idle,
+            protected_paths: HashMap::new(),
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -2627,6 +2642,53 @@ impl Core {
             force,
         )
         .await
+    }
+
+    /// The open project's visible protected-path list: every built-in entry
+    /// plus user-added entries (STRM-922).
+    pub async fn protected_paths(&self, project: ProjectId) -> Result<ProtectedPathsView, String> {
+        self.with_engine(move |e, _| {
+            e.project_protected_paths(&project)
+                .map(|p| p.view())
+                .map_err(|e| e.to_string())
+        })
+        .await?
+    }
+
+    /// Replaces the project's user-added protected path entries (`None`
+    /// clears them; built-ins always remain) and updates live sessions.
+    pub async fn set_protected_paths(
+        &self,
+        project: ProjectId,
+        entries: Option<Vec<String>>,
+    ) -> Result<ProtectedPathsView, String> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::SetProtectedPaths {
+                project,
+                entries,
+                reply,
+            })
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())?.map(|p| p.view())
+    }
+
+    /// Appends one user entry to the project's protected path list and
+    /// updates live sessions.
+    pub async fn add_protected_path(
+        &self,
+        project: ProjectId,
+        entry: &str,
+    ) -> Result<ProtectedPathsView, String> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::AddProtectedPath {
+                project,
+                entry: entry.to_string(),
+                reply,
+            })
+            .map_err(|_| GONE.to_string())?;
+        wait.await.map_err(|_| GONE.to_string())?.map(|p| p.view())
     }
 
     /// The project's list of reactions that answer a ping, as stored (`["*"]`
@@ -3525,6 +3587,9 @@ struct Actor {
     cleanup_handoffs: Vec<tokio::task::JoinHandle<()>>,
     /// Shutdown step machine (#207): which stage of Cmd::Shutdown ran last.
     shutdown_step: ShutdownStep,
+    /// Shared protected-path policies per project. Open sessions hold a clone
+    /// of the handle, so user additions take effect on their next operation.
+    protected_paths: HashMap<ProjectId, ProtectedPathsHandle>,
 }
 
 /// Shutdown step machine (#207): the Shutdown command re-enters itself after
@@ -3667,6 +3732,35 @@ impl Actor {
         } else {
             Ok(None)
         }
+    }
+
+    /// Updates the project's shared handle in place so already-open sessions
+    /// holding a clone see the new policy on their next operation.
+    fn update_protected_paths_handle(&mut self, project: ProjectId, policy: ProtectedPaths) {
+        if let Some(handle) = self.protected_paths.get(&project) {
+            handle.replace(policy);
+        } else {
+            self.protected_paths
+                .insert(project, ProtectedPathsHandle::new(policy));
+        }
+    }
+
+    /// The shared protected-path handle for `channel`'s project. Reuses an
+    /// existing handle so user additions reach already-open sessions.
+    fn protected_paths_for_channel(&mut self, channel: ChannelId) -> ProtectedPathsHandle {
+        let Some(project) = self.engine.store().project_for_channel(channel) else {
+            return ProtectedPathsHandle::default();
+        };
+        if let Some(handle) = self.protected_paths.get(&project) {
+            return handle.clone();
+        }
+        let policy = self
+            .engine
+            .project_protected_paths(&project)
+            .unwrap_or_default();
+        let handle = ProtectedPathsHandle::new(policy);
+        self.protected_paths.insert(project, handle.clone());
+        handle
     }
 
     /// The cwd for a session on `channel` when no per-channel worktree is
@@ -4373,6 +4467,42 @@ impl Actor {
                     let _ = reply.send(r);
                 });
             }
+            Cmd::SetProtectedPaths {
+                project,
+                entries,
+                reply,
+            } => {
+                let result = self
+                    .engine
+                    .set_project_protected_paths(now, &project, entries.as_deref())
+                    .map_err(|e| e.to_string());
+                if let Ok(policy) = &result {
+                    self.update_protected_paths_handle(project, policy.clone());
+                }
+                let _ = reply.send(result);
+            }
+            Cmd::AddProtectedPath {
+                project,
+                entry,
+                reply,
+            } => {
+                let result = (|| {
+                    let mut entries = self
+                        .engine
+                        .project_protected_paths(&project)
+                        .map_err(|e| e.to_string())?
+                        .custom()
+                        .to_vec();
+                    entries.push(entry);
+                    let policy = self
+                        .engine
+                        .set_project_protected_paths(now, &project, Some(&entries))
+                        .map_err(|e| e.to_string())?;
+                    self.update_protected_paths_handle(project, policy.clone());
+                    Ok::<_, String>(policy)
+                })();
+                let _ = reply.send(result);
+            }
             Cmd::Shutdown(reply) => match self.shutdown_step {
                 // STRM-981 ordering: sessions close first, then deferred
                 // removals run, and only then does the actor stop. A live
@@ -4893,10 +5023,13 @@ impl Actor {
                 self.session_cwd(entry, channel)
             }
         };
+        let handle = entry.handle.clone();
+        let adapter = entry.adapter.clone();
+        let protected_paths = self.protected_paths_for_channel(channel);
         let req = OpenSession {
             agent,
             channel,
-            handle: entry.handle.clone(),
+            handle,
             cwd: cwd.clone(),
             chat_tools: ChatToolsEndpoint {
                 url: self.mcp_url.clone(),
@@ -4905,8 +5038,8 @@ impl Actor {
             },
             events: sink,
             approval_broker: Some(self.approvals.clone()),
+            protected_paths,
         };
-        let adapter = entry.adapter.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = adapter.open(req).await;

@@ -26,7 +26,9 @@ use crate::{
     markdown::ParsedMarkdown,
     mention_highlight::KnownMentions,
     settings,
-    store::{ChatStore, MemberPingAnswers, NicknamesSetting, PingAnswersSetting},
+    store::{
+        ChatStore, MemberPingAnswers, NicknamesSetting, PingAnswersSetting, ProtectedPathsSetting,
+    },
 };
 
 /// Lightweight counters for the pane's render path. STRM-788's profiling
@@ -87,6 +89,7 @@ enum PaneInputs {
     Settings {
         ping_answers: Option<PingAnswersSetting>,
         member_ping_answers: Option<MemberPingAnswers>,
+        protected_paths: Option<ProtectedPathsSetting>,
         nicknames: Option<NicknamesSetting>,
     },
     Other,
@@ -116,6 +119,7 @@ fn pane_inputs(store: &ChatStore, content: Option<&PaneContent>) -> PaneInputs {
         Some(PaneContent::Settings) => PaneInputs::Settings {
             ping_answers: store.ping_answers(),
             member_ping_answers: store.member_ping_answers(),
+            protected_paths: store.protected_paths(),
             nicknames: store.nicknames(),
         },
         _ => PaneInputs::Other,
@@ -161,6 +165,8 @@ pub struct PaneHost {
     ping_input: Entity<TextInput>,
     /// Settings: a roster member's own list (`@handle ✅ 👍`).
     member_ping_input: Entity<TextInput>,
+    /// Settings: add a protected path/glob entry (STRM-922).
+    protected_path_input: Entity<TextInput>,
     /// Settings: an agent's nicknames (`@handle cody -cx`).
     nickname_input: Entity<TextInput>,
     /// Settings: the terminal command to use.
@@ -175,6 +181,8 @@ impl PaneHost {
         let ping_input = cx.new(|cx| TextInput::new("e.g. ✅ 👍, * for any, or default", cx));
         let member_ping_input =
             cx.new(|cx| TextInput::new("e.g. @codex ✅ 👍, or @codex default", cx));
+        let protected_path_input =
+            cx.new(|cx| TextInput::new("e.g. deploy/ or *.secret, then Enter", cx));
         let nickname_input = cx.new(|cx| TextInput::new("e.g. @codex cody, or @codex -cody", cx));
         let terminal_input = cx.new(|cx| {
             let placeholder = if cfg!(target_os = "macos") {
@@ -202,6 +210,17 @@ impl PaneHost {
                     let started = this
                         .store
                         .update(cx, |store, cx| store.set_member_ping_answers(&text, cx));
+                    if started {
+                        input.update(cx, |input, cx| input.clear(cx));
+                    }
+                }
+            }),
+            cx.subscribe(&protected_path_input, |this, input, event, cx| {
+                if let TextInputEvent::Submit = event {
+                    let text = input.read(cx).text().to_string();
+                    let started = this
+                        .store
+                        .update(cx, |store, cx| store.add_protected_path(&text, cx));
                     if started {
                         input.update(cx, |input, cx| input.clear(cx));
                     }
@@ -255,6 +274,7 @@ impl PaneHost {
             markdown: None,
             ping_input,
             member_ping_input,
+            protected_path_input,
             nickname_input,
             terminal_input,
             _subscriptions: subscriptions,
@@ -654,6 +674,7 @@ impl PaneHost {
             )
             .into_any_element(),
             row("Shortcuts", shortcut.into(), true).into_any_element(),
+            self.protected_paths_row(cx),
             self.ping_answers_row(cx),
             self.member_ping_answers_row(cx),
             self.nicknames_row(cx),
@@ -678,13 +699,101 @@ impl PaneHost {
                 .type_style(text::CAPTION)
                 .text_color(t.faint)
                 .child(icon(IconName::GearSix, icons::SM, t.faint))
-                .child("Settings aren't saved between launches yet, except reactions that answer a ping and nicknames (kept with the project and its members).")
+                .child("Settings aren't saved between launches yet, except protected paths, reactions that answer a ping and nicknames (kept with the project and its members).")
                 .into_any_element(),
         ]
     }
 }
 
 impl PaneHost {
+    /// "Protected paths": the built-in protect list plus user-added entries
+    /// (STRM-922) and a field to add one. Edits to protected paths need
+    /// approval in every mode; secret entries also gate reads. Built-ins are
+    /// always in effect and cannot be removed here.
+    fn protected_paths_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.theme();
+        let well = t.glass().well;
+        let setting = self.store.read(cx).protected_paths();
+        let about: SharedString = match &setting {
+            None => "Protected paths are always protected from edits without approval. Not available yet: no agents are running.".into(),
+            Some(s) => {
+                let builtin: Vec<String> = s
+                    .view
+                    .builtin
+                    .iter()
+                    .map(|e| {
+                        if e.reads_need_approval {
+                            format!("{} (reads too)", e.pattern)
+                        } else {
+                            e.pattern.to_string()
+                        }
+                    })
+                    .collect();
+                let custom = if s.view.custom.is_empty() {
+                    "none".to_string()
+                } else {
+                    s.view.custom.join(", ")
+                };
+                format!(
+                    "Edits to these always need approval, in every mode including YOLO; secret entries also need approval to read. Built in: {}. Added by you (edits and reads): {custom}. Type a path or glob and press Enter to add one (defaults stay).",
+                    builtin.join(", ")
+                )
+                .into()
+            }
+        };
+        let available = setting.is_some();
+        let mut column = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(space::X1)
+            .child(
+                div()
+                    .type_style(text::BODY)
+                    .font_weight(text::MEDIUM)
+                    .text_color(if available { t.ink } else { t.muted })
+                    .child("Protected paths"),
+            )
+            .child(
+                div()
+                    .type_style(text::SMALL)
+                    .text_color(t.muted)
+                    .child(about),
+            );
+        if let Some(s) = setting {
+            column = column.child(
+                div()
+                    .px(space::X2)
+                    .py(space::X1)
+                    .rounded(radius::MD)
+                    .border_1()
+                    .border_color(t.faint)
+                    .type_style(text::BODY)
+                    .text_color(t.ink)
+                    .child(self.protected_path_input.clone()),
+            );
+            if let Some(e) = s.error {
+                column = column.child(
+                    div()
+                        .type_style(text::SMALL)
+                        .text_color(t.ink_soft)
+                        .child(SharedString::from(e.to_string())),
+                );
+            }
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(space::X4)
+            .px(space::X3)
+            .py(space::X2)
+            .rounded(radius::MD)
+            .bg(well)
+            .child(column)
+            .into_any_element()
+    }
+
     /// "Reactions that answer a ping": the list in effect for this project
     /// and a field to replace it (emoji or :shortcodes:, `*` for any emoji
     /// but 👀, `default` to go back to ✅ 👍). Core validates; a refusal shows

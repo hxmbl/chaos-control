@@ -184,7 +184,7 @@ async fn v2_permission_read_is_auto_allowed_without_prompt() {
         .agent(
             "bot",
             v2(json!([{"steps": [
-                {"permission_kind": {"title": "List files", "kind": "read", "name": "Read"}},
+                {"permission_kind": {"title": "List files", "kind": "read", "name": "Read", "raw_input": {"path": "src/main.rs"}}},
                 {"text": "Listed files."}
             ]}])),
         )

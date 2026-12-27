@@ -121,6 +121,7 @@ async fn open_replay(
             },
             events: EventSink::new(|_| {}),
             approval_broker: None,
+            protected_paths: Default::default(),
         })
         .await;
     let frames = captured.lock().unwrap().clone();
