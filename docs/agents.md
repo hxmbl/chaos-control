@@ -731,16 +731,15 @@ cannot overwrite it.
   still allow such an operation without a card. Providers with no
   live-verified mode contract (the
   `HostConfig::mode_verified_providers` list, default
-  `execution_mode::LIVE_VERIFIED_PROVIDERS`, currently empty) fail closed:
-  modes have no effect on their requests until a harness and protocol version
-  are verified live. Tests: `execution_mode.rs` unit tests,
-  `tests/execution_modes.rs` (pins the ACP v1 provider through the host
+  `execution_mode::LIVE_VERIFIED_PROVIDERS`) fail closed: the default now
+  enables only `acp_v1:codex`, keyed as `protocol:harness`; every other
+  harness/provider pair remains unsupported. Tests: `execution_mode.rs` unit
+  tests, `tests/execution_modes.rs` (pins `(ACP v1, codex)` through the host
   config); live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in)
   **verified** with its session mode pinned to `read-only`
-  (`INITIAL_AGENT_MODE=read-only` / `session/set_mode`) — asks carry kind +
-  rawInput and the allow round trip works; without the pin it emits no asks
-  and auto-runs (unsupported as configured). Enabling modes is pending the
-  per-harness vs per-provider pinning decision (PR #224).
+  (`INITIAL_AGENT_MODE=read-only`) — asks carry kind + rawInput and the allow
+  round trip works; without the pin it emits no asks and auto-runs
+  (unsupported as configured).
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,

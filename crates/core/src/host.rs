@@ -110,7 +110,7 @@ pub struct HostConfig {
     pub default_cwd: PathBuf,
     /// Harness/provider pairs with a live-verified execution-mode contract (STRM-920
     /// slice 1). Defaults to [`crate::execution_mode::LIVE_VERIFIED_PROVIDERS`]
-    /// (empty until a harness and protocol version are verified live);
+    /// keys use `protocol:harness` (for example `acp_v1:codex`);
     /// anything not listed fails closed and modes have no effect on it.
     pub mode_verified_providers: Vec<String>,
 }

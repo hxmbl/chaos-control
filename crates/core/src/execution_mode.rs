@@ -210,6 +210,16 @@ const fn str_eq(a: &str, b: &str) -> bool {
 }
 
 pub const fn capabilities_for_harness(harness_id: &'static str) -> HarnessModeCapabilities {
+    if str_eq(harness_id, "codex") {
+        return HarnessModeCapabilities {
+            harness_id,
+            ask_all: ModeSupport::Supported,
+            accept_edits: ModeSupport::Supported,
+            yolo: ModeSupport::Supported,
+            target_paths: PathExposure::ProtocolExposed,
+            note: "Verified: codex-acp 2.13.0 ACP v1 with INITIAL_AGENT_MODE=read-only.",
+        };
+    }
     // Fail closed for all modes until a per-harness adapter is verified.
     // STRM-920 requires a capability matrix pinned to harness/protocol version.
     // Path exposure is recorded now for STRM-922's protected-path policy.
@@ -403,6 +413,19 @@ mod tests {
 
     #[test]
     fn path_exposure_is_recorded_for_the_matrix() {
+        let codex = capabilities_for_harness("codex");
+        assert_eq!(
+            codex.support_for(ExecutionMode::AskAll),
+            ModeSupport::Supported
+        );
+        assert_eq!(
+            codex.support_for(ExecutionMode::AcceptEdits),
+            ModeSupport::Supported
+        );
+        assert_eq!(
+            codex.support_for(ExecutionMode::Yolo),
+            ModeSupport::Supported
+        );
         assert_eq!(
             capabilities_for_harness("codex").target_paths,
             PathExposure::ProtocolExposed

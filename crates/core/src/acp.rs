@@ -96,6 +96,19 @@ pub struct SpawnTransport {
     pub record: Option<PathBuf>,
 }
 
+fn pinned_harness_env(harness: &str, env: &[(String, String)]) -> Vec<(String, String)> {
+    if harness != "codex" {
+        return env.to_vec();
+    }
+    let mut pinned = env
+        .iter()
+        .filter(|(key, _)| key != "INITIAL_AGENT_MODE")
+        .cloned()
+        .collect::<Vec<_>>();
+    pinned.push(("INITIAL_AGENT_MODE".to_string(), "read-only".to_string()));
+    pinned
+}
+
 impl AcpTransport for SpawnTransport {
     fn describe(&self) -> String {
         format!("acp: {} {}", self.command.display(), self.args.join(" "))
@@ -116,11 +129,7 @@ impl AcpTransport for SpawnTransport {
     }
 
     fn connect_for_harness(&self, harness: &str) -> Result<DynConnectTo<Client>, AgentError> {
-        let mut env = self.env.clone();
-        if harness == "codex" {
-            env.retain(|(key, _)| key != "INITIAL_AGENT_MODE");
-            env.push(("INITIAL_AGENT_MODE".to_string(), "read-only".to_string()));
-        }
+        let env = pinned_harness_env(harness, &self.env);
         let config = acp::AcpAgentConfig::new(self.command.clone())
             .args(self.args.clone())
             .envs(env.iter().cloned())
@@ -1542,6 +1551,22 @@ fn _assert_connect_to<T: ConnectTo<Client>>() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_harness_env_overrides_initial_agent_mode_only() {
+        let env = vec![
+            ("INITIAL_AGENT_MODE".to_string(), "agent".to_string()),
+            ("KEEP".to_string(), "1".to_string()),
+        ];
+        assert_eq!(
+            pinned_harness_env("codex", &env),
+            vec![
+                ("KEEP".to_string(), "1".to_string()),
+                ("INITIAL_AGENT_MODE".to_string(), "read-only".to_string()),
+            ]
+        );
+        assert_eq!(pinned_harness_env("claude-code", &env), env);
+    }
 
     fn v1_req(name: Option<&str>, kind: Option<v1::ToolKind>) -> v1::RequestPermissionRequest {
         let mut fields = v1::ToolCallUpdateFields::new().title("t");
