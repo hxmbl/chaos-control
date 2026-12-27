@@ -1020,15 +1020,11 @@ impl Store {
         };
         self.tx(|conn| {
             conn.execute(
+                // First writer wins: an outcome is final once recorded.
                 "INSERT INTO approval_outcomes
                  (cc_request_id, state, provider_reply, execution_effect, error, recorded_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(cc_request_id) DO UPDATE SET
-                   state=excluded.state,
-                   provider_reply=excluded.provider_reply,
-                   execution_effect=excluded.execution_effect,
-                   error=excluded.error,
-                   recorded_at=excluded.recorded_at",
+                 ON CONFLICT(cc_request_id) DO NOTHING",
                 params![
                     outcome.cc_request_id.as_str(),
                     state,
@@ -6314,6 +6310,18 @@ mod tests {
         store.record_approval_outcome(&outcome).unwrap();
         let loaded = store.approval_outcomes().unwrap();
 
+        assert_eq!(loaded.get(&outcome.cc_request_id), Some(&outcome));
+
+        // First writer wins: a later outcome for the same id is ignored.
+        store
+            .record_approval_outcome(&ApprovalOutcome {
+                state: ApprovalOutcomeState::Failed,
+                error: Some(Arc::from("late adapter error")),
+                recorded_at: Some(456),
+                ..outcome.clone()
+            })
+            .unwrap();
+        let loaded = store.approval_outcomes().unwrap();
         assert_eq!(loaded.get(&outcome.cc_request_id), Some(&outcome));
     }
 

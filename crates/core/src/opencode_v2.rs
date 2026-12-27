@@ -2551,6 +2551,126 @@ mod tests {
         assert_eq!(broker.cancels(), vec![ApprovalResolution::Disconnect]);
     }
 
+    /// A permission frame that reaches the adapter after its session scope
+    /// retired is rejected by the broker with `NotSent` recorded. The adapter's
+    /// Err arm still tries to record `Failed`; first-writer-wins must keep the
+    /// final persisted state `NotSent` (STRM-867 review follow-up).
+    #[tokio::test]
+    async fn late_permission_after_retirement_keeps_not_sent_outcome() {
+        use crate::engine::CoreEvent;
+        use crate::host::{RuntimeApprovalBroker, SystemClock};
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+
+        let prompted = Arc::new(tokio::sync::Notify::new());
+        let sse_ready = prompted.clone();
+        let app = Router::new()
+            .route(
+                "/api/session",
+                post(|| async { Json(serde_json::json!({ "data": { "id": "s1" } })) }),
+            )
+            .route(
+                "/api/session/s1/prompt",
+                post({
+                    let prompted = prompted.clone();
+                    move || {
+                        let prompted = prompted.clone();
+                        async move {
+                            prompted.notify_one();
+                            Json(serde_json::json!({ "data": {} }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/event",
+                get(move || {
+                    let prompted = sse_ready.clone();
+                    async move {
+                        prompted.notified().await;
+                        let body = concat!(
+                            "data: {\"type\":\"permission.asked\",\"data\":",
+                            "{\"id\":\"p-late\",\"sessionID\":\"s1\",\"action\":\"shell\",",
+                            "\"resources\":[\"echo OK\"]}}\n\n"
+                        );
+                        ([("content-type", "text/event-stream")], body)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::in_memory_for_tests(
+            events_tx,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+        let approval_broker: Arc<dyn ApprovalBroker> = broker.clone();
+        let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+            command: "opencode".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            server_url: Some(format!("http://{addr}")),
+            server_password: None,
+            model: None,
+        });
+        let session = adapter
+            .open(OpenSession {
+                agent: MemberId(0),
+                channel: ChannelId(0),
+                handle: "tester".into(),
+                cwd: std::env::temp_dir(),
+                chat_tools: crate::adapter::ChatToolsEndpoint {
+                    url: String::new(),
+                    token: String::new(),
+                    bridge: None,
+                },
+                events: EventSink::new(|_| {}),
+                approval_broker: Some(approval_broker),
+            })
+            .await
+            .expect("open");
+
+        broker
+            .cancel_pending_for(
+                ApprovalScope::new(ApprovalProvider::OpenCodeV2, Arc::from("s1")),
+                ApprovalResolution::Disconnect,
+            )
+            .await
+            .unwrap();
+
+        session
+            .deliver(BatchId(1), Arc::from("hello"))
+            .await
+            .expect("deliver");
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match events_rx.recv().await {
+                    Some(CoreEvent::ApprovalOutcome(outcome)) => return outcome,
+                    Some(_) => continue,
+                    None => panic!("event channel closed without an outcome"),
+                }
+            }
+        })
+        .await
+        .expect("late permission frame must record an outcome");
+        assert_eq!(outcome.state, ApprovalOutcomeState::NotSent);
+
+        // Let the adapter's Err-arm record_outcome run, then assert it did not
+        // overwrite the outcome or publish a second event.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            events_rx.try_recv().is_err(),
+            "a duplicate Failed outcome must not be published"
+        );
+        session.close().await;
+    }
+
     #[tokio::test]
     async fn event_stream_open_failure_cancels_pending_approvals() {
         use axum::{Json, Router, routing::post};

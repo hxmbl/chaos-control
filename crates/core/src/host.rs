@@ -20,7 +20,8 @@ use crate::{
     adapter::*,
     approval::{
         ApprovalBroker, ApprovalBrokerError, ApprovalDecision, ApprovalDecisionKind, ApprovalId,
-        ApprovalRequest, ApprovalResolution, ApprovalScope,
+        ApprovalOutcome, ApprovalOutcomeState, ApprovalProvider, ApprovalRequest,
+        ApprovalResolution, ApprovalScope,
     },
     engine::{
         AgentStatus, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError, PostRequest,
@@ -359,7 +360,7 @@ struct PendingApproval {
     decision: oneshot::Sender<ApprovalDecision>,
 }
 
-struct RuntimeApprovalBroker {
+pub(crate) struct RuntimeApprovalBroker {
     events: mpsc::UnboundedSender<CoreEvent>,
     engine_tx: Option<mpsc::UnboundedSender<Cmd>>,
     clock: Arc<dyn Clock>,
@@ -368,29 +369,50 @@ struct RuntimeApprovalBroker {
     /// region: checking and inserting into `pending` must observe `closed_scopes`
     /// atomically, so both are protected by this single lock.
     ///
-    /// A scope `(provider_str, session_id)` present in `closed_scopes` means
+    /// A scope `(provider, session_id)` present in `closed_scopes` means
     /// the session has retired and no new requests from it may be registered;
-    /// any that arrive after the scope closes are immediately fail-closed with
-    /// `NotSent` and recorded in `unpersisted` so they cannot replay later.
+    /// any that arrive after the scope closes are immediately fail-closed and
+    /// recorded as `NotSent` so they cannot replay later.
     pending: std::sync::Mutex<PendingState>,
-    outcomes: std::sync::Mutex<HashMap<ApprovalId, crate::approval::ApprovalOutcome>>,
+    /// Outcome bookkeeping, protected by one lock so checking, claiming, and
+    /// recording an outcome are atomic. The first recorded outcome for an id
+    /// is final; later writes are ignored.
+    outcomes: std::sync::Mutex<OutcomeState>,
+}
+
+/// State protected by `RuntimeApprovalBroker::outcomes`.
+#[derive(Default)]
+struct OutcomeState {
+    outcomes: HashMap<ApprovalId, crate::approval::ApprovalOutcome>,
     /// Ids whose outcome write failed. They still block replay in this
     /// process, but are not published as recorded outcomes: a restart cannot
     /// recover them, so nothing should claim they were stored.
-    unpersisted: std::sync::Mutex<HashSet<ApprovalId>>,
+    unpersisted: HashSet<ApprovalId>,
+    /// Ids with an in-flight `record_outcome` persist. Claims the first writer
+    /// before it awaits the engine so a concurrent duplicate cannot race it.
+    recording: HashSet<ApprovalId>,
 }
 
 /// State protected by `RuntimeApprovalBroker::pending`.
 struct PendingState {
     requests: HashMap<ApprovalId, PendingApproval>,
-    /// Retired provider sessions: `(provider.as_str(), session_id)`. Once a
-    /// scope enters this set it never leaves; any new request from a closed
-    /// scope is immediately rejected and recorded `NotSent` so it cannot
-    /// replay (STRM-867).
-    closed_scopes: HashSet<(Arc<str>, Arc<str>)>,
+    /// Retired provider sessions: `(provider, session_id)`. Once a scope
+    /// enters this set it never leaves; any new request from a closed scope is
+    /// immediately rejected and recorded `NotSent` so it cannot replay
+    /// (STRM-867).
+    closed_scopes: HashSet<(ApprovalProvider, Arc<str>)>,
 }
 
 impl RuntimeApprovalBroker {
+    #[cfg(test)]
+    pub(crate) fn in_memory_for_tests(
+        events: mpsc::UnboundedSender<CoreEvent>,
+        clock: Arc<dyn Clock>,
+        outcomes: HashMap<ApprovalId, crate::approval::ApprovalOutcome>,
+    ) -> Self {
+        Self::new(events, None, clock, outcomes)
+    }
+
     fn new(
         events: mpsc::UnboundedSender<CoreEvent>,
         engine_tx: Option<mpsc::UnboundedSender<Cmd>>,
@@ -405,8 +427,11 @@ impl RuntimeApprovalBroker {
                 requests: HashMap::new(),
                 closed_scopes: HashSet::new(),
             }),
-            outcomes: std::sync::Mutex::new(outcomes),
-            unpersisted: std::sync::Mutex::new(HashSet::new()),
+            outcomes: std::sync::Mutex::new(OutcomeState {
+                outcomes,
+                unpersisted: HashSet::new(),
+                recording: HashSet::new(),
+            }),
         }
     }
 
@@ -560,7 +585,7 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             let context = approval_log_context(&request);
             let provider = request.provider.as_str();
             let (decision, wait) = oneshot::channel();
-            {
+            let retired = {
                 let mut pending_state = self
                     .pending
                     .lock()
@@ -571,63 +596,67 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                         id.as_str()
                     )));
                 }
-                // Closed-scope guard (STRM-867): a retired session must not
-                // register new approvals. This is checked inside the pending
-                // lock so the check and the insert are atomic with respect to
-                // `cancel_pending_for`, which also holds this lock when it
-                // marks the scope closed. A request that races with retirement
-                // is immediately fail-closed and recorded in `unpersisted` so
-                // it cannot replay later in this process.
-                let scope_key = (
-                    Arc::<str>::from(request.provider.as_str()),
-                    request.session_id.clone(),
-                );
-                if pending_state.closed_scopes.contains(&scope_key) {
-                    // Record in unpersisted to block replay for this id.
-                    self.unpersisted
-                        .lock()
-                        .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?
-                        .insert(id.clone());
-                    chaos_log::log_with(
-                        chaos_log::Level::Warn,
-                        "chaos-core.approval",
-                        format_args!(
-                            "approval request rejected: session retired provider={provider}"
-                        ),
-                        context,
-                    );
-                    return Err(ApprovalBrokerError::new(format!(
-                        "approval request {} rejected: session is retired",
-                        id.as_str()
-                    )));
-                }
                 // Replay guard: an id that already resolved — user decision,
                 // fail-closed cleanup, an outcome recovered from the store, or
                 // one whose store write failed — must never reopen as a new
                 // request.
-                let recorded = self
-                    .outcomes
-                    .lock()
-                    .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?
-                    .contains_key(&id);
-                let unpersisted = self
-                    .unpersisted
-                    .lock()
-                    .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?
-                    .contains(&id);
-                if recorded || unpersisted {
+                let recorded = {
+                    let outcomes = self
+                        .outcomes
+                        .lock()
+                        .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
+                    outcomes.outcomes.contains_key(&id)
+                        || outcomes.unpersisted.contains(&id)
+                        || outcomes.recording.contains(&id)
+                };
+                if recorded {
                     return Err(ApprovalBrokerError::new(format!(
                         "approval request {} is already resolved",
                         id.as_str()
                     )));
                 }
-                pending_state.requests.insert(
-                    id.clone(),
-                    PendingApproval {
-                        request: request.clone(),
-                        decision,
-                    },
+                // Closed-scope guard (STRM-867): a retired session must not
+                // register new approvals. This is checked inside the pending
+                // lock so the check and the insert are atomic with respect to
+                // `cancel_pending_for`, which also holds this lock when it
+                // marks the scope closed. A closed scope is fail-closed after
+                // the lock is released and its `NotSent` outcome recorded.
+                let scope_key = (request.provider.clone(), request.session_id.clone());
+                if pending_state.closed_scopes.contains(&scope_key) {
+                    true
+                } else {
+                    pending_state.requests.insert(
+                        id.clone(),
+                        PendingApproval {
+                            request: request.clone(),
+                            decision,
+                        },
+                    );
+                    false
+                }
+            };
+            if retired {
+                let error = format!(
+                    "approval request {} rejected: session is retired",
+                    id.as_str()
                 );
+                let _ = self
+                    .record_outcome(ApprovalOutcome {
+                        cc_request_id: id.clone(),
+                        state: ApprovalOutcomeState::NotSent,
+                        provider_reply: None,
+                        execution_effect: None,
+                        error: Some(Arc::from(error.as_str())),
+                        recorded_at: Some(self.clock.now()),
+                    })
+                    .await;
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "chaos-core.approval",
+                    format_args!("approval request rejected: session retired provider={provider}"),
+                    context,
+                );
+                return Err(ApprovalBrokerError::new(error));
             }
             chaos_log::log_with(
                 chaos_log::Level::Info,
@@ -662,6 +691,34 @@ impl ApprovalBroker for RuntimeApprovalBroker {
         outcome: crate::approval::ApprovalOutcome,
     ) -> futures::future::BoxFuture<'_, Result<(), ApprovalBrokerError>> {
         Box::pin(async move {
+            // First writer wins: an outcome already recorded (or claimed by a
+            // concurrent record_outcome) is final. Adapters' Err arms record
+            // `Failed` after the broker already recorded `NotSent` for a
+            // retired scope, and replays used to overwrite the original
+            // outcome; ignoring later writes keeps the state the authority
+            // observed.
+            {
+                let mut state = self
+                    .outcomes
+                    .lock()
+                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?;
+                if state.outcomes.contains_key(&outcome.cc_request_id)
+                    || state.unpersisted.contains(&outcome.cc_request_id)
+                    || !state.recording.insert(outcome.cc_request_id.clone())
+                {
+                    chaos_log::log_with(
+                        chaos_log::Level::Info,
+                        "chaos-core.approval",
+                        format_args!(
+                            "ignoring duplicate approval outcome state={:?}",
+                            outcome.state
+                        ),
+                        chaos_log::Context::new().request(outcome.cc_request_id.as_str()),
+                    );
+                    return Ok(());
+                }
+            }
+
             // Persist before publishing. Otherwise a failed write leaves this
             // process believing in an outcome that a restart forgets, and the
             // UI showing a decision that was never recorded.
@@ -696,21 +753,26 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 // The decision may already have reached the provider, so keep
                 // the id blocked for replay in this process. It is deliberately
                 // not added to `outcomes`: that map is the durable record.
-                self.unpersisted
+                let mut state = self
+                    .outcomes
                     .lock()
-                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?
-                    .insert(outcome.cc_request_id.clone());
+                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?;
+                state.recording.remove(&outcome.cc_request_id);
+                state.unpersisted.insert(outcome.cc_request_id.clone());
                 return Err(ApprovalBrokerError::new(error));
             }
 
-            self.unpersisted
-                .lock()
-                .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?
-                .remove(&outcome.cc_request_id);
-            self.outcomes
-                .lock()
-                .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?
-                .insert(outcome.cc_request_id.clone(), outcome.clone());
+            {
+                let mut state = self
+                    .outcomes
+                    .lock()
+                    .map_err(|_| ApprovalBrokerError::new("approval outcome lock poisoned"))?;
+                state.recording.remove(&outcome.cc_request_id);
+                state.unpersisted.remove(&outcome.cc_request_id);
+                state
+                    .outcomes
+                    .insert(outcome.cc_request_id.clone(), outcome.clone());
+            }
             chaos_log::log_with(
                 chaos_log::Level::Info,
                 "chaos-core.approval",
@@ -745,10 +807,7 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             // requests while holding the same lock that `request_decision` uses
             // to check closed scopes before inserting. This prevents the race
             // where a request arrives after `cancel_pending_for` returns.
-            let scope_key = (
-                Arc::<str>::from(scope.provider.as_str()),
-                scope.session_id.clone(),
-            );
+            let scope_key = (scope.provider.clone(), scope.session_id.clone());
             let cancelled = {
                 let mut pending_state = self
                     .pending
@@ -877,9 +936,113 @@ mod approval_tests {
             Some(CoreEvent::ApprovalOutcome(outcome.clone()))
         );
         assert_eq!(
-            broker.outcomes.lock().unwrap().get(&pending_id),
+            broker.outcomes.lock().unwrap().outcomes.get(&pending_id),
             Some(&outcome)
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_approval_broker_keeps_the_first_recorded_outcome() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::new(
+            events_tx,
+            None,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+        let id = ApprovalId::from("opencode-v2:s1:late");
+        let not_sent = ApprovalOutcome {
+            cc_request_id: id.clone(),
+            state: ApprovalOutcomeState::NotSent,
+            provider_reply: None,
+            execution_effect: None,
+            error: Some(Arc::from("session is retired")),
+            recorded_at: Some(2),
+        };
+        broker.record_outcome(not_sent.clone()).await.unwrap();
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(CoreEvent::ApprovalOutcome(ref outcome)) if outcome == &not_sent
+        ));
+
+        // An adapter's Err arm recording Failed for the same id must not
+        // overwrite the NotSent outcome the broker already recorded.
+        broker
+            .record_outcome(ApprovalOutcome {
+                cc_request_id: id.clone(),
+                state: ApprovalOutcomeState::Failed,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("approval broker failed")),
+                recorded_at: Some(3),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            broker.outcomes.lock().unwrap().outcomes.get(&id),
+            Some(&not_sent)
+        );
+        assert!(
+            events_rx.try_recv().is_err(),
+            "a duplicate outcome must not be published"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_outcome_records_keep_exactly_one_first_writer() {
+        for i in 0..16 {
+            let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+            let broker = Arc::new(RuntimeApprovalBroker::new(
+                events_tx,
+                None,
+                Arc::new(SystemClock),
+                HashMap::new(),
+            ));
+            let id = ApprovalId::from(format!("opencode-v2:s{i}:race"));
+            let first = Arc::new(ApprovalOutcome {
+                cc_request_id: id.clone(),
+                state: ApprovalOutcomeState::NotSent,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("retired")),
+                recorded_at: Some(2),
+            });
+            let second = Arc::new(ApprovalOutcome {
+                cc_request_id: id.clone(),
+                state: ApprovalOutcomeState::Failed,
+                provider_reply: None,
+                execution_effect: None,
+                error: Some(Arc::from("adapter err arm")),
+                recorded_at: Some(3),
+            });
+            let first_broker = broker.clone();
+            let second_broker = broker.clone();
+            let first_outcome = first.clone();
+            let second_outcome = second.clone();
+            let a =
+                tokio::spawn(
+                    async move { first_broker.record_outcome((*first_outcome).clone()).await },
+                );
+            let b = tokio::spawn(async move {
+                second_broker
+                    .record_outcome((*second_outcome).clone())
+                    .await
+            });
+            a.await.unwrap().unwrap();
+            b.await.unwrap().unwrap();
+
+            let mut published = Vec::new();
+            while let Ok(event) = events_rx.try_recv() {
+                if let CoreEvent::ApprovalOutcome(outcome) = event {
+                    published.push(outcome);
+                }
+            }
+            assert_eq!(published.len(), 1, "exactly one outcome may be published");
+            assert_eq!(
+                broker.outcomes.lock().unwrap().outcomes.get(&id),
+                Some(&published[0])
+            );
+        }
     }
 
     #[tokio::test]
@@ -1214,17 +1377,39 @@ mod approval_tests {
             err.message
         );
 
-        // No event must have been emitted for the late request.
-        assert!(
-            events_rx.try_recv().is_err(),
-            "retired session should not emit approval events"
+        // The late request must not be surfaced, but its NotSent outcome is
+        // recorded (and published) so it cannot replay.
+        match events_rx.try_recv() {
+            Ok(CoreEvent::ApprovalOutcome(outcome)) => {
+                assert_eq!(outcome.cc_request_id, late_id);
+                assert_eq!(outcome.state, ApprovalOutcomeState::NotSent);
+            }
+            other => panic!("expected recorded NotSent outcome, got {other:?}"),
+        }
+        assert_eq!(
+            broker
+                .outcomes
+                .lock()
+                .unwrap()
+                .outcomes
+                .get(&late_id)
+                .map(|outcome| outcome.state),
+            Some(ApprovalOutcomeState::NotSent),
+            "late request must have a recorded NotSent outcome"
         );
 
-        // The late id must be in `unpersisted` to block replay.
+        // Replaying the late id is rejected as already resolved, with no
+        // second outcome event.
+        let err = broker
+            .request_decision(late_request_again())
+            .await
+            .unwrap_err();
         assert!(
-            broker.unpersisted.lock().unwrap().contains(&late_id),
-            "late request id must be in unpersisted to block replay"
+            err.message.as_ref().contains("already resolved"),
+            "replay must hit the replay guard, got: {}",
+            err.message
         );
+        assert!(events_rx.try_recv().is_err());
 
         // A different session on the same provider must still be accepted.
         let other_id = ApprovalId::from("opencode-v2:s2:p1");
@@ -1248,13 +1433,17 @@ mod approval_tests {
         );
     }
 
-    /// STRM-867: `cancel_pending_for` atomically drains pending requests and
-    /// marks the scope closed. A request that is in-flight (past the closed-
-    /// scope check but not yet inserted) would slip through; this test
-    /// exercises the scenario by injecting a request that arrives during the
-    /// close window via a task that is woken after the scope is marked closed.
+    /// A replay of the late retired request from the previous test.
+    fn late_request_again() -> ApprovalRequest {
+        let mut late = request();
+        late.cc_request_id = ApprovalId::from("opencode-v2:s1:late");
+        late
+    }
+
+    /// STRM-867 review follow-up: scope keys distinguish provider variants,
+    /// so retiring `OpenCodeV2` must not close `Other("opencode_v2")`.
     #[tokio::test]
-    async fn retired_session_race_late_insert_is_rejected() {
+    async fn retired_scope_key_distinguishes_provider_variants() {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let broker = Arc::new(RuntimeApprovalBroker::new(
             events_tx,
@@ -1262,32 +1451,101 @@ mod approval_tests {
             Arc::new(SystemClock),
             HashMap::new(),
         ));
-
-        let scope = ApprovalScope::new(ApprovalProvider::OpenCodeV2, Arc::from("s1"));
-
-        // Retire the scope: this atomically marks it closed in the pending lock.
         broker
-            .cancel_pending_for(scope.clone(), ApprovalResolution::Disconnect)
+            .cancel_pending_for(
+                ApprovalScope::new(ApprovalProvider::OpenCodeV2, Arc::from("s1")),
+                ApprovalResolution::Disconnect,
+            )
             .await
             .unwrap();
 
-        // Any subsequent request_decision for the same scope is now rejected,
-        // even if the caller obtained the scope key before the close completed.
-        let race_id = ApprovalId::from("opencode-v2:s1:race");
-        let mut race_request = request();
-        race_request.cc_request_id = race_id.clone();
-        // The scope_key built here matches what request_decision checks.
-        let err = broker.request_decision(race_request).await.unwrap_err();
-        assert!(
-            err.message.as_ref().contains("retired"),
-            "post-close request must be rejected as retired; got: {}",
-            err.message
+        let other_id = ApprovalId::from("other:s1:p1");
+        let mut other = request();
+        other.cc_request_id = other_id.clone();
+        other.provider = ApprovalProvider::Other(Arc::from("opencode_v2"));
+        let other_broker = broker.clone();
+        let pending = tokio::spawn(async move { other_broker.request_decision(other).await });
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(CoreEvent::ApprovalRequested(_))
+        ));
+        broker.resolve(&other_id, "once").unwrap();
+        let decision = pending.await.unwrap().unwrap();
+        assert_eq!(
+            decision.decision,
+            ApprovalDecisionKind::Selected {
+                choice: Arc::from("once")
+            }
         );
+    }
 
-        // No event emitted.
-        assert!(events_rx.try_recv().is_err());
-        // Recorded in unpersisted for replay guard.
-        assert!(broker.unpersisted.lock().unwrap().contains(&race_id));
+    /// STRM-867 review follow-up: a real concurrent registration/retirement
+    /// race. Whichever side wins the lock, the request is either drained as
+    /// `NotResolved(Disconnect)` or rejected as retired; nothing stays pending,
+    /// and a later registration is rejected and recorded `NotSent`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retired_session_concurrent_registration_races_cancel_atomically() {
+        for i in 0..16 {
+            let (events_tx, _events_rx) = mpsc::unbounded_channel();
+            let broker = Arc::new(RuntimeApprovalBroker::new(
+                events_tx,
+                None,
+                Arc::new(SystemClock),
+                HashMap::new(),
+            ));
+            let session = format!("race-{i}");
+            let id = ApprovalId::from(format!("opencode-v2:{session}:race"));
+            let mut req = request();
+            req.cc_request_id = id;
+            req.session_id = Arc::from(session.as_str());
+
+            let register_broker = broker.clone();
+            let cancel_broker = broker.clone();
+            let scope =
+                ApprovalScope::new(ApprovalProvider::OpenCodeV2, Arc::from(session.as_str()));
+            let register = tokio::spawn(async move { register_broker.request_decision(req).await });
+            let cancel = tokio::spawn(async move {
+                cancel_broker
+                    .cancel_pending_for(scope, ApprovalResolution::Disconnect)
+                    .await
+            });
+            let (register, cancel) = tokio::join!(register, cancel);
+            cancel.unwrap().unwrap();
+            match register.unwrap() {
+                Ok(decision) => assert_eq!(
+                    decision.decision,
+                    ApprovalDecisionKind::NotResolved {
+                        resolution: ApprovalResolution::Disconnect,
+                    }
+                ),
+                Err(err) => assert!(
+                    err.message.as_ref().contains("retired"),
+                    "unexpected error: {}",
+                    err.message
+                ),
+            }
+            assert!(
+                broker.pending.lock().unwrap().requests.is_empty(),
+                "no request may remain pending after retirement"
+            );
+
+            let late_id = ApprovalId::from(format!("opencode-v2:{session}:late"));
+            let mut late = request();
+            late.cc_request_id = late_id.clone();
+            late.session_id = Arc::from(session.as_str());
+            let err = broker.request_decision(late).await.unwrap_err();
+            assert!(err.message.as_ref().contains("retired"));
+            assert_eq!(
+                broker
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .outcomes
+                    .get(&late_id)
+                    .map(|outcome| outcome.state),
+                Some(ApprovalOutcomeState::NotSent)
+            );
+        }
     }
 }
 
@@ -1510,7 +1768,7 @@ impl Core {
         self.approvals
             .outcomes
             .lock()
-            .map(|outcomes| outcomes.get(id).cloned())
+            .map(|state| state.outcomes.get(id).cloned())
             .map_err(|_| "approval outcome lock poisoned".to_string())
     }
 
