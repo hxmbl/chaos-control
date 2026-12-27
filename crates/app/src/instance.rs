@@ -333,6 +333,75 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sighup_does_not_shut_down_the_running_host() {
+        const CHILD: &str = "CHAOS_CONTROL_TEST_HOST_SIGHUP";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = std::env::var_os(CHILD).unwrap();
+            let dir = Path::new(&dir);
+            let _lock = acquire(dir).unwrap().unwrap();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let _listener = listen(dir, move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
+            ignore_terminal_hangup().unwrap();
+            fs::write(dir.join("ready"), b"ready").unwrap();
+            // Stay alive until explicit Quit; SIGHUP must not end the host.
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "chaos-control-sighup-host-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "instance::tests::sighup_does_not_shut_down_the_running_host",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = dir.join("ready");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("host child exited before becoming ready: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for host child"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // SAFETY: the child pid is valid until reaped; SIGHUP is a signal number.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) },
+            0
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "SIGHUP must not stop the host"
+        );
+        assert!(
+            attach_to_running(&dir).unwrap(),
+            "the host still serves attach after SIGHUP"
+        );
+
+        child.stdin.as_mut().unwrap().write_all(b"quit\n").unwrap();
+        assert!(child.wait().unwrap().success(), "explicit quit exits 0");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn terminal_hangup_is_ignored() {
         const CHILD: &str = "CHAOS_CONTROL_TEST_IGNORE_HANGUP";
         if std::env::var_os(CHILD).is_some() {

@@ -122,7 +122,7 @@ JSON
 # STRM-948: a second launch attaches to the running host instead of starting
 # another one, and the host still shuts down cleanly when the first run ends.
 run_single_host_case() {
-  local data out second_out first_pid first_code second_code ok deadline
+  local data out second_out first_pid first_code second_code ok deadline hup_alive
   data="$(mktemp -d "${TMPDIR:-/tmp}/cc-smoke-host.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/cc-smoke-host-out.XXXXXX")"
   second_out="$(mktemp "${TMPDIR:-/tmp}/cc-smoke-host-second.XXXXXX")"
@@ -150,6 +150,16 @@ JSON
     fi
     sleep 0.1
   done
+  # STRM-948 / Hark: closing the launching terminal sends SIGHUP; it must not
+  # stop the host or route to Core::shutdown. Only explicit Quit should.
+  hup_alive=1
+  if ! kill -HUP "$first_pid" 2>/dev/null; then
+    hup_alive=0
+  fi
+  sleep 0.5
+  if ! kill -0 "$first_pid" 2>/dev/null; then
+    hup_alive=0
+  fi
   unset CHAOS_CONTROL_SMOKE CHAOS_CONTROL_SMOKE_PICKER
   run_bounded 10 "$BIN" >"$second_out" 2>&1
   second_code=$?
@@ -158,6 +168,10 @@ JSON
   unset CHAOS_CONTROL_DATA
 
   ok=1
+  if [[ $hup_alive -ne 1 ]]; then
+    echo "    FAIL: SIGHUP stopped the running host"
+    ok=0
+  fi
   if [[ $second_code -ne 0 ]]; then
     echo "    FAIL: second launch exit code $second_code (want 0)"
     ok=0
@@ -172,6 +186,10 @@ JSON
   fi
   if [[ "$(grep -c "CHAOS_CONTROL_SMOKE: startup-window-opened" "$out")" -ne 1 ]]; then
     echo "    FAIL: expected exactly one host startup marker"
+    ok=0
+  fi
+  if ! grep -q "chaos-core.host shutdown: quitting" "$out"; then
+    echo "    FAIL: host did not run the clean shutdown path"
     ok=0
   fi
   if grep -qi "panicked at" "$out" "$second_out"; then
