@@ -35,6 +35,15 @@ impl ExecutionMode {
             Self::Yolo => "YOLO",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ask-all" => Some(Self::AskAll),
+            "accept-edits" => Some(Self::AcceptEdits),
+            "yolo" => Some(Self::Yolo),
+            _ => None,
+        }
+    }
 }
 
 /// Operation kind used for mode decisions. Missing/unfamiliar kinds are treated
@@ -55,6 +64,33 @@ pub enum OperationKind {
 impl OperationKind {
     pub const fn is_read_like(self) -> bool {
         matches!(self, Self::Read | Self::Search)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Search => "search",
+            Self::Edit => "edit",
+            Self::Delete => "delete",
+            Self::Move => "move",
+            Self::Command => "command",
+            Self::Fetch => "fetch",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read" => Some(Self::Read),
+            "search" => Some(Self::Search),
+            "edit" => Some(Self::Edit),
+            "delete" => Some(Self::Delete),
+            "move" => Some(Self::Move),
+            "command" => Some(Self::Command),
+            "fetch" => Some(Self::Fetch),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
     }
 }
 
@@ -174,6 +210,16 @@ const fn str_eq(a: &str, b: &str) -> bool {
 }
 
 pub const fn capabilities_for_harness(harness_id: &'static str) -> HarnessModeCapabilities {
+    if str_eq(harness_id, "codex") {
+        return HarnessModeCapabilities {
+            harness_id,
+            ask_all: ModeSupport::Supported,
+            accept_edits: ModeSupport::Supported,
+            yolo: ModeSupport::Supported,
+            target_paths: PathExposure::ProtocolExposed,
+            note: "Verified: codex-acp 2.13.0 ACP v1 with INITIAL_AGENT_MODE=read-only.",
+        };
+    }
     // Fail closed for all modes until a per-harness adapter is verified.
     // STRM-920 requires a capability matrix pinned to harness/protocol version.
     // Path exposure is recorded now for STRM-922's protected-path policy.
@@ -186,6 +232,145 @@ pub const fn capabilities_for_harness(harness_id: &'static str) -> HarnessModeCa
 
 pub const fn default_mode() -> ExecutionMode {
     ExecutionMode::AskAll
+}
+
+/// The mode gate's verdict for one approval request: auto-allow the
+/// harness's permission ask, or ask (surface the approval card). Hard edges
+/// (protected paths, side-effect chat gates, delegated work, missing or
+/// protected path classification) never reach this function: the broker only
+/// calls it for grantable requests, which `grants_apply_to` has already
+/// cleared of every hard edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeVerdict {
+    Allow,
+    Ask,
+}
+
+/// The mode decision table (STRM-920). Classification is by the harness's
+/// operation kind, never the title; an unknown kind fails closed in every
+/// mode. Commands ask in every mode, including yolo, until a harness's
+/// exposed target paths are verified to cover every side effect of a command
+/// (STRM-926); a location reported alongside a command cannot describe what
+/// the shell command will actually touch. Fetches and unknown ops ask in
+/// every mode except yolo, where a known kind is auto-allowed.
+pub fn mode_verdict(mode: ExecutionMode, kind: OperationKind) -> ModeVerdict {
+    if kind == OperationKind::Command {
+        return ModeVerdict::Ask;
+    }
+    match mode {
+        ExecutionMode::AskAll => ModeVerdict::Ask,
+        ExecutionMode::AcceptEdits => match kind {
+            OperationKind::Edit | OperationKind::Delete | OperationKind::Move => ModeVerdict::Allow,
+            _ => ModeVerdict::Ask,
+        },
+        ExecutionMode::Yolo => match kind {
+            OperationKind::Command | OperationKind::Unknown => ModeVerdict::Ask,
+            _ => ModeVerdict::Allow,
+        },
+    }
+}
+
+/// The providers live verification has pinned so far. Empty until a harness
+/// and protocol version are verified end to end (STRM-920 slice 1); the host
+/// config carries the list into each broker instance, so anything unverified
+/// fails closed and modes have no effect on its requests. Live verification
+/// pins the harness and protocol version here and in the docs/agents.md
+/// capability matrix.
+pub const LIVE_VERIFIED_PROVIDERS: &[&str] = &["acp_v1:codex"];
+
+/// Where a mode override applies (STRM-920 scope item 2). Ids are stored as
+/// strings: the member id for `Model`, the channel id for `Chat`, the project
+/// id for `Project`, and the empty string for `Workspace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModeScope {
+    /// Per-model default: one mode per model member, global across projects.
+    Model,
+    /// One mode for the whole workspace (install).
+    Workspace,
+    /// One mode per project.
+    Project,
+    /// One mode per chat channel.
+    Chat,
+}
+
+impl ModeScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Workspace => "workspace",
+            Self::Project => "project",
+            Self::Chat => "chat",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "model" => Some(Self::Model),
+            "workspace" => Some(Self::Workspace),
+            "project" => Some(Self::Project),
+            "chat" => Some(Self::Chat),
+            _ => None,
+        }
+    }
+}
+
+/// A stored mode override at one scope (STRM-920). The most specific scope
+/// wins: chat > project > workspace > model default > ask-all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeOverride {
+    pub scope: ModeScope,
+    pub scope_id: String,
+    pub mode: ExecutionMode,
+    /// Human handle who set it (mode changes are human-only).
+    pub updated_by: String,
+    pub updated_at: u64,
+}
+
+/// Audit row for one mode change: who, when, scope, old and new mode
+/// (STRM-920 item 8). `old_mode`/`new_mode` are the previous and new override
+/// at that scope; `None` means the scope had no override (cleared), so the
+/// resolved default applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeChange {
+    pub id: i64,
+    pub scope: ModeScope,
+    pub scope_id: String,
+    pub old_mode: Option<ExecutionMode>,
+    pub new_mode: Option<ExecutionMode>,
+    pub actor: String,
+    pub changed_at: u64,
+}
+
+/// The mode in effect for one (member, channel) request, from the stored
+/// overrides. Most specific scope wins; anything unset falls through to the
+/// per-model default and then ask-all. Pure: the caller supplies the channel's
+/// project (when known) and the full override list.
+pub fn resolve_mode(
+    member_id: i64,
+    channel_id: i64,
+    project_id: Option<&str>,
+    overrides: &[ModeOverride],
+) -> ExecutionMode {
+    let find = |scope: ModeScope, id: &str| {
+        overrides
+            .iter()
+            .find(|o| o.scope == scope && o.scope_id == id)
+            .map(|o| o.mode)
+    };
+    if let Some(mode) = find(ModeScope::Chat, &channel_id.to_string()) {
+        return mode;
+    }
+    if let Some(mode) = project_id.and_then(|p| find(ModeScope::Project, p)) {
+        return mode;
+    }
+    if let Some(mode) = find(ModeScope::Workspace, "") {
+        return mode;
+    }
+    if let Some(mode) = find(ModeScope::Model, &member_id.to_string()) {
+        return mode;
+    }
+    default_mode()
 }
 
 #[cfg(test)]
@@ -233,6 +418,19 @@ mod tests {
 
     #[test]
     fn path_exposure_is_recorded_for_the_matrix() {
+        let codex = capabilities_for_harness("codex");
+        assert_eq!(
+            codex.support_for(ExecutionMode::AskAll),
+            ModeSupport::Supported
+        );
+        assert_eq!(
+            codex.support_for(ExecutionMode::AcceptEdits),
+            ModeSupport::Supported
+        );
+        assert_eq!(
+            codex.support_for(ExecutionMode::Yolo),
+            ModeSupport::Supported
+        );
         assert_eq!(
             capabilities_for_harness("codex").target_paths,
             PathExposure::ProtocolExposed
@@ -248,5 +446,129 @@ mod tests {
         assert!(PathExposure::ProtocolExposed.can_classify());
         assert!(PathExposure::ActionFields.can_classify());
         assert!(!PathExposure::Unavailable.can_classify());
+    }
+
+    fn over(scope: ModeScope, scope_id: &str, mode: ExecutionMode) -> ModeOverride {
+        ModeOverride {
+            scope,
+            scope_id: scope_id.to_string(),
+            mode,
+            updated_by: "hx".to_string(),
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn resolve_mode_falls_through_to_ask_all() {
+        assert_eq!(resolve_mode(1, 2, Some("p1"), &[]), ExecutionMode::AskAll);
+    }
+
+    #[test]
+    fn resolve_mode_precedence_chat_project_workspace_model() {
+        let model = over(ModeScope::Model, "1", ExecutionMode::AcceptEdits);
+        let workspace = over(ModeScope::Workspace, "", ExecutionMode::Yolo);
+        let project = over(ModeScope::Project, "p1", ExecutionMode::AcceptEdits);
+        let chat = over(ModeScope::Chat, "2", ExecutionMode::Yolo);
+        // chat wins over everything
+        assert_eq!(
+            resolve_mode(
+                1,
+                2,
+                Some("p1"),
+                &[
+                    model.clone(),
+                    workspace.clone(),
+                    project.clone(),
+                    chat.clone()
+                ]
+            ),
+            ExecutionMode::Yolo
+        );
+        // without chat, project wins
+        assert_eq!(
+            resolve_mode(
+                1,
+                2,
+                Some("p1"),
+                &[model.clone(), workspace.clone(), project.clone()]
+            ),
+            ExecutionMode::AcceptEdits
+        );
+        // without project, workspace wins over the model default
+        assert_eq!(
+            resolve_mode(1, 2, Some("p1"), &[model.clone(), workspace.clone()]),
+            ExecutionMode::Yolo
+        );
+        // without workspace, the model default applies
+        assert_eq!(
+            resolve_mode(1, 2, Some("p1"), std::slice::from_ref(&model)),
+            ExecutionMode::AcceptEdits
+        );
+        // a chat override on another channel does not apply
+        assert_eq!(
+            resolve_mode(1, 3, Some("p1"), std::slice::from_ref(&chat)),
+            ExecutionMode::AskAll
+        );
+        // a project override on another project does not apply
+        assert_eq!(
+            resolve_mode(1, 2, Some("p2"), std::slice::from_ref(&project)),
+            ExecutionMode::AskAll
+        );
+    }
+
+    #[test]
+    fn mode_scope_strings_round_trip() {
+        for scope in [
+            ModeScope::Model,
+            ModeScope::Workspace,
+            ModeScope::Project,
+            ModeScope::Chat,
+        ] {
+            assert_eq!(ModeScope::parse(scope.as_str()), Some(scope));
+        }
+        assert_eq!(ModeScope::parse("nope"), None);
+    }
+
+    #[test]
+    fn mode_verdict_table() {
+        use OperationKind::*;
+        // ask-all asks everything that reaches the broker.
+        for kind in [Read, Search, Edit, Delete, Move, Command, Fetch, Unknown] {
+            assert_eq!(mode_verdict(ExecutionMode::AskAll, kind), ModeVerdict::Ask);
+        }
+        // accept-edits allows edits only; commands ask (queue is STRM-926).
+        for kind in [Edit, Delete, Move] {
+            assert_eq!(
+                mode_verdict(ExecutionMode::AcceptEdits, kind),
+                ModeVerdict::Allow
+            );
+        }
+        for kind in [Read, Search, Command, Fetch, Unknown] {
+            assert_eq!(
+                mode_verdict(ExecutionMode::AcceptEdits, kind),
+                ModeVerdict::Ask
+            );
+        }
+        // Commands ask in every mode until complete side-effect target
+        // exposure is verified (STRM-926); a reported location is not enough.
+        for mode in [
+            ExecutionMode::AskAll,
+            ExecutionMode::AcceptEdits,
+            ExecutionMode::Yolo,
+        ] {
+            assert_eq!(mode_verdict(mode, Command), ModeVerdict::Ask);
+        }
+        // yolo allows every other known kind; unknown fails closed.
+        for kind in [Read, Search, Edit, Delete, Move, Fetch] {
+            assert_eq!(mode_verdict(ExecutionMode::Yolo, kind), ModeVerdict::Allow);
+        }
+        for kind in [Command, Unknown] {
+            assert_eq!(mode_verdict(ExecutionMode::Yolo, kind), ModeVerdict::Ask);
+        }
+    }
+
+    #[test]
+    fn live_verified_harness_pairs_are_explicit() {
+        assert_eq!(LIVE_VERIFIED_PROVIDERS, &["acp_v1:codex"]);
     }
 }

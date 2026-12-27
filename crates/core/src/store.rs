@@ -37,6 +37,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::{
     approval::{ApprovalId, ApprovalOutcome, ApprovalOutcomeState},
     approval_rules::{ApprovalRule, RuleAction, RuleHit, RuleScope},
+    execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope},
     lifecycle::{LifecycleState, MembershipState},
     types::*,
     usage::{
@@ -655,6 +656,74 @@ pub struct Store {
     project_errors: Vec<OpenError>,
 }
 
+/// Outcome of deleting a project's catalog rows. `channels` are retained so
+/// the host can retire tokens/sessions/broker state even if removing the
+/// project's on-disk DB directory failed; `cleanup_error` is returned to the
+/// caller only after that runtime retirement completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectDeletion {
+    pub channels: Vec<ChannelId>,
+    pub cleanup_error: Option<String>,
+}
+
+/// Sets or clears (None) the mode override at one scope on `c`. The engine's
+/// mode write path runs this and [`record_mode_change_db`] in one transaction,
+/// so a mode change can never commit without its audit entry.
+pub fn set_mode_override_db(
+    c: &Connection,
+    scope: ModeScope,
+    scope_id: &str,
+    mode: Option<ExecutionMode>,
+    updated_by: &str,
+    updated_at: Millis,
+) -> Result<()> {
+    match mode {
+        Some(mode) => {
+            c.execute(
+                "INSERT INTO execution_mode_overrides
+                 (scope, scope_id, mode, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(scope, scope_id) DO UPDATE SET
+                 mode = excluded.mode, updated_by = excluded.updated_by,
+                 updated_at = excluded.updated_at",
+                params![
+                    scope.as_str(),
+                    scope_id,
+                    mode.as_str(),
+                    updated_by,
+                    updated_at as i64
+                ],
+            )?;
+        }
+        None => {
+            c.execute(
+                "DELETE FROM execution_mode_overrides WHERE scope = ?1 AND scope_id = ?2",
+                params![scope.as_str(), scope_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends one audited mode change (STRM-920 item 8) on `c`. Pair with
+/// [`set_mode_override_db`] in one transaction.
+pub fn record_mode_change_db(c: &Connection, change: &ModeChange) -> Result<()> {
+    c.execute(
+        "INSERT INTO execution_mode_changes
+         (scope, scope_id, old_mode, new_mode, actor, changed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            change.scope.as_str(),
+            change.scope_id,
+            change.old_mode.map(|m| m.as_str()),
+            change.new_mode.map(|m| m.as_str()),
+            change.actor,
+            change.changed_at as i64,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Opens the split store in `data_dir` (`core.db` + `Projects/<id>/*.db`).
     /// Migrates from legacy `<data_dir>/core.sqlite` if present and the new
@@ -1166,6 +1235,66 @@ impl Store {
         rows.collect()
     }
 
+    /// All stored execution-mode overrides (STRM-920 slice 1).
+    pub fn mode_overrides(&self) -> rusqlite::Result<Vec<ModeOverride>> {
+        let mut stmt = self.core.prepare(
+            "SELECT scope, scope_id, mode, updated_by, updated_at
+             FROM execution_mode_overrides ORDER BY scope, scope_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scope: String = row.get(0)?;
+            let mode: String = row.get(2)?;
+            Ok(ModeOverride {
+                scope: ModeScope::parse(&scope).unwrap_or(ModeScope::Model),
+                scope_id: row.get(1)?,
+                mode: ExecutionMode::parse(&mode).unwrap_or_default(),
+                updated_by: row.get(3)?,
+                updated_at: row.get::<_, i64>(4)?.max(0) as Millis,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Sets or clears (None) the mode override at one scope.
+    pub fn set_mode_override(
+        &mut self,
+        scope: ModeScope,
+        scope_id: &str,
+        mode: Option<ExecutionMode>,
+        updated_by: &str,
+        updated_at: Millis,
+    ) -> rusqlite::Result<()> {
+        self.tx(|conn| set_mode_override_db(conn, scope, scope_id, mode, updated_by, updated_at))
+    }
+
+    /// Appends one audited mode change (STRM-920 item 8).
+    pub fn record_mode_change(&mut self, change: &ModeChange) -> rusqlite::Result<()> {
+        self.tx(|conn| record_mode_change_db(conn, change))
+    }
+
+    /// The mode-change audit log, oldest first.
+    pub fn mode_changes(&self) -> rusqlite::Result<Vec<ModeChange>> {
+        let mut stmt = self.core.prepare(
+            "SELECT id, scope, scope_id, old_mode, new_mode, actor, changed_at
+             FROM execution_mode_changes ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scope: String = row.get(1)?;
+            let old_mode: Option<String> = row.get(3)?;
+            let new_mode: Option<String> = row.get(4)?;
+            Ok(ModeChange {
+                id: row.get(0)?,
+                scope: ModeScope::parse(&scope).unwrap_or(ModeScope::Model),
+                scope_id: row.get(2)?,
+                old_mode: old_mode.as_deref().and_then(ExecutionMode::parse),
+                new_mode: new_mode.as_deref().and_then(ExecutionMode::parse),
+                actor: row.get(5)?,
+                changed_at: row.get::<_, i64>(6)?.max(0) as Millis,
+            })
+        })?;
+        rows.collect()
+    }
+
     pub fn project_workspace(&self, project: &ProjectId) -> Result<&Connection> {
         self.projects
             .get(project)
@@ -1463,6 +1592,22 @@ impl Store {
         Ok(p)
     }
     pub fn forget_empty_project(&mut self, id: &ProjectId) -> Result<Option<Vec<ChannelId>>> {
+        self.forget_empty_project_with(id, |_| {})
+    }
+
+    /// Like [`Store::forget_empty_project`], but calls `before_delete` with
+    /// the doomed channel ids after validation and immediately before the
+    /// durable catalog deletion. The host closes its approval broker gate in
+    /// that callback so no new broker decision can slip between durable
+    /// removal and channel retirement.
+    pub fn forget_empty_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> Result<Option<Vec<ChannelId>>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
         // Fail closed: we must be able to inspect project storage to prove it empty.
         // If the project DBs cannot be opened/read, do not delete core metadata.
         self.ensure_project_open(id)
@@ -1478,16 +1623,31 @@ impl Store {
             .into_iter()
             .map(|c| c.id)
             .collect::<Vec<_>>();
-        let gone = forget_empty_project_core(&self.core, id, &channels)?;
-        if gone.is_some() {
-            self.projects.remove(id);
-            self.channel_project.retain(|_, p| p != id);
-            self.message_project.retain(|_, (p, _)| p != id);
-            self.batch_project.retain(|_, p| p != id);
-            let dir = self.project_dir(id);
-            let _ = std::fs::remove_dir_all(dir);
+        // Check forgettable BEFORE invoking the callback: if the project has
+        // a folder or is the unclaimed import, it must not be forgotten and
+        // its approval channels must stay open. The callback retires those
+        // channels, so it must only fire when deletion is certain to proceed.
+        let forgettable = self
+            .core
+            .query_row(
+                "SELECT 1 FROM projects WHERE id = ?1 AND root_path IS NULL AND unclaimed_import = 0",
+                [id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !forgettable {
+            return Ok(None);
         }
-        Ok(gone)
+        before_delete(&channels);
+        let gone = forget_empty_project_core(&self.core, id, &channels)?;
+        self.projects.remove(id);
+        self.channel_project.retain(|_, p| p != id);
+        self.message_project.retain(|_, (p, _)| p != id);
+        self.batch_project.retain(|_, p| p != id);
+        let dir = self.project_dir(id);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(Some(gone))
     }
 
     /// Deletes a project and all its data (STRM-952). Unlike
@@ -1497,9 +1657,25 @@ impl Store {
     /// disk (`root_path`) and `.chaos/project.toml` are never touched.
     ///
     /// Fails if this is the last remaining project (last-project guard).
-    /// Returns `Ok(Some(channels))` when deleted, `Ok(None)` when the
-    /// project does not exist.
-    pub fn delete_project(&mut self, id: &ProjectId) -> Result<Option<Vec<ChannelId>>> {
+    /// Returns `Ok(Some(deletion))` when the catalog rows were deleted,
+    /// `Ok(None)` when the project does not exist. A filesystem cleanup
+    /// failure is reported in [`ProjectDeletion::cleanup_error`] so the
+    /// caller can still retire runtime state built from the deleted channels.
+    pub fn delete_project(&mut self, id: &ProjectId) -> Result<Option<ProjectDeletion>> {
+        self.delete_project_with(id, |_| {})
+    }
+
+    /// Like [`Store::delete_project`], but calls `before_delete` with the
+    /// doomed channel ids after validation and immediately before the durable
+    /// catalog deletion. See [`Store::forget_empty_project_with`].
+    pub fn delete_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> Result<Option<ProjectDeletion>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
         // Last-project guard: never delete the final project.
         let count: i64 = self
             .core
@@ -1520,24 +1696,33 @@ impl Store {
             .into_iter()
             .map(|c| c.id)
             .collect();
-        // Drop open project DB connections before removing files.
-        self.projects.remove(id);
+        // Let the host close its approval broker gate before the durable
+        // catalog deletion takes effect.
+        before_delete(&channels);
         // Delete core rows (all tables that reference the project).
-        delete_project_core(&self.core, id)?;
+        delete_project_core(&self.core, id, &channels)?;
+        // Only drop the open project DB connection after the catalog commit:
+        // on failure a retry must still see the project's channels (that
+        // connection is where channels_in_project reads them from).
+        self.projects.remove(id);
         // Remove in-memory indexes.
         self.channel_project.retain(|_, p| p != id);
         self.message_project.retain(|_, (p, _)| p != id);
         self.batch_project.retain(|_, p| p != id);
-        // Remove the on-disk Projects/<id>/ directory.
+        // Remove the on-disk Projects/<id>/ directory, but keep the deletion
+        // outcome so runtime retirement still happens if cleanup fails.
         let dir = self.project_dir(id);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(
-                    format!("failed to remove project data {}: {e}", dir.display()).into(),
-                )
-            })?;
-        }
-        Ok(Some(channels))
+        let cleanup_error = if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .err()
+                .map(|e| format!("failed to remove project data {}: {e}", dir.display()))
+        } else {
+            None
+        };
+        Ok(Some(ProjectDeletion {
+            channels,
+            cleanup_error,
+        }))
     }
 
     /// Archives a project (STRM-951): hides it from project lists while its
@@ -3212,6 +3397,29 @@ CREATE TABLE approval_rule_hits (
     decided_at    INTEGER NOT NULL
 );
 "#,
+    // STRM-920 slice 1: execution-mode overrides at model/workspace/project/
+    // chat scopes, plus the audit log of every mode change (who, when, scope,
+    // old and new mode). Mode changes are human-only; there is no MCP tool or
+    // agent path that writes these tables.
+    r#"
+CREATE TABLE execution_mode_overrides (
+    scope      TEXT NOT NULL CHECK (scope IN ('model', 'workspace', 'project', 'chat')),
+    scope_id   TEXT NOT NULL,
+    mode       TEXT NOT NULL CHECK (mode IN ('ask-all', 'accept-edits', 'yolo')),
+    updated_by TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope, scope_id)
+);
+CREATE TABLE execution_mode_changes (
+    id         INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    scope_id   TEXT NOT NULL,
+    old_mode   TEXT,
+    new_mode   TEXT,
+    actor      TEXT NOT NULL,
+    changed_at INTEGER NOT NULL
+);
+"#,
 ];
 
 const WORKSPACE_MIGRATIONS: &[&str] = &[
@@ -4055,42 +4263,52 @@ fn project_has_messages_db(ws: &Connection) -> Result<bool> {
 fn forget_empty_project_core(
     core: &Connection,
     project: &ProjectId,
-    _channels: &[ChannelId],
-) -> Result<Option<Vec<ChannelId>>> {
-    let forgettable = core
-        .query_row(
-            "SELECT 1 FROM projects WHERE id = ?1 AND root_path IS NULL AND unclaimed_import = 0",
-            [project.as_str()],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !forgettable {
-        return Ok(None);
-    }
+    channels: &[ChannelId],
+) -> Result<Vec<ChannelId>> {
+    // All deletions commit in one transaction: a failure mid-way must not
+    // leave the catalog half-deleted while the caller sees an error.
+    // The caller has already verified forgettable (root_path IS NULL and
+    // unclaimed_import = 0) before invoking the before_delete callback.
+    let tx = core.unchecked_transaction()?;
     // caller checked no messages and provides channels; delete core records
-    core.execute(
+    tx.execute(
         "DELETE FROM project_members WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM roster WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM roster_seeded WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM chat_members WHERE project_id = ?1",
         [project.as_str()],
     )?;
-    core.execute(
+    tx.execute(
         "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = chats.id)",
         [],
     )?;
-    core.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
-    Ok(Some(_channels.to_vec()))
+    // A reopened folder reuses the project id, so the project-scope mode
+    // override must not survive the forget either (STRM-920). The project's
+    // chat-scope overrides go with its channels.
+    exec_ignore_missing_table(
+        &tx,
+        "DELETE FROM execution_mode_overrides WHERE scope = 'project' AND scope_id = ?1",
+        [project.as_str()],
+    )?;
+    for channel in channels {
+        exec_ignore_missing_table(
+            &tx,
+            "DELETE FROM execution_mode_overrides WHERE scope = 'chat' AND scope_id = ?1",
+            [channel.0.to_string()],
+        )?;
+    }
+    tx.execute("DELETE FROM projects WHERE id = ?1", [project.as_str()])?;
+    tx.commit()?;
+    Ok(channels.to_vec())
 }
 
 fn exec_ignore_missing_table(
@@ -4111,14 +4329,22 @@ fn exec_ignore_missing_table(
 /// `forget_empty_project_core`, this has no `root_path IS NULL` or
 /// `unclaimed_import` guard and no message check — it deletes everything.
 /// The caller is responsible for the last-project guard and for removing
-/// the on-disk `Projects/<id>/` directory.
-fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
+/// the on-disk `Projects/<id>/` directory. `channels` are the project's
+/// channel ids, collected from the project DB before it is removed. All
+/// deletions run in a single transaction, so a failure leaves the catalog
+/// and the override table unchanged instead of half-deleted.
+fn delete_project_core(
+    core: &Connection,
+    project: &ProjectId,
+    channels: &[ChannelId],
+) -> Result<()> {
     // Messages and everything hanging off them (mentions, reactions,
     // triggers, obligations) live in the project's own DB which is removed
     // separately. Here we clean the core catalog tables.
+    let tx = core.unchecked_transaction()?;
     for table in ["sessions", "cursors", "batches", "memberships"] {
         exec_ignore_missing_table(
-            core,
+            &tx,
             &format!(
                 "DELETE FROM {table} WHERE channel_id IN
                  (SELECT id FROM channels WHERE project_id = ?1)"
@@ -4126,8 +4352,25 @@ fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
             [project.as_str()],
         )?;
     }
+    // Mode overrides scoped to the project or its channels die with it: a
+    // reopened folder reuses the project id from .chaos/project.toml, so a
+    // stale override would re-apply a dead project's mode (STRM-920). The
+    // audit log in execution_mode_changes stays as history. Channels live in
+    // the project DB, so their ids come from the caller.
     exec_ignore_missing_table(
-        core,
+        &tx,
+        "DELETE FROM execution_mode_overrides WHERE scope = 'project' AND scope_id = ?1",
+        [project.as_str()],
+    )?;
+    for channel in channels {
+        exec_ignore_missing_table(
+            &tx,
+            "DELETE FROM execution_mode_overrides WHERE scope = 'chat' AND scope_id = ?1",
+            [channel.0.to_string()],
+        )?;
+    }
+    exec_ignore_missing_table(
+        &tx,
         "DELETE FROM channels WHERE project_id = ?1",
         [project.as_str()],
     )?;
@@ -4139,22 +4382,23 @@ fn delete_project_core(core: &Connection, project: &ProjectId) -> Result<()> {
         "chat_members",
     ] {
         exec_ignore_missing_table(
-            core,
+            &tx,
             &format!("DELETE FROM {table} WHERE project_id = ?1"),
             [project.as_str()],
         )?;
     }
     // Clean up orphaned chats (chats with no members).
     exec_ignore_missing_table(
-        core,
+        &tx,
         "DELETE FROM chats WHERE NOT EXISTS (SELECT 1 FROM chat_members cm WHERE cm.chat_id = chats.id)",
         [],
     )?;
     exec_ignore_missing_table(
-        core,
+        &tx,
         "DELETE FROM projects WHERE id = ?1",
         [project.as_str()],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -6774,6 +7018,77 @@ mod tests {
         assert_eq!(store.approval_rules().unwrap(), vec![rule.clone()]);
         assert!(store.delete_approval_rule(&rule.id).unwrap());
         assert!(store.approval_rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mode_overrides_and_changes_round_trip_through_store() {
+        let mut store = Store::open_in_memory().unwrap();
+        let chat = ModeOverride {
+            scope: ModeScope::Chat,
+            scope_id: "2".into(),
+            mode: ExecutionMode::Yolo,
+            updated_by: "hx".into(),
+            updated_at: 100,
+        };
+        store
+            .set_mode_override(
+                chat.scope,
+                &chat.scope_id,
+                Some(chat.mode),
+                &chat.updated_by,
+                chat.updated_at,
+            )
+            .unwrap();
+        assert_eq!(store.mode_overrides().unwrap(), vec![chat.clone()]);
+        // Upsert replaces in place.
+        store
+            .set_mode_override(
+                ModeScope::Chat,
+                "2",
+                Some(ExecutionMode::AcceptEdits),
+                "hx",
+                200,
+            )
+            .unwrap();
+        let updated = store.mode_overrides().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].mode, ExecutionMode::AcceptEdits);
+        assert_eq!(updated[0].updated_at, 200);
+        // Clearing removes the row.
+        store
+            .set_mode_override(ModeScope::Chat, "2", None, "hx", 300)
+            .unwrap();
+        assert!(store.mode_overrides().unwrap().is_empty());
+        // Audit rows keep old and new mode; a cleared override audits new=None.
+        let change = ModeChange {
+            id: 0,
+            scope: ModeScope::Project,
+            scope_id: "p1".into(),
+            old_mode: Some(ExecutionMode::AskAll),
+            new_mode: Some(ExecutionMode::Yolo),
+            actor: "hx".into(),
+            changed_at: 400,
+        };
+        store.record_mode_change(&change).unwrap();
+        let changes = store.mode_changes().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].scope, ModeScope::Project);
+        assert_eq!(changes[0].old_mode, Some(ExecutionMode::AskAll));
+        assert_eq!(changes[0].new_mode, Some(ExecutionMode::Yolo));
+        assert_eq!(changes[0].actor, "hx");
+        let cleared = ModeChange {
+            id: 0,
+            scope: ModeScope::Project,
+            scope_id: "p1".into(),
+            old_mode: Some(ExecutionMode::Yolo),
+            new_mode: None,
+            actor: "hx".into(),
+            changed_at: 500,
+        };
+        store.record_mode_change(&cleared).unwrap();
+        let changes = store.mode_changes().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[1].new_mode, None);
     }
 
     #[test]

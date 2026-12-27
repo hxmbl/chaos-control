@@ -381,7 +381,7 @@ pub fn evaluate(rules: &[ApprovalRule], request: &ApprovalRequest) -> RuleDecisi
     }
 }
 
-fn path_classification(request: &ApprovalRequest) -> Option<PathClassification> {
+pub(crate) fn path_classification(request: &ApprovalRequest) -> Option<PathClassification> {
     let value = request.context.as_ref()?.get("path_policy")?;
     serde_json::from_value(value.clone()).ok()
 }
@@ -408,10 +408,19 @@ pub fn is_delegated(request: &ApprovalRequest) -> bool {
     false
 }
 
-/// Whether grants and stored allow rules may apply to this request at all.
-/// Protected paths (STRM-922), first-party side-effect gates (STRM-923),
-/// delegated work (STRM-744) and anything unclassified always ask.
-pub fn grants_apply_to(request: &ApprovalRequest) -> bool {
+/// The hard edges every mode and every grant must respect (STRM-921 principles,
+/// 922 protected paths, 923 side-effect chat gates, 744 delegation): the
+/// request is a first-party side-effect chat gate, delegated work, carries no
+/// path classification, has a protected/secret/unknown-path reason, or has any
+/// exposed target matching a protected entry. When this is false the request
+/// always asks, in every execution mode.
+///
+/// Note what this does *not* say: `matched.is_empty()` does not mean paths
+/// were exposed — an unclassified operation (command/fetch/unknown kind) with
+/// no exposed paths also has empty `matched` and `targets`. Callers that need
+/// proof of exposure must check `targets` themselves (the STRM-920 mode gate
+/// does).
+pub fn hard_edges_clear(request: &ApprovalRequest) -> bool {
     if is_chat_mcp(request) {
         return false;
     }
@@ -419,7 +428,7 @@ pub fn grants_apply_to(request: &ApprovalRequest) -> bool {
         return false;
     }
     // Fail closed without a path classification: if the adapter could not say
-    // what the operation targets, a grant must not silently authorize it.
+    // what the operation targets, nothing may silently authorize it.
     let Some(classification) = path_classification(request) else {
         return false;
     };
@@ -428,16 +437,29 @@ pub fn grants_apply_to(request: &ApprovalRequest) -> bool {
     if !classification.matched.is_empty() {
         return false;
     }
-    match classification.reason {
+    !matches!(
+        classification.reason,
         Some(
             PathApprovalReason::ProtectedPath
-            | PathApprovalReason::SecretPath
-            | PathApprovalReason::UnknownPath,
-        ) => false,
+                | PathApprovalReason::SecretPath
+                | PathApprovalReason::UnknownPath
+        )
+    )
+}
+
+/// Whether grants and stored allow rules may apply to this request at all.
+/// Protected paths (STRM-922), first-party side-effect gates (STRM-923),
+/// delegated work (STRM-744) and anything unclassified always ask.
+pub fn grants_apply_to(request: &ApprovalRequest) -> bool {
+    if !hard_edges_clear(request) {
+        return false;
+    }
+    let classification = path_classification(request).expect("hard_edges_clear checked it");
+    match classification.reason {
         // Commands (and fetch/unknown operations) are unclassified by path:
         // only a concrete command can be granted.
         Some(PathApprovalReason::UnclassifiedOperation) => extract_command(request).is_some(),
-        None => matches!(
+        _ => matches!(
             classification.decision,
             crate::protected_paths::PathDecision::Allow
         ),

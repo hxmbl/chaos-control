@@ -2293,6 +2293,7 @@ mod tests {
                 }),
                 approval_broker: None,
                 protected_paths: Default::default(),
+                project: None,
             })
             .await
             .expect("open");
@@ -2499,6 +2500,7 @@ mod tests {
                 events: EventSink::new(|_| {}),
                 approval_broker,
                 protected_paths: Default::default(),
+                project: None,
             })
             .await
             .expect("open")
@@ -2686,6 +2688,7 @@ mod tests {
                 events: EventSink::new(|_| {}),
                 approval_broker: Some(approval_broker),
                 protected_paths: Default::default(),
+                project: None,
             })
             .await
             .expect("open");
@@ -2835,6 +2838,7 @@ mod tests {
                     events: EventSink::new(|_| {}),
                     approval_broker: None,
                     protected_paths: Default::default(),
+                    project: None,
                 })
                 .await;
             assert!(result.is_err(), "startup should fail for {failure:?}");

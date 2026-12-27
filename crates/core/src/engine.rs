@@ -16,6 +16,7 @@ use crate::{
     adapter::{AgentError, AgentErrorKind, AgentEvent, Probe, SessionInfo, TurnOutcome},
     approval::{ApprovalOutcome, ApprovalRequest},
     approval_rules::{self, ApprovalRule, ParsedRuleInput, RuleHit, RuleScope, RuleSpec},
+    execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope},
     lifecycle::{
         self, ContextRefresh, DeliveryDecision, LifecycleState, MembershipState, delivery_decision,
     },
@@ -23,7 +24,7 @@ use crate::{
     policy::{self, Damp, Policy, PolicyState},
     protected_paths::{self, ProtectedPaths, ProtectedPathsError},
     reaction::{self, PingAnswers, PingAnswersError},
-    store::{self, NewMessage, Store},
+    store::{self, NewMessage, ProjectDeletion, Store},
     types::*,
 };
 
@@ -233,6 +234,8 @@ pub enum SettingError {
     UnknownAgent,
     /// An approval rule was rejected (bad shape or scope).
     InvalidApprovalRule(String),
+    /// An execution-mode override was rejected (bad scope or scope id).
+    InvalidModeScope(String),
     Store(String),
 }
 
@@ -247,6 +250,7 @@ impl std::fmt::Display for SettingError {
             ),
             SettingError::UnknownAgent => f.write_str("no such agent or chat membership"),
             SettingError::InvalidApprovalRule(e) => write!(f, "invalid approval rule: {e}"),
+            SettingError::InvalidModeScope(e) => write!(f, "invalid mode scope: {e}"),
             SettingError::Store(e) => write!(f, "store error: {e}"),
         }
     }
@@ -725,6 +729,146 @@ impl Engine {
         self.store.approval_rule_hits()
     }
 
+    // ---------- execution modes (STRM-920 slice 1) ----------
+
+    /// The mode overrides now in effect, any scope.
+    pub fn mode_overrides(&self) -> rusqlite::Result<Vec<ModeOverride>> {
+        self.store.mode_overrides()
+    }
+
+    /// The mode-change audit log, oldest first.
+    pub fn mode_changes(&self) -> rusqlite::Result<Vec<ModeChange>> {
+        self.store.mode_changes()
+    }
+
+    /// The mode in effect for one (member, channel) request.
+    pub fn execution_mode(
+        &self,
+        member: MemberId,
+        channel: ChannelId,
+    ) -> rusqlite::Result<ExecutionMode> {
+        let overrides = self.store.mode_overrides()?;
+        let project = self.store.project_for_channel(channel);
+        Ok(crate::execution_mode::resolve_mode(
+            member.0,
+            channel.0,
+            project.as_ref().map(|p| p.as_str()),
+            &overrides,
+        ))
+    }
+
+    /// Sets or clears the mode override at one scope and records the audited
+    /// change (who, when, scope, old and new). This is the single write path
+    /// for modes: it is exposed to the app (human) only — no MCP tool, no
+    /// agent chat path, and a future `/yolo` must route through it too.
+    pub fn set_execution_mode(
+        &mut self,
+        now: Millis,
+        scope: ModeScope,
+        scope_id: &str,
+        mode: Option<ExecutionMode>,
+        actor: &str,
+    ) -> Result<Vec<ModeOverride>, SettingError> {
+        // Validate the scope id names something that exists, and canonicalize
+        // it: equivalent forms (braced/uppercase UUIDs, signed or padded
+        // numbers) must not create divergent overrides or audit rows.
+        let canonical: String = match scope {
+            ModeScope::Workspace => {
+                if !scope_id.is_empty() {
+                    return Err(SettingError::InvalidModeScope(
+                        "workspace scope id must be empty".into(),
+                    ));
+                }
+                String::new()
+            }
+            ModeScope::Model => {
+                let id: i64 = scope_id.parse().map_err(|_| {
+                    SettingError::InvalidModeScope("model scope id must be a member id".into())
+                })?;
+                if self.store.member(MemberId(id))?.is_none() {
+                    return Err(SettingError::InvalidModeScope(
+                        "no such member for model scope".into(),
+                    ));
+                }
+                id.to_string()
+            }
+            ModeScope::Chat => {
+                let id: i64 = scope_id.parse().map_err(|_| {
+                    SettingError::InvalidModeScope("chat scope id must be a channel id".into())
+                })?;
+                if self.store.channel(ChannelId(id))?.is_none() {
+                    return Err(SettingError::InvalidModeScope(
+                        "no such channel for chat scope".into(),
+                    ));
+                }
+                id.to_string()
+            }
+            ModeScope::Project => {
+                let Some(project) = ProjectId::parse(scope_id) else {
+                    return Err(SettingError::InvalidModeScope(
+                        "project scope id must be a project uuid".into(),
+                    ));
+                };
+                if crate::store::project(self.store.conn(), &project)?.is_none() {
+                    return Err(SettingError::InvalidModeScope(
+                        "no such project for project scope".into(),
+                    ));
+                }
+                project.as_str().to_string()
+            }
+        };
+        let mut overrides = self.store.mode_overrides()?;
+        let old_mode = overrides
+            .iter()
+            .find(|o| o.scope == scope && o.scope_id == canonical)
+            .map(|o| o.mode);
+        let change = ModeChange {
+            id: 0,
+            scope,
+            scope_id: canonical.clone(),
+            old_mode,
+            new_mode: mode,
+            actor: actor.to_string(),
+            changed_at: now,
+        };
+        // One transaction: the override and its audit entry commit or roll
+        // back together, so an enabled broker never runs on an unaudited
+        // policy.
+        self.store.tx(|c| -> rusqlite::Result<()> {
+            crate::store::set_mode_override_db(c, scope, &canonical, mode, actor, now)?;
+            crate::store::record_mode_change_db(c, &change)?;
+            Ok(())
+        })?;
+        // Derive the returned snapshot from the committed change instead of
+        // re-reading after commit: a post-commit read error must not prevent
+        // the broker from publishing a policy Core has already durably saved.
+        match mode {
+            Some(mode) => {
+                if let Some(existing) = overrides
+                    .iter_mut()
+                    .find(|o| o.scope == scope && o.scope_id == canonical)
+                {
+                    existing.mode = mode;
+                    existing.updated_by = actor.to_string();
+                    existing.updated_at = now;
+                } else {
+                    overrides.push(ModeOverride {
+                        scope,
+                        scope_id: canonical,
+                        mode,
+                        updated_by: actor.to_string(),
+                        updated_at: now,
+                    });
+                }
+            }
+            None => overrides.retain(|o| !(o.scope == scope && o.scope_id == canonical)),
+        }
+        overrides.sort_by(|a, b| {
+            (a.scope.as_str(), a.scope_id.as_str()).cmp(&(b.scope.as_str(), b.scope_id.as_str()))
+        });
+        Ok(overrides)
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -762,24 +906,56 @@ impl Engine {
     }
 
     /// See [`store::forget_empty_project`]. Also drops any runtime state for
-    /// the deleted channels. Returns whether the project went.
-    pub fn forget_empty_project(&mut self, id: &ProjectId) -> rusqlite::Result<bool> {
-        let Some(gone) = self.store.forget_empty_project(id)? else {
-            return Ok(false);
+    /// the deleted channels. Returns the deleted channel ids when the project
+    /// went, `None` when it was not deleted.
+    pub fn forget_empty_project(
+        &mut self,
+        id: &ProjectId,
+    ) -> rusqlite::Result<Option<Vec<ChannelId>>> {
+        self.forget_empty_project_with(id, |_| {})
+    }
+
+    /// Like [`Engine::forget_empty_project`], with a callback the host uses to
+    /// close the approval broker gate immediately before durable deletion.
+    pub fn forget_empty_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> rusqlite::Result<Option<Vec<ChannelId>>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
+        let Some(gone) = self.store.forget_empty_project_with(id, before_delete)? else {
+            return Ok(None);
         };
         self.rt.retain(|(_, ch), _| !gone.contains(ch));
-        Ok(true)
+        Ok(Some(gone))
     }
 
     /// Deletes a project and all its data (STRM-952). See
     /// [`store::delete_project`]. Also drops any runtime state for the
-    /// deleted channels. Returns whether the project went.
-    pub fn delete_project(&mut self, id: &ProjectId) -> rusqlite::Result<bool> {
-        let Some(gone) = self.store.delete_project(id)? else {
-            return Ok(false);
+    /// deleted channels. Returns the deletion outcome (channels plus any
+    /// deferred directory-cleanup error) when the project went, `None` when it
+    /// was not deleted.
+    pub fn delete_project(&mut self, id: &ProjectId) -> rusqlite::Result<Option<ProjectDeletion>> {
+        self.delete_project_with(id, |_| {})
+    }
+
+    /// Like [`Engine::delete_project`], with a callback the host uses to close
+    /// the approval broker gate immediately before durable deletion.
+    pub fn delete_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> rusqlite::Result<Option<ProjectDeletion>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
+        let Some(deleted) = self.store.delete_project_with(id, before_delete)? else {
+            return Ok(None);
         };
-        self.rt.retain(|(_, ch), _| !gone.contains(ch));
-        Ok(true)
+        self.rt.retain(|(_, ch), _| !deleted.channels.contains(ch));
+        Ok(Some(deleted))
     }
 
     /// The channel `name` in `project`, created if new. The project must exist.

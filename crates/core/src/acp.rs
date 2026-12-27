@@ -65,11 +65,12 @@ use crate::approval::{
     ApprovalOutcomeState, ApprovalProvider, ApprovalRequest, ApprovalResolution, ApprovalScope,
     ProviderOption, next_request_id,
 };
+use crate::execution_mode::OperationKind;
 use crate::harness::ModelInfo;
 use crate::protected_paths::{
     self, PathClassification, PathMatchContext, ProtectedPathsHandle, operation_from_acp_kind,
 };
-use crate::types::{BatchId, ChannelId, MemberId};
+use crate::types::{BatchId, ChannelId, MemberId, ProjectId};
 use crate::usage::{
     CumulativeUsage, FieldUpdate, ModelCallUsage, ModelUsage, SessionUsageUpdate, TokenUsage,
     UsageCost,
@@ -81,6 +82,11 @@ pub trait AcpTransport: Send + Sync {
     fn probe(&self) -> Probe;
     /// A fresh connection (spawns a process for a real agent).
     fn connect(&self) -> Result<DynConnectTo<Client>, AgentError>;
+    /// A fresh connection carrying the stable harness id. Transports can use
+    /// it to pin harness-specific session behavior before first use.
+    fn connect_for_harness(&self, _harness: &str) -> Result<DynConnectTo<Client>, AgentError> {
+        self.connect()
+    }
     /// The agent binary, when this transport spawns one (used to recognise
     /// harnesses that need setup before a session, like Devin).
     fn command(&self) -> Option<&std::path::Path> {
@@ -95,6 +101,19 @@ pub struct SpawnTransport {
     pub env: Vec<(String, String)>,
     /// Append every frame as NDJSON `{dir, frame}` (replay-fixture format).
     pub record: Option<PathBuf>,
+}
+
+fn pinned_harness_env(harness: &str, env: &[(String, String)]) -> Vec<(String, String)> {
+    if harness != "codex" {
+        return env.to_vec();
+    }
+    let mut pinned = env
+        .iter()
+        .filter(|(key, _)| key != "INITIAL_AGENT_MODE")
+        .cloned()
+        .collect::<Vec<_>>();
+    pinned.push(("INITIAL_AGENT_MODE".to_string(), "read-only".to_string()));
+    pinned
 }
 
 impl AcpTransport for SpawnTransport {
@@ -113,9 +132,14 @@ impl AcpTransport for SpawnTransport {
     }
 
     fn connect(&self) -> Result<DynConnectTo<Client>, AgentError> {
+        self.connect_for_harness("unknown")
+    }
+
+    fn connect_for_harness(&self, harness: &str) -> Result<DynConnectTo<Client>, AgentError> {
+        let env = pinned_harness_env(harness, &self.env);
         let config = acp::AcpAgentConfig::new(self.command.clone())
             .args(self.args.clone())
-            .envs(self.env.iter().cloned())
+            .envs(env.iter().cloned())
             .envs(crate::proxy_env::loopback_exclusions(&self.env));
         let mut agent = acp::AcpAgent::new(config);
         if let Some(path) = self.record.clone() {
@@ -187,6 +211,7 @@ pub enum ChatToolsPreference {
 
 pub struct AcpAdapter {
     transport: Arc<dyn AcpTransport>,
+    harness: Arc<str>,
     prefer_v2: bool,
     chat_tools: ChatToolsPreference,
     /// The version the agent selected last time (1 or 2).
@@ -200,9 +225,15 @@ pub struct AcpAdapter {
 }
 
 impl AcpAdapter {
+    pub fn harness(mut self, harness: impl Into<Arc<str>>) -> Self {
+        self.harness = harness.into();
+        self
+    }
+
     pub fn new(transport: Arc<dyn AcpTransport>) -> Self {
         AcpAdapter {
             transport,
+            harness: Arc::from("unknown"),
             prefer_v2: true,
             chat_tools: ChatToolsPreference::Auto,
             negotiated: Mutex::new(None),
@@ -274,10 +305,11 @@ impl AgentAdapter for AcpAdapter {
     fn open(&self, req: OpenSession) -> BoxFuture<'_, Result<Arc<dyn AgentSession>, AgentError>> {
         Box::pin(async move {
             self.before_start(&req.cwd);
+            let harness = self.harness.clone();
             let cached = self.negotiated_version();
             if self.prefer_v2 && cached != Some(1) {
                 match crate::acp_v2::open(
-                    self.transport.connect()?,
+                    self.transport.connect_for_harness(&harness)?,
                     &req,
                     self.chat_tools,
                     self.model.clone(),
@@ -295,8 +327,9 @@ impl AgentAdapter for AcpAdapter {
                 }
             }
             let session = open_v1(
-                self.transport.connect()?,
+                self.transport.connect_for_harness(&harness)?,
                 req,
+                harness,
                 self.chat_tools,
                 self.model.clone(),
             )
@@ -411,12 +444,14 @@ pub(crate) fn plan_model(want: Option<&Arc<str>>, offered: Option<&ModelOption>)
                     applied: Ok(()),
                 };
             }
+
             ModelPlan::Set {
                 config_id: opt.config_id.clone(),
                 value: want.clone(),
                 fallback: current,
             }
         }
+
         (Some(_), None) => ModelPlan::Keep {
             current: None,
             applied: Err("it has no model option".into()),
@@ -426,6 +461,32 @@ pub(crate) fn plan_model(want: Option<&Arc<str>>, offered: Option<&ModelOption>)
             applied: Ok(()),
         },
     }
+}
+
+fn codex_reports_read_only(config_options: &serde_json::Value) -> bool {
+    let Some(options) = config_options.as_array() else {
+        return false;
+    };
+    options.iter().any(|option| {
+        let mode_like = ["id", "category", "name"].iter().any(|key| {
+            option
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|value| {
+                    let value = value.to_ascii_lowercase();
+                    value.contains("mode") || value.contains("agent")
+                })
+        });
+        mode_like
+            && ["currentValue", "current_value", "value"]
+                .iter()
+                .any(|key| {
+                    option
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|value| value.eq_ignore_ascii_case("read-only"))
+                })
+    })
 }
 
 /// Initialize, open a session with no chat tools, read its model option and
@@ -1085,7 +1146,7 @@ fn v1_chat_tool_allow(req: &v1::RequestPermissionRequest) -> Option<v1::RequestP
 fn v1_operation(
     req: &v1::RequestPermissionRequest,
     tracked: Option<&TrackedToolCall>,
-) -> crate::execution_mode::OperationKind {
+) -> OperationKind {
     let kind = req
         .tool_call
         .fields
@@ -1095,9 +1156,55 @@ fn v1_operation(
     operation_from_acp_kind(kind.as_deref())
 }
 
-/// Target paths exposed by the ask (and any tracked tool-call fields it
-/// patches). Empty means the harness did not expose a path.
+/// The tracked call's operation kind, when one was recorded. Used as a
+/// conservative second view when the ask supplies a different kind.
+fn v1_tracked_operation(tracked: Option<&TrackedToolCall>) -> Option<OperationKind> {
+    let kind = tracked?.kind.as_deref()?;
+    Some(operation_from_acp_kind(Some(kind)))
+}
+
+fn dedup_paths(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+/// Target paths the ask itself declares, applying ACP patch semantics: a
+/// supplied field replaces the tracked call's field, and an omitted field
+/// falls back to the tracked call. Empty means the harness did not expose a
+/// path after the patch.
 fn v1_target_paths(
+    req: &v1::RequestPermissionRequest,
+    tracked: Option<&TrackedToolCall>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    match &req.tool_call.fields.locations {
+        Some(locations) => paths.extend(locations.iter().map(|l| l.path.clone())),
+        None => {
+            if let Some(tracked) = tracked {
+                paths.extend(tracked.locations.iter().cloned());
+            }
+        }
+    }
+    match &req.tool_call.fields.raw_input {
+        Some(raw) => paths.extend(protected_paths::paths_from_raw_input(raw)),
+        None => {
+            if let Some(tracked) = tracked
+                && let Some(raw) = &tracked.raw_input
+            {
+                paths.extend(protected_paths::paths_from_raw_input(raw));
+            }
+        }
+    }
+    dedup_paths(paths)
+}
+
+/// Every target path reported for this call: the tracked call's fields plus
+/// the ask's own. The conservative backstop so a replacement cannot erase a
+/// protected target the same call exposed earlier.
+fn v1_reported_paths(
     req: &v1::RequestPermissionRequest,
     tracked: Option<&TrackedToolCall>,
 ) -> Vec<std::path::PathBuf> {
@@ -1114,9 +1221,7 @@ fn v1_target_paths(
     if let Some(raw) = &req.tool_call.fields.raw_input {
         paths.extend(protected_paths::paths_from_raw_input(raw));
     }
-    let mut seen = std::collections::HashSet::new();
-    paths.retain(|p| seen.insert(p.clone()));
-    paths
+    dedup_paths(paths)
 }
 
 fn v1_path_classification(
@@ -1126,8 +1231,17 @@ fn v1_path_classification(
     tracked: Option<&TrackedToolCall>,
 ) -> PathClassification {
     let operation = v1_operation(req, tracked);
-    let paths = v1_target_paths(req, tracked);
-    policy.classify(operation, &paths, ctx)
+    let prior_operation = v1_tracked_operation(tracked);
+    let current_paths = v1_target_paths(req, tracked);
+    let reported_paths = v1_reported_paths(req, tracked);
+    protected_paths::classify_patched_call(
+        policy,
+        ctx,
+        operation,
+        prior_operation,
+        &current_paths,
+        &reported_paths,
+    )
 }
 
 /// Whether a v1 ask may take the read auto-allow fast path: a non-MCP
@@ -1171,13 +1285,20 @@ fn v1_now_ms() -> u64 {
 /// Surfaces an approval-required request to the user via [`ApprovalBroker`] and
 /// answers with the option the user picked. Fails closed when no user decision
 /// is available, so nothing approval-required is ever auto-allowed.
+/// `kind` is the harness's operation kind (never the title) and `project` the
+/// session's project; both ride in the request context so the broker can apply
+/// the execution mode (STRM-920 slice 1).
+#[allow(clippy::too_many_arguments)]
 async fn v1_broker_answer(
     req: &v1::RequestPermissionRequest,
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
+    harness: &str,
     broker: Arc<dyn ApprovalBroker>,
     classification: &PathClassification,
+    kind: OperationKind,
+    project: Option<ProjectId>,
 ) -> v1::RequestPermissionResponse {
     let now = v1_now_ms();
     let cc_request_id = next_request_id("acp-v1", req.session_id.0.as_ref());
@@ -1215,7 +1336,12 @@ async fn v1_broker_answer(
                 .collect(),
         },
         requested_at: now,
-        context: Some(serde_json::json!({ "path_policy": classification })),
+        context: Some(serde_json::json!({
+            "path_policy": classification,
+            "operation_kind": kind.as_str(),
+            "project": project.as_ref().map(|p| p.as_str()),
+            "harness": harness,
+        })),
         grantable: false,
     };
     let decision = match broker.request_decision(request).await {
@@ -1326,10 +1452,12 @@ async fn answer_v1(
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
+    harness: &str,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
     policy: &ProtectedPathsHandle,
     cwd: &std::path::Path,
     tracked: Option<&TrackedToolCall>,
+    project: Option<ProjectId>,
 ) -> v1::RequestPermissionResponse {
     if let Some(allow) = v1_chat_tool_allow(req) {
         return allow;
@@ -1340,7 +1468,21 @@ async fn answer_v1(
         return select_allow_v1(req);
     }
     match approval_broker {
-        Some(broker) => v1_broker_answer(req, agent, channel, turn, broker, &classification).await,
+        Some(broker) => {
+            let kind = v1_operation(req, tracked);
+            v1_broker_answer(
+                req,
+                agent,
+                channel,
+                turn,
+                harness,
+                broker,
+                &classification,
+                kind,
+                project,
+            )
+            .await
+        }
         None => v1_cancelled(),
     }
 }
@@ -1348,6 +1490,7 @@ async fn answer_v1(
 async fn open_v1(
     transport: DynConnectTo<Client>,
     req: OpenSession,
+    harness: Arc<str>,
     pref: ChatToolsPreference,
     model: Option<Arc<str>>,
 ) -> Result<Arc<dyn AgentSession>, AgentError> {
@@ -1361,6 +1504,7 @@ async fn open_v1(
     tokio::spawn(run_v1(
         transport,
         req,
+        harness,
         pref,
         model,
         tracker,
@@ -1381,6 +1525,7 @@ async fn open_v1(
 async fn run_v1(
     transport: DynConnectTo<Client>,
     req: OpenSession,
+    harness: Arc<str>,
     pref: ChatToolsPreference,
     model: Option<Arc<str>>,
     tracker: Arc<Mutex<Tracker>>,
@@ -1407,6 +1552,8 @@ async fn run_v1(
     let t_main = tracker.clone();
     let session_cwd = req.cwd.clone();
     let protected_paths = req.protected_paths.clone();
+    let project = req.project.clone();
+    let harness_for_permission = harness.clone();
     // The model the session runs, once session/new reported it. Used to
     // attribute usage updates that omit the model field.
     let session_model = Arc::new(Mutex::new(None::<Arc<str>>));
@@ -1480,6 +1627,7 @@ async fn run_v1(
                 let approval_broker = approval_broker.clone();
                 let session_cwd = session_cwd.clone();
                 let protected_paths = protected_paths.clone();
+                let project = project.clone();
                 async move |r: v1::RequestPermissionRequest, responder, _cx| {
                     let (turn, accepted, tracked) = {
                         let mut tracker = t_perm.lock().expect("lock");
@@ -1495,10 +1643,12 @@ async fn run_v1(
                             agent,
                             channel,
                             turn,
+                            &harness_for_permission,
                             approval_broker.clone(),
                             &protected_paths,
                             &session_cwd,
                             tracked.as_ref(),
+                            project.clone(),
                         )
                         .await,
                     )
@@ -1559,6 +1709,22 @@ async fn run_v1(
             let session_id = new.session_id.clone();
             *session_id_for_connect.lock().expect("lock") = Some(session_id.0.clone());
             let options = serde_json::to_value(&new.config_options).unwrap_or_default();
+            if harness.as_ref() == "codex" && !codex_reports_read_only(&options) {
+                // Report the configuration error first so a close request the
+                // agent never answers cannot keep the session opening; bound
+                // the best-effort cleanup so the task cannot leak either.
+                fail(AgentError::new(
+                    AgentErrorKind::Configuration,
+                    "Codex did not report read-only session mode",
+                ));
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    conn.send_request(v1::CloseSessionRequest::new(new.session_id.clone()))
+                        .block_task(),
+                )
+                .await;
+                return Ok(());
+            }
             let offered = model_option(&options);
             let (current, applied) = match plan_model(model.as_ref(), offered.as_ref()) {
                 ModelPlan::Set {
@@ -1717,6 +1883,33 @@ fn _assert_connect_to<T: ConnectTo<Client>>() {}
 mod tests {
     use super::*;
 
+    #[test]
+    fn codex_read_only_report_is_required() {
+        assert!(codex_reports_read_only(&serde_json::json!([
+            {"id":"mode","currentValue":"read-only"}
+        ])));
+        assert!(!codex_reports_read_only(&serde_json::json!([
+            {"id":"mode","currentValue":"full-access"}
+        ])));
+        assert!(!codex_reports_read_only(&serde_json::json!([])));
+    }
+
+    #[test]
+    fn codex_harness_env_overrides_initial_agent_mode_only() {
+        let env = vec![
+            ("INITIAL_AGENT_MODE".to_string(), "agent".to_string()),
+            ("KEEP".to_string(), "1".to_string()),
+        ];
+        assert_eq!(
+            pinned_harness_env("codex", &env),
+            vec![
+                ("KEEP".to_string(), "1".to_string()),
+                ("INITIAL_AGENT_MODE".to_string(), "read-only".to_string()),
+            ]
+        );
+        assert_eq!(pinned_harness_env("claude-code", &env), env);
+    }
+
     fn v1_req(name: Option<&str>, kind: Option<v1::ToolKind>) -> v1::RequestPermissionRequest {
         let mut fields = v1::ToolCallUpdateFields::new().title("t");
         if let Some(name) = name {
@@ -1804,6 +1997,62 @@ mod tests {
         assert_eq!(
             classification.reason,
             Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v1_request_path_replacement_cannot_drop_tracked_secret_target() {
+        let req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), "src/main.rs");
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: vec![std::path::PathBuf::from("/work/.env")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v1_empty_path_replacement_fails_closed_instead_of_reusing_tracked_safe_path() {
+        let mut req = v1_req(Some("Read"), Some(v1::ToolKind::Read));
+        req.tool_call.fields.locations = Some(Vec::new());
+        req.tool_call.fields.raw_input = Some(serde_json::json!({}));
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: Vec::new(),
+            raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::UnknownPath)
+        );
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v1_request_kind_replacement_cannot_narrow_tracked_protected_edit() {
+        let req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), "src/main.rs");
+        let tracked = TrackedToolCall {
+            name: Some("Edit".into()),
+            kind: Some("edit".into()),
+            locations: vec![std::path::PathBuf::from("/work/.git/hooks/pre-commit")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::ProtectedPath)
         );
         assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
     }

@@ -234,6 +234,7 @@ impl Harness {
     pub fn adapter(&self, model: Option<&str>) -> Arc<dyn AgentAdapter> {
         let opts = self.preset.with_launch_env(self.opts.clone());
         harness::adapter_for(
+            self.preset.id,
             self.transport,
             self.command.clone(),
             self.args.clone(),

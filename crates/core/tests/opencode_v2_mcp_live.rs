@@ -155,6 +155,7 @@ async fn injected_mcp_tool_reaches_the_model() {
             }),
             approval_broker: None,
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");

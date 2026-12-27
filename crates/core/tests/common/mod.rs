@@ -83,8 +83,12 @@ pub async fn main_channel(core: &Core) -> Channel {
 
 impl Harness {
     pub async fn new() -> Self {
+        Self::new_with_config(HostConfig::default()).await
+    }
+
+    pub async fn new_with_config(config: HostConfig) -> Self {
         let clock = ManualClock::new(T0);
-        let (core, events) = Core::start(HostConfig::default(), clock.clone())
+        let (core, events) = Core::start(config, clock.clone())
             .await
             .expect("core starts");
         let main = main_channel(&core).await.id;
@@ -124,10 +128,12 @@ impl Harness {
     ) -> Member {
         let fake = FakeAgent::new(script);
         let f = fake.clone();
-        let adapter = Arc::new(AcpAdapter::new(Arc::new(FnTransport(
-            format!("fake:{handle}"),
-            move || fake::in_process(f.clone()),
-        ))));
+        let adapter = Arc::new(
+            AcpAdapter::new(Arc::new(FnTransport(format!("fake:{handle}"), move || {
+                fake::in_process(f.clone())
+            })))
+            .harness("codex"),
+        );
         let member = self
             .core
             .add_agent(

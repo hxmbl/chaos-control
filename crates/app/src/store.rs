@@ -16,6 +16,7 @@ use chaos_core::{
     approval::{ApprovalId, ApprovalOutcomeState, ApprovalRequest, card_choices, exact_step},
     approval_rules::ApprovalRule,
     engine::CoreEvent,
+    execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope},
     harness::{self, Catalog, HarnessModels, ModelInfo, ModelSource},
     host::AliasRefusal,
     model_cache::{self, CachedModels, Freshness},
@@ -434,6 +435,11 @@ struct Attached {
     /// from adding or removing one.
     approval_rules: Option<Vec<ApprovalRule>>,
     approval_rules_error: Option<Arc<str>>,
+    /// Execution-mode overrides and the audited change log (STRM-920 slice 1),
+    /// and the last error from changing a mode.
+    mode_overrides: Option<Vec<ModeOverride>>,
+    mode_changes: Option<Vec<ModeChange>>,
+    mode_error: Option<Arc<str>>,
     /// Each linked agent's nicknames (STRM-560; only those that have any),
     /// and the last error from changing one.
     nicknames: HashMap<ct::MemberId, Vec<Arc<str>>>,
@@ -503,6 +509,15 @@ pub struct ProtectedPathsSetting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalRulesSetting {
     pub rules: Vec<ApprovalRule>,
+    pub error: Option<Arc<str>>,
+}
+
+/// The Settings pane's view of execution modes (STRM-920 slice 1 / STRM-1010):
+/// the stored overrides and the audited change log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeSetting {
+    pub overrides: Vec<ModeOverride>,
+    pub changes: Vec<ModeChange>,
     pub error: Option<Arc<str>>,
 }
 
@@ -2705,6 +2720,9 @@ impl ChatStore {
             protected_paths_error: None,
             approval_rules: None,
             approval_rules_error: None,
+            mode_overrides: None,
+            mode_changes: None,
+            mode_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
             held_live: None,
@@ -2715,6 +2733,7 @@ impl ChatStore {
         self.load_ping_answers(cx);
         self.load_protected_paths(cx);
         self.load_approval_rules(cx);
+        self.load_mode_setting(cx);
         self.load_nicknames(cx);
         self.load_former_project_agents(cx);
         let project_id = self
@@ -3183,6 +3202,129 @@ impl ChatStore {
                         a.approval_rules_error = None;
                     }
                     Err(e) => a.approval_rules_error = Some(Arc::from(e)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// The Settings pane's view of execution modes (STRM-920 slice 1).
+    pub fn mode_setting(&self) -> Option<ModeSetting> {
+        let attached = self.core.as_ref()?;
+        Some(ModeSetting {
+            overrides: attached.mode_overrides.clone().unwrap_or_default(),
+            changes: attached.mode_changes.clone().unwrap_or_default(),
+            error: attached.mode_error.clone(),
+        })
+    }
+
+    /// The project open in the attached core, if any — the scope the Settings
+    /// pane's mode row writes and reads.
+    pub fn open_project_id(&self) -> Option<ct::ProjectId> {
+        self.core
+            .as_ref()
+            .and_then(|a| a.link.open.as_ref().map(|o| o.project.id.clone()))
+    }
+
+    /// Reads the mode overrides and the audited change log from core.
+    fn load_mode_setting(&mut self, cx: &mut Context<Self>) {
+        let Some(attached) = &self.core else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            let overrides = core.mode_overrides().await;
+            let changes = core.mode_changes().await;
+            this.update(cx, |store, cx| {
+                let Some(a) = &mut store.core else {
+                    return;
+                };
+                match (overrides, changes) {
+                    (Ok(overrides), Ok(changes)) => {
+                        a.mode_overrides = Some(overrides);
+                        a.mode_changes = Some(changes);
+                        a.mode_error = None;
+                    }
+                    (Err(e), _) | (_, Err(e)) => a.mode_error = Some(Arc::from(e)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies one Settings mode line (`mode ask-all|accept-edits|yolo`,
+    /// `mode default` to clear) at the open project's scope (STRM-920 slice 1
+    /// / STRM-1010). Only a human reaches this: the Settings pane is the
+    /// app's surface, and every change is audited with the human's handle.
+    /// Core validates; a refusal shows under the field. Returns whether a
+    /// save was started (blank input does nothing).
+    pub fn submit_mode_input(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let Some(attached) = &self.core else {
+            return false;
+        };
+        let Some(project) = attached.link.open.as_ref().map(|o| o.project.id.clone()) else {
+            return false;
+        };
+        let Some(actor) = attached.link.human_handle.clone() else {
+            return false;
+        };
+        let core = attached.link.core.clone();
+        let text = text.to_string();
+        cx.spawn(async move |this, cx| {
+            // `set_execution_mode` returns the committed override snapshot;
+            // apply it even if the follow-up audit read fails so Settings
+            // never shows the previous policy after a committed save.
+            let result = async {
+                let preset = text.strip_prefix("mode ").unwrap_or(&text).trim();
+                let mode = match preset {
+                    "ask-all" => Some(ExecutionMode::AskAll),
+                    "accept-edits" => Some(ExecutionMode::AcceptEdits),
+                    "yolo" => Some(ExecutionMode::Yolo),
+                    "default" => None,
+                    other => {
+                        return Err(format!(
+                            "unknown mode preset: {other} (ask-all, accept-edits, yolo, default)"
+                        ));
+                    }
+                };
+                let overrides = core
+                    .set_execution_mode(ModeScope::Project, project.as_str(), mode, &actor)
+                    .await?;
+                let changes = core.mode_changes().await;
+                Ok::<(Vec<ModeOverride>, Result<Vec<ModeChange>, String>), String>((
+                    overrides, changes,
+                ))
+            }
+            .await;
+            this.update(cx, |store, cx| {
+                let Some(a) = &mut store.core else {
+                    return;
+                };
+                match result {
+                    Ok((overrides, changes)) => {
+                        a.mode_overrides = Some(overrides);
+                        match changes {
+                            Ok(changes) => {
+                                a.mode_changes = Some(changes);
+                                a.mode_error = None;
+                            }
+                            Err(e) => {
+                                a.mode_error = Some(Arc::from(format!(
+                                    "mode saved, but refreshing mode history failed: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(e) => a.mode_error = Some(Arc::from(e)),
                 }
                 cx.notify();
             })
@@ -7492,6 +7634,9 @@ mod apply_core_event_tests {
             protected_paths_error: None,
             approval_rules: None,
             approval_rules_error: None,
+            mode_overrides: None,
+            mode_changes: None,
+            mode_error: None,
             nicknames: HashMap::new(),
             nicknames_error: None,
             held_live: None,

@@ -185,6 +185,10 @@ pub struct OpenSession {
     /// Built-in + user-added protected paths for this project (STRM-922).
     /// Shared with the host so user additions apply to open sessions.
     pub protected_paths: crate::protected_paths::ProtectedPathsHandle,
+    /// The project of `channel`, when known. Carried into approval request
+    /// context so the broker can resolve the execution mode's project scope
+    /// (STRM-920 slice 1).
+    pub project: Option<crate::types::ProjectId>,
 }
 
 /// The kinds of option an agent offers on a permission request, across

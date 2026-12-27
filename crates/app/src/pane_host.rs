@@ -27,8 +27,8 @@ use crate::{
     mention_highlight::KnownMentions,
     settings,
     store::{
-        ApprovalRulesSetting, ChatStore, MemberPingAnswers, NicknamesSetting, PingAnswersSetting,
-        ProtectedPathsSetting,
+        ApprovalRulesSetting, ChatStore, MemberPingAnswers, ModeSetting, NicknamesSetting,
+        PingAnswersSetting, ProtectedPathsSetting,
     },
 };
 
@@ -93,6 +93,7 @@ enum PaneInputs {
         protected_paths: Option<ProtectedPathsSetting>,
         approval_rules: Option<ApprovalRulesSetting>,
         nicknames: Option<NicknamesSetting>,
+        mode: Option<ModeSetting>,
     },
     Other,
 }
@@ -124,6 +125,7 @@ fn pane_inputs(store: &ChatStore, content: Option<&PaneContent>) -> PaneInputs {
             protected_paths: store.protected_paths(),
             approval_rules: store.approval_rules(),
             nicknames: store.nicknames(),
+            mode: store.mode_setting(),
         },
         _ => PaneInputs::Other,
     }
@@ -172,6 +174,9 @@ pub struct PaneHost {
     protected_path_input: Entity<TextInput>,
     /// Settings: add or remove an approval rule (STRM-925).
     approval_rule_input: Entity<TextInput>,
+    /// Settings: the execution mode (`mode ask-all|accept-edits|yolo`,
+    /// `mode default` to clear; STRM-920 slice 1 / STRM-1010).
+    mode_input: Entity<TextInput>,
     /// Settings: an agent's nicknames (`@handle cody -cx`).
     nickname_input: Entity<TextInput>,
     /// Settings: the terminal command to use.
@@ -194,6 +199,8 @@ impl PaneHost {
                 cx,
             )
         });
+        let mode_input =
+            cx.new(|cx| TextInput::new("e.g. mode yolo, or mode default to clear", cx));
         let nickname_input = cx.new(|cx| TextInput::new("e.g. @codex cody, or @codex -cody", cx));
         let terminal_input = cx.new(|cx| {
             let placeholder = if cfg!(target_os = "macos") {
@@ -243,6 +250,17 @@ impl PaneHost {
                     let started = this
                         .store
                         .update(cx, |store, cx| store.submit_approval_rule(&text, cx));
+                    if started {
+                        input.update(cx, |input, cx| input.clear(cx));
+                    }
+                }
+            }),
+            cx.subscribe(&mode_input, |this, input, event, cx| {
+                if let TextInputEvent::Submit = event {
+                    let text = input.read(cx).text().to_string();
+                    let started = this
+                        .store
+                        .update(cx, |store, cx| store.submit_mode_input(&text, cx));
                     if started {
                         input.update(cx, |input, cx| input.clear(cx));
                     }
@@ -298,6 +316,7 @@ impl PaneHost {
             member_ping_input,
             protected_path_input,
             approval_rule_input,
+            mode_input,
             nickname_input,
             terminal_input,
             _subscriptions: subscriptions,
@@ -699,6 +718,7 @@ impl PaneHost {
             row("Shortcuts", shortcut.into(), true).into_any_element(),
             self.protected_paths_row(cx),
             self.approval_rules_row(cx),
+            self.mode_row(cx),
             self.ping_answers_row(cx),
             self.member_ping_answers_row(cx),
             self.nicknames_row(cx),
@@ -891,6 +911,101 @@ impl PaneHost {
                     .type_style(text::BODY)
                     .text_color(t.ink)
                     .child(self.approval_rule_input.clone()),
+            );
+            if let Some(e) = s.error {
+                column = column.child(
+                    div()
+                        .type_style(text::SMALL)
+                        .text_color(t.ink_soft)
+                        .child(SharedString::from(e.to_string())),
+                );
+            }
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(space::X4)
+            .px(space::X3)
+            .py(space::X2)
+            .rounded(radius::MD)
+            .bg(well)
+            .child(column)
+            .into_any_element()
+    }
+
+    /// "Execution mode": the STRM-1010 preset names (Ask all / Accept edits /
+    /// YOLO) mapped to the project scope override (STRM-920 slice 1). Only a
+    /// human can change a mode — this pane is the app's surface, no MCP tool
+    /// or agent path exists — and every change is audited. Protected paths,
+    /// side-effect chat gates and stored rules still ask in every mode.
+    fn mode_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.theme();
+        let well = t.glass().well;
+        let (setting, open_project) = {
+            let store = self.store.read(cx);
+            (store.mode_setting(), store.open_project_id())
+        };
+        let about: SharedString = match &setting {
+            None => "Execution modes (Ask all / Accept edits / YOLO). Not available yet: no agents are running.".into(),
+            Some(s) => {
+                // Only the open project's own override describes "this
+                // project"; another project's project-scope override must not
+                // show up here.
+                let project_override = open_project.as_ref().and_then(|project| {
+                    s.overrides.iter().find(|o| {
+                        o.scope == chaos_core::execution_mode::ModeScope::Project
+                            && o.scope_id == project.as_str()
+                    })
+                });
+                let current = match project_override {
+                    Some(o) => format!("this project: {}", o.mode.label()),
+                    // With no project override the effective mode is inherited
+                    // (workspace or model default may win before ask-all); do
+                    // not label it "Ask all".
+                    None => "this project: inherited (no project override)".to_string(),
+                };
+                let changes = if s.changes.is_empty() {
+                    "no mode changes yet".to_string()
+                } else {
+                    format!("{} mode change(s) audited", s.changes.len())
+                };
+                format!(
+                    "{current}; {changes}. Type `mode ask-all`, `mode accept-edits`, `mode yolo`, or `mode default` to clear. Only live-verified harnesses and protocol versions enforce these modes; unsupported harnesses have no verified mode enforcement and may use their native approval policy, so these settings (including Ask all) do not block their operations. For verified harnesses, protected paths, side-effect chat tools and stored rules still ask in every mode."
+                )
+                .into()
+            }
+        };
+        let available = setting.is_some();
+        let mut column = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(space::X1)
+            .child(
+                div()
+                    .type_style(text::BODY)
+                    .font_weight(text::MEDIUM)
+                    .text_color(if available { t.ink } else { t.muted })
+                    .child("Execution mode"),
+            )
+            .child(
+                div()
+                    .type_style(text::SMALL)
+                    .text_color(t.muted)
+                    .child(about),
+            );
+        if let Some(s) = setting {
+            column = column.child(
+                div()
+                    .px(space::X2)
+                    .py(space::X1)
+                    .rounded(radius::MD)
+                    .border_1()
+                    .border_color(t.faint)
+                    .type_style(text::BODY)
+                    .text_color(t.ink)
+                    .child(self.mode_input.clone()),
             );
             if let Some(e) = s.error {
                 column = column.child(

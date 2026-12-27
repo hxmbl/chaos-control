@@ -141,6 +141,7 @@ async fn v2_permission_uses_correlated_arguments_and_fails_closed_when_unresolve
                 events: EventSink::new(|_| {}),
                 approval_broker: Some(broker),
                 protected_paths: Default::default(),
+                project: None,
             })
             .await
             .expect("open session");
@@ -343,6 +344,7 @@ async fn v2_permission_mediates_non_shell_actions_when_asked() {
                 events: EventSink::new(|_| {}),
                 approval_broker: Some(broker),
                 protected_paths: Default::default(),
+                project: None,
             })
             .await
             .expect("open session");
@@ -441,6 +443,7 @@ async fn v2_permission_reply_failure_records_failed() {
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -528,6 +531,7 @@ async fn v2_no_broker_emits_warning_and_does_not_reply() {
             events: EventSink::new(move |e| events_sink.lock().unwrap().push(e)),
             approval_broker: None,
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -614,6 +618,7 @@ async fn v2_permission_lost_resolution_records_not_sent() {
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -711,6 +716,7 @@ async fn v2_permission_timeout_resolution_records_not_sent() {
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -854,6 +860,7 @@ async fn v2_no_mode_setting_requests_sent() {
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -955,6 +962,7 @@ async fn v2_permission_not_auto_answered_without_user_decision() {
             events: EventSink::new(|_| {}),
             approval_broker: Some(broker),
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -1049,6 +1057,7 @@ async fn v2_question_permission_is_denied_without_asking_the_user() {
             }),
             approval_broker: None,
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -1148,6 +1157,7 @@ async fn v2_question_form_is_dismissed_so_the_turn_can_continue() {
             }),
             approval_broker: None,
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -1317,6 +1327,7 @@ async fn v2_failed_question_dismissal_ends_the_turn_and_redacts_the_body() {
             }),
             approval_broker: None,
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -1456,6 +1467,7 @@ async fn failed_question_reject_ends_the_turn_and_redacts(status: StatusCode) {
             }),
             approval_broker: None,
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -1620,6 +1632,7 @@ async fn v2_retired_session_cancels_approvals_before_the_interrupt() {
             }),
             approval_broker: Some(Arc::new(OrderBroker { log: log.clone() })),
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");
@@ -1725,6 +1738,7 @@ async fn v2_retired_session_refuses_new_prompts() {
             }),
             approval_broker: None,
             protected_paths: Default::default(),
+            project: None,
         })
         .await
         .expect("open session");

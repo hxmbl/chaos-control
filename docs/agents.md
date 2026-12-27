@@ -571,9 +571,15 @@ answer").
 Permission mediation is being finished incrementally under STRM-612. Chaos
 Control owns request identity, the decision and the recorded outcome; adapters
 preserve the provider's own choice semantics and do not invent options.
-There is no permission-mode API: `ask-all` and `accept-edits` are
-**unsupported/unverified**, are not offered, and no provider callback is
-auto-answered to imitate a mode.
+Execution modes (STRM-920 slice 1, presets per STRM-1010) are wired into the
+approval broker: `ask-all` (default), `accept-edits` and `yolo` decide whether
+a grantable permission request is auto-allowed or surfaced as a card. Modes
+only ever loosen the baseline for operations the 922/923/925 hard edges
+already consider safe — a hard edge always asks in every mode, stored rules
+win in every mode, and unknown operation kinds fail closed. Chaos Control
+still never calls `session/set_mode` or any provider mode endpoint: the
+hybrid adapter enforces CC's policy on top of the harness's own permission
+asks (STRM-921 decision, 2026-12-16).
 
 The approval broker persists an outcome before publishing it. A failed store
 write keeps the request ID blocked for replay in that process (the decision may
@@ -702,6 +708,44 @@ cannot overwrite it.
   requests record the rule in `approval_rule_hits` (`cc_request_id`,
   `rule_id`, `action`) and the log, and count as resolved for the replay
   guard. Tests: `approval_rules.rs` unit tests, `tests/approval_grants.rs`.
+- **Execution modes (STRM-920 slice 1 / STRM-1010).** Modes are stored as
+  overrides in `core.db` (`execution_mode_overrides`) at four scopes —
+  per-model default (per model member), workspace, project and chat — and
+  resolved most-specific first: chat > project > workspace > model default >
+  ask-all. The mode in effect is resolved per request, so a change applies to
+  new requests only and never approves queued work. Changes are human-only:
+  the Settings pane ("Execution mode", `mode ask-all|accept-edits|yolo`,
+  `mode default` to clear, project scope) and the Core API
+  (`Core::set_execution_mode`) are the only write paths — no MCP tool, no
+  agent chat path, and a future `/yolo` must route through the same gate.
+  Every change is audited in `execution_mode_changes` (who, when, scope, old
+  and new mode). The broker auto-allows a grantable request when the resolved
+  mode's verdict allows its operation kind: `accept-edits` allows
+  edits/deletes/moves; `yolo` allows every other known kind except commands.
+  Commands ask in every mode — including yolo — until a harness's exposed
+  target paths are verified to cover every side effect of a command (STRM-926):
+  a location reported alongside a command does not prove what the shell
+  command will touch, and the command queue is out of slice 1. Hard edges decided earlier
+  by `grants_apply_to`/`hard_edges_clear` (protected paths 922, side-effect
+  chat gates 923, delegation 744, missing or protected path classification)
+  always ask, and an unclassified operation (command/fetch/unknown kind) with
+  no exposed target path cannot be auto-allowed by a mode —
+  `matched.is_empty()` alone does not prove exposure. Stored allow/ask/deny
+  rules are evaluated first and win in every mode: a matching allow rule can
+  still allow such an operation without a card. Providers with no
+  live-verified mode contract (the
+  `HostConfig::mode_verified_providers` list, default
+  `execution_mode::LIVE_VERIFIED_PROVIDERS`) have no verified mode
+  enforcement and may use their native approval policy, so these settings
+  (including Ask all) do not block their operations: the default now enables
+  only `acp_v1:codex`, keyed as `protocol:harness`; every other
+  harness/provider pair remains unsupported. Tests: `execution_mode.rs` unit
+  tests, `tests/execution_modes.rs` (pins `(ACP v1, codex)` through the host
+  config); live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in)
+  **verified** with its session mode pinned to `read-only`
+  (`INITIAL_AGENT_MODE=read-only`) — asks carry kind + rawInput and the allow
+  round trip works; without the pin it emits no asks and auto-runs
+  (unsupported as configured).
 - **Harness usage (STRM-1004).** ACP `usage_update` (context used/size,
   optional cumulative `cost` and `cumulativeUsage`) and per-model-call
   `token_usage` updates are normalised by the adapter into protocol-neutral
@@ -757,8 +801,8 @@ not real-orchestrator evidence.
 | Approval grants and rules (`approval_rules.rs`, `host.rs`, STRM-925/1012) | `request_decision` computes `grantable` (not chat_mcp, not delegated, path classification present, no protected targets/reason, concrete command for unclassified ops, provider allow-once exists); stored allow/ask/deny rules evaluate only when grantable; card grants `grant:once/session/always` and provider `always` map to a one-time allow plus a stored rule in `approval_rules`; grants never apply to protected paths (922), side-effect gates (923) or delegated contexts (744) | Auto-decided: `Selected` allow-once/reject with `actor=rule:<id>`; card grants: `Selected` provider one-time choice plus `approval_rules` row; outcomes recorded by adapters as before; hit recorded in `approval_rule_hits` | `approval_rules.rs` unit tests (segments, glob, precedence, protected/delegated exemption, input parsing); `tests/approval_grants.rs` (session grant answered once then reused without a card, protected paths always ask and refuse grant tokens, command pattern allow/deny/revoke, agent-scoped always grant + protected still asks, chat_mcp gate never grantable) |
 | Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
+| `ask-all` / `accept-edits` / `yolo` modes (STRM-920 slice 1) | No `session/set_mode`/mode-config mutation in product code (unchanged); modes are enforced CC-side in the broker: a grantable request is auto-allowed when the resolved mode's verdict allows its operation kind, else surfaced as a card. Commands ask in every mode (including yolo) because a command's reported location does not prove its side effects until target exposure is verified (STRM-926); `accept-edits` allows edits/deletes/moves and `yolo` allows other known kinds. Hard edges (`hard_edges_clear`), unknown kinds, commands, unexposed-path unclassified ops and stored rules behave identically in every mode | CC-mediated auto-decision (`actor=mode:<mode>`) for the verified `(ACP v1, codex)` harness pair; card otherwise | Auto-decided outcomes recorded like rule decisions; `approval_rule_hits` only for rules | Slice 1 wired and fake-tested (`tests/execution_modes.rs`, pins `(ACP v1, codex)` via `HostConfig::mode_verified_providers`); `LIVE_VERIFIED_PROVIDERS` contains `acp_v1:codex` only. Codex uses the harness-specific `INITIAL_AGENT_MODE=read-only` launch pin, so other ACP harnesses remain unsupported even if they share `acp_v1`. Live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in) **verified** with this read-only pin — it emits `session/request_permission` with kind + rawInput (protocol-exposed) and the allow-answer round trip works; without the pin (default `agent`/auto-review) it emits no asks and auto-runs even `rm`, so it is unsupported as configured. Scope decision 2026-11-20 stands: `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` and `tests/opencode_v2_approval.rs` still assert no mode endpoint is called — CC never calls provider mode APIs (pinning the harness's own session mode via ACP is the adapter contract, STRM-920 item 3, not a provider mode API). |
 | Harness usage (`usage_update`, `token_usage`; STRM-1004) | ACP v1/v2 parse `usage_update` (used/size, optional cost/cumulativeUsage) and `token_usage` (per-call token counts + optional model) into normalised `SessionUsage` / `ModelCallUsage` events; v1 advertises `session.tokenUsage` | Informational, not an approval path: stored in project `agents.db` (`session_usage` per agent × channel; `model_call_usage` per call) and logged; no mode or permission decision reads it | Session context used/size, cost amount/currency, cumulative total; per-call token breakdown, optional model, turn | Live verification 2026-12-27: **codex-acp 2.18.0** (ACP v2 selected, signed in, read-only pin) arrived with `token_usage` total/input/output/thought/cachedRead/cachedWrite (no model field; attributed to configured session model) and `usage_update` used/size; no cost on the ChatGPT plan. `tests/usage.rs` covers v1+v2 parsing/storage, fallback model attribution, and a harness that sends none; `usage.rs` unit tests cover patches/cost/cumulative. |
-| `ask-all` / `accept-edits` | No mode handling or `session/set_mode`/mode-config mutation in product code; no permission-mode API in adapters | Supported by adapter/code+test evidence; no mode API used, no auto-answer | n/a | Scope decision 2026-11-20; `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` asserts no `session/set_mode` sent on ACP replay; `tests/opencode_v2_approval.rs` `v2_no_mode_setting_requests_sent` asserts no mode endpoint is called, and `v2_permission_not_auto_answered_without_user_decision` asserts no auto-reply/outcome without a user decision. Real V2 probe (opencode v2.3.2 local `serve`): `/api/session/mode` and `/api/session/set_mode` exist (400 missing `sessionID`, not 404); CC never calls them. Hx signed off on this evidence bar for STRM-612 slice (4) on 2026-11-21. |
 
 ### Retained ACP guarantees
 
