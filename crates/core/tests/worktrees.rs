@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use chaos_core::{
     acp::{AcpAdapter, FnTransport},
+    approval::ApprovalOutcomeState,
     engine::{CoreEvent, PostError},
     fake::{self, FakeAgent},
     host::{AgentSpec, Core, HostConfig, ManualClock},
@@ -176,7 +177,7 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
         db: Some(data.clone()),
         ..HostConfig::default()
     };
-    let (core, _events) = Core::start(config, ManualClock::new(T0)).await.unwrap();
+    let (core, mut events) = Core::start(config, ManualClock::new(T0)).await.unwrap();
     core.ensure_project(project_id(), "Test", Some(root.to_str().unwrap()))
         .await
         .unwrap();
@@ -230,7 +231,17 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
         channel: main,
         epoch: 0,
     };
-    let via_tool = core.tool(scope, "chat_worktree", json!({})).await.unwrap();
+    let mut seen = Vec::new();
+    let via_tool = tool_approved_on(
+        &core,
+        &mut events,
+        &mut seen,
+        scope,
+        "chat_worktree",
+        json!({}),
+    )
+    .await
+    .unwrap();
     assert_eq!(via_tool["created"], json!(false));
     assert_eq!(
         via_tool["worktree"],
@@ -363,6 +374,68 @@ async fn chat_worktree_rejects_a_stale_session_epoch() {
     assert!(
         !root.join(".chaos").join("worktrees").exists(),
         "a stale session must not start git"
+    );
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_worktree_asks_for_approval_and_fails_closed() {
+    let (core, mut events, member, channel, root, data) =
+        worktree_fixture_with_events("gate").await;
+    let scope = Scope {
+        agent: member,
+        channel,
+        epoch: 0,
+    };
+    let worktrees = root.join(".chaos").join("worktrees");
+
+    // Reject: the tool fails and no git worktree is started.
+    let creating = core.clone();
+    let call = tokio::spawn(async move { creating.tool(scope, "chat_worktree", json!({})).await });
+    let request = loop {
+        if let CoreEvent::ApprovalRequested(request) = events.recv().await.unwrap() {
+            break request;
+        }
+    };
+    assert_eq!(request.operation.action.as_ref(), "chat_worktree");
+    core.resolve_approval(&request.cc_request_id, "reject")
+        .unwrap();
+    let err = call.await.unwrap().unwrap_err();
+    assert!(err.contains("approval denied"), "error was: {err}");
+    assert!(
+        !worktrees.exists(),
+        "a rejected chat_worktree must not create a checkout"
+    );
+    assert_eq!(
+        core.approval_outcome(&request.cc_request_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalOutcomeState::Denied
+    );
+
+    // Approve: the worktree is created and Allowed is recorded.
+    let creating = core.clone();
+    let call = tokio::spawn(async move { creating.tool(scope, "chat_worktree", json!({})).await });
+    let request = loop {
+        if let CoreEvent::ApprovalRequested(request) = events.recv().await.unwrap() {
+            break request;
+        }
+    };
+    core.resolve_approval(&request.cc_request_id, "once")
+        .unwrap();
+    let out = call.await.unwrap().unwrap();
+    assert_eq!(out["created"], json!(true));
+    assert!(worktrees.exists());
+    assert_eq!(
+        core.approval_outcome(&request.cc_request_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalOutcomeState::Allowed
     );
 
     core.shutdown().await;

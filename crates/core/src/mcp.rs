@@ -5,11 +5,14 @@
 //! `chat_react`, `chat_pin`, `chat_claim`, `chat_review`, `chat_worktree`,
 //! `chat_knowledge` (STRM-674), `chat_emoji_search`, `chat_status`,
 //! `chat_set_wake_preference`, and the peer actions `chat_refuse` and
-//! `chat_dissent` (STRM-343). They just
-//! run: there is no approval gate. `chat_react` adds or removes a reaction and
-//! never wakes anyone (STRM-467); `chat_pin` pins or unpins a message for the
-//! channel, also without waking anyone (STRM-840); `chat_claim` claims or
-//! releases a message as your task, likewise without waking anyone
+//! `chat_dissent` (STRM-343). Pure chat and coordination tools just run.
+//! First-party tools with real side effects — `chat_knowledge` write/delete,
+//! `chat_worktree`, `chat_review`, and `chat_claim` completion (`done: true`) —
+//! go through the approval broker and fail closed without a user decision
+//! (STRM-923; see [`requires_approval`]). `chat_react` adds or removes a
+//! reaction and never wakes anyone (STRM-467); `chat_pin` pins or unpins a
+//! message for the channel, also without waking anyone (STRM-840); `chat_claim`
+//! claims or releases a message as your task, likewise without waking anyone
 //! (STRM-340). Every call is scoped by a bearer token minted for one
 //! session (agent x channel) and revoked when that session closes. The author
 //! of a post is taken from the token, never from the arguments. Channel
@@ -130,6 +133,73 @@ pub const TOOL_NAMES: [&str; 15] = [
     "chat_set_wake_preference",
 ];
 
+/// Whether a tool call has real side effects and must pass the approval
+/// broker before it runs (STRM-923). Pure chat and coordination calls
+/// (`chat_send`, `chat_react`, `chat_context`, `chat_read`, `chat_search`,
+/// `chat_pin`, `chat_emoji_search`, `chat_status`, `chat_set_wake_preference`,
+/// plain `chat_claim`, `chat_refuse`, `chat_dissent`) and the read-only
+/// knowledge op stay ungated.
+pub fn requires_approval(name: &str, args: &Value) -> bool {
+    match name {
+        "chat_knowledge" => matches!(
+            args.get("op").and_then(Value::as_str),
+            Some("write" | "delete")
+        ),
+        "chat_worktree" | "chat_review" => true,
+        "chat_claim" => args.get("done").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
+/// Human-readable `(action, summary)` for a side-effecting tool's approval
+/// request, shown in the approval pane.
+pub fn approval_operation(name: &str, args: &Value) -> (String, String) {
+    let message_id = || {
+        args.get("message_id")
+            .and_then(Value::as_u64)
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "#?".into())
+    };
+    match name {
+        "chat_knowledge" => {
+            let op = args.get("op").and_then(Value::as_str).unwrap_or("write");
+            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
+            (
+                format!("chat_knowledge {op}"),
+                format!("{op} project knowledge note \"{topic}\""),
+            )
+        }
+        "chat_worktree" => {
+            if args.get("remove").and_then(Value::as_bool) == Some(true) {
+                (
+                    "chat_worktree remove".into(),
+                    "remove your git worktree".into(),
+                )
+            } else {
+                (
+                    "chat_worktree".into(),
+                    "get or create your git worktree".into(),
+                )
+            }
+        }
+        "chat_review" => {
+            let outcome = args.get("outcome").and_then(Value::as_str).unwrap_or("?");
+            (
+                "chat_review".into(),
+                format!("record review \"{outcome}\" on {}", message_id()),
+            )
+        }
+        "chat_claim" => (
+            "chat_claim done".into(),
+            format!(
+                "complete your claim on {} through the review gate",
+                message_id()
+            ),
+        ),
+        _ => (name.to_string(), name.to_string()),
+    }
+}
+
 fn schema(v: Value) -> Arc<serde_json::Map<String, Value>> {
     match v {
         Value::Object(m) => Arc::new(m),
@@ -200,7 +270,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_claim",
-            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Claiming is safe to repeat; on a release retry send the claim_id returned by the original claim so a lost response cannot release a newer episode. Releasing another agent's claim is refused (a human can force-release). With done: true (STRM-342) you complete the work instead of handing it back: completion needs a different-model approval and no outstanding objections, otherwise the answer reports the blocked gate; a human can complete past it (recorded as an override).",
+            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Claiming is safe to repeat; on a release retry send the claim_id returned by the original claim so a lost response cannot release a newer episode. Releasing another agent's claim is refused (a human can force-release). With done: true (STRM-342) you complete the work instead of handing it back: completion needs a different-model approval and no outstanding objections, otherwise the answer reports the blocked gate; a human can complete past it (recorded as an override). Completion asks for user approval through the approval broker (STRM-923) and fails closed without it.",
             schema(
                 json!({"type": "object", "required": ["message_id"], "properties": {
                     "message_id": {"type": "integer", "description": "The message to claim or release (in this project)."},
@@ -212,7 +282,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_review",
-            "Review claimed work (STRM-342): approve, request changes, or object to the work in a claimed message, with an optional note. You must be a channel member and not the claimant. Reviews are recorded with your model and the claimant's; only an approve from a different model counts toward the completion gate. Quiet: wakes and notifies nobody. The claimant completes with chat_claim done:true once approved with no objections outstanding.",
+            "Review claimed work (STRM-342): approve, request changes, or object to the work in a claimed message, with an optional note. You must be a channel member and not the claimant. Reviews are recorded with your model and the claimant's; only an approve from a different model counts toward the completion gate. Quiet: wakes and notifies nobody. The claimant completes with chat_claim done:true once approved with no objections outstanding. Reviewing asks for user approval through the approval broker (STRM-923) and fails closed without it.",
             schema(
                 json!({"type": "object", "required": ["message_id", "outcome"], "properties": {
                     "message_id": {"type": "integer", "description": "The claimed message to review (in this project)."},
@@ -223,7 +293,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_worktree",
-            "Get your own git worktree for this project (creating it if needed), or remove it with remove: true (STRM-692). Your worktree is a separate checkout on branch chaos/<you>-<channel>, clean from HEAD, at the returned path: work there by that absolute path so parallel agents never touch each other's files. Getting it again returns the same worktree. Removing refuses while it has uncommitted changes (ignored files only, e.g. build output, refuse too unless force: true discards them with the checkout); your branch is kept either way. Claims you place while you have a worktree record its path.",
+            "Get your own git worktree for this project (creating it if needed), or remove it with remove: true (STRM-692). Your worktree is a separate checkout on branch chaos/<you>-<channel>, clean from HEAD, at the returned path: work there by that absolute path so parallel agents never touch each other's files. Getting it again returns the same worktree. Removing refuses while it has uncommitted changes (ignored files only, e.g. build output, refuse too unless force: true discards them with the checkout); your branch is kept either way. Claims you place while you have a worktree record its path. Each call asks for user approval through the approval broker (STRM-923) and fails closed without it.",
             schema(json!({"type": "object", "properties": {
                 "remove": {"type": "boolean", "description": "Remove your worktree (only when clean) instead of getting or creating it."},
                 "force": {"type": "boolean", "description": "With remove: also discard ignored files (e.g. build output) with the checkout. Never discards tracked or untracked work."}
@@ -231,7 +301,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_knowledge",
-            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md (advisory: regenerated on each write/delete only when git sharing can be verified — otherwise the previous index is left untouched and write/delete results report index_written false with index_error saying why); they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
+            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md (advisory: regenerated on each write/delete only when git sharing can be verified — otherwise the previous index is left untouched and write/delete results report index_written false with index_error saying why); they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Read is ungated; write and delete ask for user approval through the approval broker (STRM-923) and fail closed without it. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
             schema(json!({"type": "object", "properties": {
                 "op": {"type": "string", "enum": ["read", "write", "delete"], "description": "Default read."},
                 "topic": {"type": "string", "description": "Note topic; omit to list."},
@@ -1008,12 +1078,12 @@ pub fn call_tool(
         }
         "chat_knowledge" => {
             // STRM-674: persistent project knowledge in
-            // `.chaos/knowledge/`. Membership is the only gate (the
-            // session token already scopes the caller to one agent x
-            // channel). There is no overwrite rule: writes replace
-            // the whole file and deletes remove it, like peer file
-            // edits in git. Running here on the core actor simply
-            // serialises tool calls within one live process.
+            // `.chaos/knowledge/`. Membership scopes the caller to the
+            // channel; write and delete also pass the approval broker
+            // before reaching here (STRM-923). There is no overwrite
+            // rule: writes replace the whole file and deletes remove it,
+            // like peer file edits in git. Running here on the core
+            // actor simply serialises tool calls within one live process.
             if !engine.store().is_member(scope.channel, scope.agent)? {
                 return Err(ToolError("not_found: no such channel".into()));
             }

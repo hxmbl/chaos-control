@@ -194,7 +194,7 @@ async fn objections_and_change_requests_block_until_superseded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_refusals_and_views() {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
     let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
     let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
     let task = h.say("task: reviewed work").await;
@@ -226,10 +226,10 @@ async fn review_refusals_and_views() {
     );
 
     // The MCP tool records with models and note, and reports counting.
+    let reviewer_scope = scope(&h, reviewer.member.id);
     let reviewed = h
-        .core
-        .tool(
-            scope(&h, reviewer.member.id),
+        .tool_approved(
+            reviewer_scope,
             "chat_review",
             json!({"message_id": task.id.0, "outcome": "approve", "note": "lgtm"}),
         )
@@ -285,9 +285,8 @@ async fn review_refusals_and_views() {
 
     // An invalid outcome is rejected whole.
     let bad = h
-        .core
-        .tool(
-            scope(&h, reviewer.member.id),
+        .tool_approved(
+            reviewer_scope,
             "chat_review",
             json!({"message_id": task.id.0, "outcome": "shrug"}),
         )

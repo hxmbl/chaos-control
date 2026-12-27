@@ -19,9 +19,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{
     adapter::*,
     approval::{
-        ApprovalBroker, ApprovalBrokerError, ApprovalDecision, ApprovalDecisionKind, ApprovalId,
-        ApprovalOutcome, ApprovalOutcomeState, ApprovalProvider, ApprovalRequest,
-        ApprovalResolution, ApprovalScope,
+        ApprovalBroker, ApprovalBrokerError, ApprovalChoices, ApprovalDecision,
+        ApprovalDecisionKind, ApprovalId, ApprovalOperation, ApprovalOutcome, ApprovalOutcomeState,
+        ApprovalProvider, ApprovalRequest, ApprovalResolution, ApprovalScope, next_request_id,
     },
     engine::{
         AgentStatus, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError, PostRequest,
@@ -182,6 +182,13 @@ enum Cmd {
         name: String,
         args: Value,
         reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// Preflight for a side-effecting chat tool before it asks for approval:
+    /// whether `scope` still names a live session and a channel member, so a
+    /// retired session or outsider is rejected without prompting (STRM-923).
+    ToolScopeCheck {
+        scope: Scope,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     /// Plans a `chat_worktree` call for a session scope. Carries the
     /// epoch so a call admitted under a closed or replaced session is
@@ -575,6 +582,233 @@ fn approval_log_context(request: &ApprovalRequest) -> chaos_log::Context {
     }
 }
 
+/// Provider key for approvals raised by Chaos Control's own chat MCP tools
+/// (STRM-923). Distinct from harness adapter providers so a retired chat
+/// session's closed scope never collides with a harness session.
+const CHAT_MCP_PROVIDER: &str = "chat_mcp";
+
+fn chat_mcp_provider() -> ApprovalProvider {
+    ApprovalProvider::Other(Arc::from(CHAT_MCP_PROVIDER))
+}
+
+/// Scope key for one chat MCP session (agent x channel x epoch).
+fn chat_mcp_session_id(agent: MemberId, channel: ChannelId, epoch: u64) -> Arc<str> {
+    Arc::from(format!("agent:{agent}:channel:{channel}:epoch:{epoch}"))
+}
+
+fn chat_mcp_scope(agent: MemberId, channel: ChannelId, epoch: u64) -> ApprovalScope {
+    ApprovalScope::new(
+        chat_mcp_provider(),
+        chat_mcp_session_id(agent, channel, epoch),
+    )
+}
+
+async fn record_chat_tool_outcome(
+    approvals: &RuntimeApprovalBroker,
+    id: ApprovalId,
+    state: ApprovalOutcomeState,
+    provider_reply: Option<Value>,
+    execution_effect: Option<Value>,
+    error: Option<Arc<str>>,
+) {
+    let _ = approvals
+        .record_outcome(ApprovalOutcome {
+            cc_request_id: id,
+            state,
+            provider_reply,
+            execution_effect,
+            error,
+            recorded_at: Some(approvals.clock.now()),
+        })
+        .await;
+}
+
+/// Asks the approval broker for a decision on a side-effecting chat tool call
+/// (STRM-923). Returns the CC request id on an allow decision; any denial,
+/// cancellation, correlation mismatch or broker failure records the matching
+/// outcome and returns an error, so the caller never executes without an
+/// explicit allow.
+async fn request_chat_tool_approval(
+    approvals: &RuntimeApprovalBroker,
+    scope: Scope,
+    name: &str,
+    args: &Value,
+) -> Result<ApprovalId, String> {
+    let now = approvals.clock.now();
+    let id = next_request_id(
+        CHAT_MCP_PROVIDER,
+        &chat_mcp_session_id(scope.agent, scope.channel, scope.epoch),
+    );
+    let (action, summary) = mcp::approval_operation(name, args);
+    let request = ApprovalRequest {
+        cc_request_id: id.clone(),
+        provider: chat_mcp_provider(),
+        provider_request_ref: Arc::from(name),
+        session_id: chat_mcp_session_id(scope.agent, scope.channel, scope.epoch),
+        agent: scope.agent,
+        channel: scope.channel,
+        turn: None,
+        operation: ApprovalOperation {
+            action: Arc::from(action),
+            tool_name: Some(Arc::from(name)),
+            summary: Some(Arc::from(summary)),
+            arguments: Some(args.clone()),
+            raw: None,
+        },
+        choices: ApprovalChoices::DecisionVocabulary {
+            decisions: vec![Arc::from("reject"), Arc::from("once")],
+            raw: None,
+        },
+        requested_at: now,
+        context: Some(serde_json::json!({"epoch": scope.epoch})),
+    };
+    let decision = match approvals.request_decision(request).await {
+        Ok(decision) => decision,
+        Err(error) => {
+            // A retired scope's `NotSent` is already recorded by the broker;
+            // an already-resolved id keeps its first outcome.
+            let message = error.message.as_ref();
+            if !message.contains("already resolved") && !message.contains("retired") {
+                record_chat_tool_outcome(
+                    approvals,
+                    id,
+                    ApprovalOutcomeState::Failed,
+                    None,
+                    None,
+                    Some(Arc::from(message)),
+                )
+                .await;
+            }
+            return Err(format!("approval failed: {error}"));
+        }
+    };
+    if decision.cc_request_id != id {
+        record_chat_tool_outcome(
+            approvals,
+            id,
+            ApprovalOutcomeState::Failed,
+            None,
+            None,
+            Some(Arc::from("approval decision correlation mismatch")),
+        )
+        .await;
+        return Err("approval failed: decision correlation mismatch".into());
+    }
+    match decision.decision {
+        ApprovalDecisionKind::Selected { choice } if choice.as_ref() == "once" => Ok(id),
+        ApprovalDecisionKind::Selected { choice } if choice.as_ref() == "reject" => {
+            record_chat_tool_outcome(
+                approvals,
+                id,
+                ApprovalOutcomeState::Denied,
+                Some(serde_json::json!({"choice": "reject"})),
+                Some(serde_json::json!({"executed": false})),
+                None,
+            )
+            .await;
+            Err(format!("approval denied: {name} was rejected"))
+        }
+        ApprovalDecisionKind::Selected { .. } => {
+            record_chat_tool_outcome(
+                approvals,
+                id,
+                ApprovalOutcomeState::Failed,
+                None,
+                Some(serde_json::json!({"executed": false})),
+                Some(Arc::from("invalid chat tool approval choice")),
+            )
+            .await;
+            Err("approval failed: invalid choice".into())
+        }
+        ApprovalDecisionKind::NotResolved { resolution } => {
+            let resolution_name = match resolution {
+                ApprovalResolution::Lost => "lost",
+                ApprovalResolution::Timeout => "timeout",
+                ApprovalResolution::Disconnect => "disconnect",
+                ApprovalResolution::Cancelled => "cancelled",
+            };
+            record_chat_tool_outcome(
+                approvals,
+                id,
+                ApprovalOutcomeState::NotSent,
+                None,
+                Some(serde_json::json!({"executed": false})),
+                Some(Arc::from(format!("approval unresolved: {resolution_name}"))),
+            )
+            .await;
+            Err(format!("approval not granted: {resolution_name}"))
+        }
+    }
+}
+
+async fn check_tool_scope(tx: &mpsc::UnboundedSender<Cmd>, scope: Scope) -> Result<(), String> {
+    let (reply, wait) = oneshot::channel();
+    tx.send(Cmd::ToolScopeCheck { scope, reply })
+        .map_err(|_| GONE.to_string())?;
+    wait.await.map_err(|_| GONE.to_string())?
+}
+
+/// Runs a chat tool call on the actor (or the off-actor git path for
+/// `chat_worktree`).
+async fn execute_chat_tool(
+    tx: &mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    scope: Scope,
+    name: String,
+    args: Value,
+) -> Result<Value, String> {
+    // chat_worktree runs its git step off the actor (STRM-692 review):
+    // plan/apply round-trips bookend a blocking git task instead of one
+    // actor call.
+    if name == "chat_worktree" {
+        return run_worktree_tool(tx, rt, operations, scope, &args).await;
+    }
+    let (reply, wait) = oneshot::channel();
+    tx.send(Cmd::McpTool {
+        scope,
+        name,
+        args,
+        reply,
+    })
+    .map_err(|_| GONE.to_string())?;
+    wait.await.map_err(|_| GONE.to_string())?
+}
+
+/// Gates and runs a side-effecting chat tool: check the session is live,
+/// ask the broker, execute only on an explicit allow, and record the outcome
+/// (STRM-923).
+async fn gated_chat_tool(
+    approvals: &RuntimeApprovalBroker,
+    tx: &mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    scope: Scope,
+    name: String,
+    args: Value,
+) -> Result<Value, String> {
+    check_tool_scope(tx, scope).await?;
+    let approval_id = request_chat_tool_approval(approvals, scope, &name, &args).await?;
+    let result = execute_chat_tool(tx, rt, operations, scope, name, args).await;
+    let (effect, error) = match &result {
+        Ok(_) => (serde_json::json!({"executed": true}), None),
+        Err(error) => (
+            serde_json::json!({"executed": false, "error": error}),
+            Some(Arc::from(error.as_str())),
+        ),
+    };
+    record_chat_tool_outcome(
+        approvals,
+        approval_id,
+        ApprovalOutcomeState::Allowed,
+        Some(serde_json::json!({"choice": "once"})),
+        Some(effect),
+        error,
+    )
+    .await;
+    result
+}
+
 impl ApprovalBroker for RuntimeApprovalBroker {
     fn request_decision(
         &self,
@@ -802,61 +1036,69 @@ impl ApprovalBroker for RuntimeApprovalBroker {
         scope: ApprovalScope,
         resolution: ApprovalResolution,
     ) -> futures::future::BoxFuture<'_, Result<(), ApprovalBrokerError>> {
-        Box::pin(async move {
-            // STRM-867: atomically mark the scope closed and drain its pending
-            // requests while holding the same lock that `request_decision` uses
-            // to check closed scopes before inserting. This prevents the race
-            // where a request arrives after `cancel_pending_for` returns.
-            let scope_key = (scope.provider.clone(), scope.session_id.clone());
-            let cancelled = {
-                let mut pending_state = self
-                    .pending
-                    .lock()
-                    .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
-                // Mark the scope closed first; subsequent request_decision
-                // calls for this scope will be rejected before inserting.
-                pending_state.closed_scopes.insert(scope_key);
-                // Drain any requests that were already pending for this scope.
-                let ids: Vec<ApprovalId> = pending_state
-                    .requests
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry.request.provider == scope.provider
-                            && entry.request.session_id == scope.session_id
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                ids.into_iter()
-                    .filter_map(|id| {
-                        pending_state
-                            .requests
-                            .remove(&id)
-                            .map(|entry| (id, entry.request, entry.decision))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            for (id, request, decision) in cancelled {
-                let decided_at = self.clock.now();
-                let wait_ms = decided_at.saturating_sub(request.requested_at);
-                chaos_log::log_with(
-                    chaos_log::Level::Warn,
-                    "chaos-core.approval",
-                    format_args!("approval resolved outcome={resolution:?} wait_ms={wait_ms}"),
-                    approval_log_context(&request),
-                );
-                decision
-                    .send(ApprovalDecision {
-                        cc_request_id: id,
-                        decision: ApprovalDecisionKind::NotResolved { resolution },
-                        decided_at,
-                        actor: None,
-                    })
-                    .map_err(|_| {
-                        ApprovalBrokerError::new("approval request was already abandoned")
-                    })?;
-            }
-            Ok(())
-        })
+        Box::pin(async move { self.cancel_scope_now(scope, resolution) })
+    }
+}
+
+impl RuntimeApprovalBroker {
+    /// Synchronous form of [`ApprovalBroker::cancel_pending_for`], usable from
+    /// the actor task (STRM-923 chat-tool approvals on session close).
+    fn cancel_scope_now(
+        &self,
+        scope: ApprovalScope,
+        resolution: ApprovalResolution,
+    ) -> Result<(), ApprovalBrokerError> {
+        // STRM-867: atomically mark the scope closed and drain its pending
+        // requests while holding the same lock that `request_decision` uses
+        // to check closed scopes before inserting. This prevents the race
+        // where a request arrives after `cancel_pending_for` returns.
+        let scope_key = (scope.provider.clone(), scope.session_id.clone());
+        let cancelled = {
+            let mut pending_state = self
+                .pending
+                .lock()
+                .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
+            // Mark the scope closed first; subsequent request_decision
+            // calls for this scope will be rejected before inserting.
+            pending_state.closed_scopes.insert(scope_key);
+            // Drain any requests that were already pending for this scope.
+            let ids: Vec<ApprovalId> = pending_state
+                .requests
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.request.provider == scope.provider
+                        && entry.request.session_id == scope.session_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| {
+                    pending_state
+                        .requests
+                        .remove(&id)
+                        .map(|entry| (id, entry.request, entry.decision))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, request, decision) in cancelled {
+            let decided_at = self.clock.now();
+            let wait_ms = decided_at.saturating_sub(request.requested_at);
+            chaos_log::log_with(
+                chaos_log::Level::Warn,
+                "chaos-core.approval",
+                format_args!("approval resolved outcome={resolution:?} wait_ms={wait_ms}"),
+                approval_log_context(&request),
+            );
+            decision
+                .send(ApprovalDecision {
+                    cc_request_id: id,
+                    decision: ApprovalDecisionKind::NotResolved { resolution },
+                    decided_at,
+                    actor: None,
+                })
+                .map_err(|_| ApprovalBrokerError::new("approval request was already abandoned"))?;
+        }
+        Ok(())
     }
 }
 
@@ -1676,26 +1918,18 @@ impl Core {
         let caller_worktree_operations = worktree_operations.clone();
         let core_runtime = tokio::runtime::Handle::current();
         let caller_runtime = core_runtime.clone();
+        let caller_approvals = approvals.clone();
         let caller: mcp::ToolCaller = Arc::new(move |scope: Scope, name: String, args: Value| {
             let tx = caller_tx.clone();
             let operations = caller_worktree_operations.clone();
             let rt = caller_runtime.clone();
+            let approvals = caller_approvals.clone();
             Box::pin(async move {
-                // chat_worktree runs its git step off the actor
-                // (STRM-692 review): plan/apply round-trips bookend a
-                // blocking git task instead of one actor call.
-                if name == "chat_worktree" {
-                    return run_worktree_tool(&tx, &rt, operations, scope, &args).await;
+                if mcp::requires_approval(&name, &args) {
+                    return gated_chat_tool(&approvals, &tx, &rt, operations, scope, name, args)
+                        .await;
                 }
-                let (reply, wait) = oneshot::channel();
-                tx.send(Cmd::McpTool {
-                    scope,
-                    name,
-                    args,
-                    reply,
-                })
-                .map_err(|_| GONE.to_string())?;
-                wait.await.map_err(|_| GONE.to_string())?
+                execute_chat_tool(&tx, &rt, operations, scope, name, args).await
             })
         });
         let mcp_url = mcp::serve(config.mcp_bind, tokens.clone(), caller)
@@ -2759,10 +2993,25 @@ impl Core {
     }
 
     /// Calls a chat tool as the session `scope` would (tests, debugging).
+    /// Side-effecting tools go through the same approval gate as the HTTP MCP
+    /// caller (STRM-923).
     pub async fn tool(&self, scope: Scope, name: &str, args: Value) -> Result<Value, String> {
+        if mcp::requires_approval(name, &args) {
+            return gated_chat_tool(
+                &self.approvals,
+                &self.tx,
+                &self.rt,
+                self.worktree_operations.clone(),
+                scope,
+                name.to_string(),
+                args,
+            )
+            .await;
+        }
         // chat_worktree takes the off-actor git path, like the HTTP
         // caller (STRM-692 review); the in-actor handler remains for
-        // direct call_tool callers.
+        // direct call_tool callers. (It is always gated above, kept here
+        // for clarity if the classification ever changes.)
         if name == "chat_worktree" {
             let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
@@ -3356,6 +3605,27 @@ impl Actor {
                 == Some(scope.epoch)
     }
 
+    /// Revokes a closed session's chat token and fails closed any pending
+    /// side-effecting chat-tool approval it raised (STRM-923). The scope stays
+    /// closed so a late call for that epoch is rejected `NotSent`.
+    fn revoke_session_token(&self, agent: MemberId, channel: ChannelId, slot: &Slot) {
+        self.tokens.revoke(&slot.token);
+        if slot.epoch == 0 {
+            return;
+        }
+        if let Err(error) = self.approvals.cancel_scope_now(
+            chat_mcp_scope(agent, channel, slot.epoch),
+            ApprovalResolution::Disconnect,
+        ) {
+            chaos_log::log_with(
+                chaos_log::Level::Warn,
+                "chaos-core.host",
+                format_args!("could not cancel pending chat-tool approvals: {error}"),
+                chaos_log::Context::new().agent(agent).channel(channel),
+            );
+        }
+    }
+
     fn worktree_selection(
         &self,
         agent: MemberId,
@@ -3599,7 +3869,7 @@ impl Actor {
                 _ => None,
             };
             if let Some(slot) = self.slots.remove(&key) {
-                self.tokens.revoke(&slot.token);
+                self.revoke_session_token(agent, channel, &slot);
             }
             self.engine.session_closed(agent, channel);
             if let Some(dispatch) = queued {
@@ -3623,7 +3893,7 @@ impl Actor {
             return Ok(());
         }
         if let Some(slot) = self.slots.remove(&key) {
-            self.tokens.revoke(&slot.token);
+            self.revoke_session_token(agent, channel, &slot);
             if let SlotState::Ready { session, .. } = slot.state {
                 tokio::spawn(async move { session.close().await });
             }
@@ -3653,7 +3923,7 @@ impl Actor {
             }
         }
         if let Some(slot) = self.slots.remove(&key) {
-            self.tokens.revoke(&slot.token);
+            self.revoke_session_token(agent, channel, &slot);
             if let SlotState::Ready { session, .. } = slot.state {
                 tokio::spawn(async move { session.close().await });
             }
@@ -3736,6 +4006,21 @@ impl Actor {
                     Err("session closed".to_string())
                 };
                 let _ = reply.send(r);
+            }
+            Cmd::ToolScopeCheck { scope, reply } => {
+                let result = if !self.session_open(scope) {
+                    Err("session closed".to_string())
+                } else if !self
+                    .engine
+                    .store()
+                    .is_member(scope.channel, scope.agent)
+                    .unwrap_or(false)
+                {
+                    Err("not_found: no such channel".to_string())
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
             }
             Cmd::WorktreePlan {
                 scope,
@@ -3860,7 +4145,7 @@ impl Actor {
                 );
                 self.engine.agent_event(now, agent, channel, event);
                 if exited && let Some(slot) = self.slots.remove(&(agent, channel)) {
-                    self.tokens.revoke(&slot.token);
+                    self.revoke_session_token(agent, channel, &slot);
                 } else if terminal {
                     self.close_retired_session_if_idle(agent, channel);
                 }
@@ -3873,7 +4158,7 @@ impl Actor {
             } => {
                 if self.slots.get(&(agent, channel)).map(|s| s.epoch) == Some(epoch) {
                     if let Some(slot) = self.slots.remove(&(agent, channel)) {
-                        self.tokens.revoke(&slot.token);
+                        self.revoke_session_token(agent, channel, &slot);
                     }
                     chaos_log::log_with(
                         chaos_log::Level::Warn,
@@ -4121,8 +4406,9 @@ impl Actor {
                         ),
                     );
                     let mut sessions = Vec::new();
-                    for (_, slot) in self.slots.drain() {
-                        self.tokens.revoke(&slot.token);
+                    let drained: Vec<_> = self.slots.drain().collect();
+                    for ((agent, channel), slot) in drained {
+                        self.revoke_session_token(agent, channel, &slot);
                         if let SlotState::Ready { session, .. } = slot.state {
                             sessions.push(session);
                         }
@@ -4310,7 +4596,7 @@ impl Actor {
             .retain(|d| !(d.agent == member && channels.contains(&d.channel)));
         for ch in channels {
             if let Some(slot) = self.slots.remove(&(member, ch)) {
-                self.tokens.revoke(&slot.token);
+                self.revoke_session_token(member, ch, &slot);
                 if let SlotState::Ready { session, .. } = slot.state {
                     tokio::spawn(async move {
                         let _ = session.interrupt().await;
@@ -4342,7 +4628,7 @@ impl Actor {
                     Effect::Dispatch(d) => self.dispatch(d),
                     Effect::Close { agent, channel } => {
                         if let Some(slot) = self.slots.remove(&(agent, channel)) {
-                            self.tokens.revoke(&slot.token);
+                            self.revoke_session_token(agent, channel, &slot);
                             if let SlotState::Ready { session, .. } = slot.state {
                                 tokio::spawn(async move { session.close().await });
                             }
@@ -4377,7 +4663,7 @@ impl Actor {
                 SlotState::Opening { queued } => {
                     let queued = queued.take();
                     if let Some(slot) = self.slots.remove(&key) {
-                        self.tokens.revoke(&slot.token);
+                        self.revoke_session_token(key.0, key.1, &slot);
                     }
                     reopen.extend(queued);
                 }
@@ -4504,7 +4790,7 @@ impl Actor {
         if self.slots.get(&key).is_some_and(|slot| slot.retire)
             && let Some(slot) = self.slots.remove(&key)
         {
-            self.tokens.revoke(&slot.token);
+            self.revoke_session_token(d.agent, d.channel, &slot);
             if let SlotState::Ready { session, .. } = slot.state {
                 tokio::spawn(async move { session.close().await });
             }
@@ -4679,7 +4965,7 @@ impl Actor {
             }
             Err(error) => {
                 let slot = self.slots.remove(&key).expect("checked");
-                self.tokens.revoke(&slot.token);
+                self.revoke_session_token(agent, channel, &slot);
                 if let SlotState::Opening { queued: Some(d) } = slot.state {
                     self.engine.delivery_failed(
                         now,
