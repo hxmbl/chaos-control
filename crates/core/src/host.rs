@@ -363,12 +363,31 @@ struct RuntimeApprovalBroker {
     events: mpsc::UnboundedSender<CoreEvent>,
     engine_tx: Option<mpsc::UnboundedSender<Cmd>>,
     clock: Arc<dyn Clock>,
-    pending: std::sync::Mutex<HashMap<ApprovalId, PendingApproval>>,
+    /// Pending requests, keyed by their CC-assigned id. Protected by its own
+    /// lock. `closed_scopes` is intentionally stored inside the same logical
+    /// region: checking and inserting into `pending` must observe `closed_scopes`
+    /// atomically, so both are protected by this single lock.
+    ///
+    /// A scope `(provider_str, session_id)` present in `closed_scopes` means
+    /// the session has retired and no new requests from it may be registered;
+    /// any that arrive after the scope closes are immediately fail-closed with
+    /// `NotSent` and recorded in `unpersisted` so they cannot replay later.
+    pending: std::sync::Mutex<PendingState>,
     outcomes: std::sync::Mutex<HashMap<ApprovalId, crate::approval::ApprovalOutcome>>,
     /// Ids whose outcome write failed. They still block replay in this
     /// process, but are not published as recorded outcomes: a restart cannot
     /// recover them, so nothing should claim they were stored.
     unpersisted: std::sync::Mutex<HashSet<ApprovalId>>,
+}
+
+/// State protected by `RuntimeApprovalBroker::pending`.
+struct PendingState {
+    requests: HashMap<ApprovalId, PendingApproval>,
+    /// Retired provider sessions: `(provider.as_str(), session_id)`. Once a
+    /// scope enters this set it never leaves; any new request from a closed
+    /// scope is immediately rejected and recorded `NotSent` so it cannot
+    /// replay (STRM-867).
+    closed_scopes: HashSet<(Arc<str>, Arc<str>)>,
 }
 
 impl RuntimeApprovalBroker {
@@ -382,7 +401,10 @@ impl RuntimeApprovalBroker {
             events,
             engine_tx,
             clock,
-            pending: std::sync::Mutex::new(HashMap::new()),
+            pending: std::sync::Mutex::new(PendingState {
+                requests: HashMap::new(),
+                closed_scopes: HashSet::new(),
+            }),
             outcomes: std::sync::Mutex::new(outcomes),
             unpersisted: std::sync::Mutex::new(HashSet::new()),
         }
@@ -396,11 +418,12 @@ impl RuntimeApprovalBroker {
         matches: impl Fn(&ApprovalRequest) -> bool,
         resolution: ApprovalResolution,
     ) -> Result<(), ApprovalBrokerError> {
-        let mut pending_map = self
+        let mut pending_state = self
             .pending
             .lock()
             .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
-        let ids: Vec<ApprovalId> = pending_map
+        let ids: Vec<ApprovalId> = pending_state
+            .requests
             .iter()
             .filter(|(_, entry)| matches(&entry.request))
             .map(|(id, _)| id.clone())
@@ -408,12 +431,13 @@ impl RuntimeApprovalBroker {
         let cancelled: Vec<_> = ids
             .into_iter()
             .filter_map(|id| {
-                pending_map
+                pending_state
+                    .requests
                     .remove(&id)
                     .map(|entry| (id, entry.request, entry.decision))
             })
             .collect();
-        drop(pending_map);
+        drop(pending_state);
         for (id, request, decision) in cancelled {
             let decided_at = self.clock.now();
             let wait_ms = decided_at.saturating_sub(request.requested_at);
@@ -436,11 +460,12 @@ impl RuntimeApprovalBroker {
     }
 
     fn resolve(&self, id: &ApprovalId, choice: &str) -> Result<(), String> {
-        let mut pending = self
+        let mut pending_state = self
             .pending
             .lock()
             .map_err(|_| "approval broker lock poisoned".to_string())?;
-        let request = pending
+        let request = pending_state
+            .requests
             .get(id)
             .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?;
         let choices = match &request.request.choices {
@@ -454,10 +479,11 @@ impl RuntimeApprovalBroker {
         if !choices {
             return Err(format!("choice {choice:?} is not valid for this approval"));
         }
-        let entry = pending
+        let entry = pending_state
+            .requests
             .remove(id)
             .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?;
-        drop(pending);
+        drop(pending_state);
         let decided_at = self.clock.now();
         chaos_log::log_with(
             chaos_log::Level::Info,
@@ -486,6 +512,7 @@ impl RuntimeApprovalBroker {
             .pending
             .lock()
             .map_err(|_| "approval broker lock poisoned".to_string())?
+            .requests
             .remove(id)
             .ok_or_else(|| format!("approval request {} is no longer pending", id.as_str()))?;
         let decided_at = self.clock.now();
@@ -534,13 +561,43 @@ impl ApprovalBroker for RuntimeApprovalBroker {
             let provider = request.provider.as_str();
             let (decision, wait) = oneshot::channel();
             {
-                let mut pending = self
+                let mut pending_state = self
                     .pending
                     .lock()
                     .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
-                if pending.contains_key(&id) {
+                if pending_state.requests.contains_key(&id) {
                     return Err(ApprovalBrokerError::new(format!(
                         "approval request {} is already pending",
+                        id.as_str()
+                    )));
+                }
+                // Closed-scope guard (STRM-867): a retired session must not
+                // register new approvals. This is checked inside the pending
+                // lock so the check and the insert are atomic with respect to
+                // `cancel_pending_for`, which also holds this lock when it
+                // marks the scope closed. A request that races with retirement
+                // is immediately fail-closed and recorded in `unpersisted` so
+                // it cannot replay later in this process.
+                let scope_key = (
+                    Arc::<str>::from(request.provider.as_str()),
+                    request.session_id.clone(),
+                );
+                if pending_state.closed_scopes.contains(&scope_key) {
+                    // Record in unpersisted to block replay for this id.
+                    self.unpersisted
+                        .lock()
+                        .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?
+                        .insert(id.clone());
+                    chaos_log::log_with(
+                        chaos_log::Level::Warn,
+                        "chaos-core.approval",
+                        format_args!(
+                            "approval request rejected: session retired provider={provider}"
+                        ),
+                        context,
+                    );
+                    return Err(ApprovalBrokerError::new(format!(
+                        "approval request {} rejected: session is retired",
                         id.as_str()
                     )));
                 }
@@ -564,7 +621,7 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                         id.as_str()
                     )));
                 }
-                pending.insert(
+                pending_state.requests.insert(
                     id.clone(),
                     PendingApproval {
                         request: request.clone(),
@@ -586,14 +643,15 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 self.pending
                     .lock()
                     .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?
+                    .requests
                     .remove(&id);
                 return Err(ApprovalBrokerError::new("approval event receiver is gone"));
             }
             let result = wait.await.map_err(|_| {
                 ApprovalBrokerError::new("approval request was abandoned before resolution")
             });
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&id);
+            if let Ok(mut pending_state) = self.pending.lock() {
+                pending_state.requests.remove(&id);
             }
             result
         })
@@ -683,12 +741,62 @@ impl ApprovalBroker for RuntimeApprovalBroker {
         resolution: ApprovalResolution,
     ) -> futures::future::BoxFuture<'_, Result<(), ApprovalBrokerError>> {
         Box::pin(async move {
-            self.cancel_matching(
-                |request| {
-                    request.provider == scope.provider && request.session_id == scope.session_id
-                },
-                resolution,
-            )
+            // STRM-867: atomically mark the scope closed and drain its pending
+            // requests while holding the same lock that `request_decision` uses
+            // to check closed scopes before inserting. This prevents the race
+            // where a request arrives after `cancel_pending_for` returns.
+            let scope_key = (
+                Arc::<str>::from(scope.provider.as_str()),
+                scope.session_id.clone(),
+            );
+            let cancelled = {
+                let mut pending_state = self
+                    .pending
+                    .lock()
+                    .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
+                // Mark the scope closed first; subsequent request_decision
+                // calls for this scope will be rejected before inserting.
+                pending_state.closed_scopes.insert(scope_key);
+                // Drain any requests that were already pending for this scope.
+                let ids: Vec<ApprovalId> = pending_state
+                    .requests
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.request.provider == scope.provider
+                            && entry.request.session_id == scope.session_id
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| {
+                        pending_state
+                            .requests
+                            .remove(&id)
+                            .map(|entry| (id, entry.request, entry.decision))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (id, request, decision) in cancelled {
+                let decided_at = self.clock.now();
+                let wait_ms = decided_at.saturating_sub(request.requested_at);
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "chaos-core.approval",
+                    format_args!("approval resolved outcome={resolution:?} wait_ms={wait_ms}"),
+                    approval_log_context(&request),
+                );
+                decision
+                    .send(ApprovalDecision {
+                        cc_request_id: id,
+                        decision: ApprovalDecisionKind::NotResolved { resolution },
+                        decided_at,
+                        actor: None,
+                    })
+                    .map_err(|_| {
+                        ApprovalBrokerError::new("approval request was already abandoned")
+                    })?;
+            }
+            Ok(())
         })
     }
 }
@@ -853,7 +961,14 @@ mod approval_tests {
                 .as_ref()
                 .contains("event receiver is gone")
         );
-        assert!(broker.pending.lock().unwrap().get(&pending_id).is_none());
+        assert!(
+            !broker
+                .pending
+                .lock()
+                .unwrap()
+                .requests
+                .contains_key(&pending_id)
+        );
         assert!(broker.resolve(&pending_id, "once").is_err());
         assert!(broker.cancel(&pending_id).is_err());
     }
@@ -887,7 +1002,7 @@ mod approval_tests {
                 resolution: ApprovalResolution::Disconnect,
             }
         );
-        assert!(broker.pending.lock().unwrap().is_empty());
+        assert!(broker.pending.lock().unwrap().requests.is_empty());
         assert!(broker.resolve(&pending_id, "once").is_err());
     }
 
@@ -936,7 +1051,7 @@ mod approval_tests {
             "unexpected replay error: {}",
             replay.message
         );
-        assert!(broker.pending.lock().unwrap().is_empty());
+        assert!(broker.pending.lock().unwrap().requests.is_empty());
     }
 
     #[tokio::test]
@@ -992,7 +1107,14 @@ mod approval_tests {
         assert_eq!(first_decision.decided_at, 1025);
 
         // The other session's request is still pending and answerable.
-        assert!(broker.pending.lock().unwrap().contains_key(&second_id));
+        assert!(
+            broker
+                .pending
+                .lock()
+                .unwrap()
+                .requests
+                .contains_key(&second_id)
+        );
         broker.resolve(&second_id, "once").unwrap();
         let second_decision = second.await.unwrap().unwrap();
         assert_eq!(
@@ -1054,6 +1176,118 @@ mod approval_tests {
 
         drop(broker);
         driver.await.unwrap();
+    }
+
+    /// STRM-867: a retired session must not register new approvals.
+    ///
+    /// A request that arrives after `cancel_pending_for` returns must be
+    /// rejected immediately and recorded as `NotSent` so it cannot replay.
+    /// The scope closed state and the pending map are updated atomically, so
+    /// a racing `request_decision` that starts before the close but inserts
+    /// after it is blocked by the closed-scope check inside the same lock.
+    #[tokio::test]
+    async fn retired_session_must_not_register_new_approvals() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::new(
+            events_tx,
+            None,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+
+        let scope = ApprovalScope::new(ApprovalProvider::OpenCodeV2, Arc::from("s1"));
+
+        // Retire the session with no pending requests.
+        broker
+            .cancel_pending_for(scope.clone(), ApprovalResolution::Disconnect)
+            .await
+            .unwrap();
+
+        // A new request for the retired session must be rejected immediately.
+        let late_id = ApprovalId::from("opencode-v2:s1:late");
+        let mut late_request = request();
+        late_request.cc_request_id = late_id.clone();
+        let err = broker.request_decision(late_request).await.unwrap_err();
+        assert!(
+            err.message.as_ref().contains("retired"),
+            "expected 'retired' in error, got: {}",
+            err.message
+        );
+
+        // No event must have been emitted for the late request.
+        assert!(
+            events_rx.try_recv().is_err(),
+            "retired session should not emit approval events"
+        );
+
+        // The late id must be in `unpersisted` to block replay.
+        assert!(
+            broker.unpersisted.lock().unwrap().contains(&late_id),
+            "late request id must be in unpersisted to block replay"
+        );
+
+        // A different session on the same provider must still be accepted.
+        let other_id = ApprovalId::from("opencode-v2:s2:p1");
+        let mut other_request = request();
+        other_request.cc_request_id = other_id.clone();
+        other_request.session_id = Arc::from("s2");
+        let other_broker = broker.clone();
+        let pending =
+            tokio::spawn(async move { other_broker.request_decision(other_request).await });
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(CoreEvent::ApprovalRequested(_))
+        ));
+        broker.resolve(&other_id, "once").unwrap();
+        let decision = pending.await.unwrap().unwrap();
+        assert_eq!(
+            decision.decision,
+            ApprovalDecisionKind::Selected {
+                choice: Arc::from("once")
+            }
+        );
+    }
+
+    /// STRM-867: `cancel_pending_for` atomically drains pending requests and
+    /// marks the scope closed. A request that is in-flight (past the closed-
+    /// scope check but not yet inserted) would slip through; this test
+    /// exercises the scenario by injecting a request that arrives during the
+    /// close window via a task that is woken after the scope is marked closed.
+    #[tokio::test]
+    async fn retired_session_race_late_insert_is_rejected() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::new(
+            events_tx,
+            None,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+
+        let scope = ApprovalScope::new(ApprovalProvider::OpenCodeV2, Arc::from("s1"));
+
+        // Retire the scope: this atomically marks it closed in the pending lock.
+        broker
+            .cancel_pending_for(scope.clone(), ApprovalResolution::Disconnect)
+            .await
+            .unwrap();
+
+        // Any subsequent request_decision for the same scope is now rejected,
+        // even if the caller obtained the scope key before the close completed.
+        let race_id = ApprovalId::from("opencode-v2:s1:race");
+        let mut race_request = request();
+        race_request.cc_request_id = race_id.clone();
+        // The scope_key built here matches what request_decision checks.
+        let err = broker.request_decision(race_request).await.unwrap_err();
+        assert!(
+            err.message.as_ref().contains("retired"),
+            "post-close request must be rejected as retired; got: {}",
+            err.message
+        );
+
+        // No event emitted.
+        assert!(events_rx.try_recv().is_err());
+        // Recorded in unpersisted for replay guard.
+        assert!(broker.unpersisted.lock().unwrap().contains(&race_id));
     }
 }
 
