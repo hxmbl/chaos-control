@@ -1461,6 +1461,7 @@ impl RuntimeApprovalBroker {
                 })
                 .collect::<Vec<_>>()
         };
+        let mut notify_error = None;
         for (id, request, decision) in cancelled {
             let decided_at = self.clock.now();
             let wait_ms = decided_at.saturating_sub(request.requested_at);
@@ -1470,16 +1471,22 @@ impl RuntimeApprovalBroker {
                 format_args!("approval resolved outcome={resolution:?} wait_ms={wait_ms}"),
                 approval_log_context(&request),
             );
-            decision
+            if decision
                 .send(ApprovalDecision {
                     cc_request_id: id,
                     decision: ApprovalDecisionKind::NotResolved { resolution },
                     decided_at,
                     actor: None,
                 })
-                .map_err(|_| ApprovalBrokerError::new("approval request was already abandoned"))?;
+                .is_err()
+            {
+                notify_error.get_or_insert_with(|| {
+                    ApprovalBrokerError::new("approval request was already abandoned")
+                });
+            }
         }
-        // Session-scoped grants die with their session.
+        // Session-scoped grants die with their session even if one cancelled
+        // request's receiver was already gone.
         let mut expired = Vec::new();
         if let Ok(mut rules) = self.rules.lock() {
             rules.retain(|rule| {
@@ -1494,6 +1501,9 @@ impl RuntimeApprovalBroker {
         }
         for id in expired {
             self.queue_delete_rule(id);
+        }
+        if let Some(error) = notify_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -1532,6 +1542,7 @@ impl RuntimeApprovalBroker {
                 })
                 .collect::<Vec<_>>()
         };
+        let mut notify_error = None;
         for (id, request, decision) in cancelled {
             let decided_at = self.clock.now();
             let wait_ms = decided_at.saturating_sub(request.requested_at);
@@ -1544,7 +1555,7 @@ impl RuntimeApprovalBroker {
                 ),
                 approval_log_context(&request),
             );
-            decision
+            if decision
                 .send(ApprovalDecision {
                     cc_request_id: id,
                     decision: ApprovalDecisionKind::NotResolved {
@@ -1553,9 +1564,15 @@ impl RuntimeApprovalBroker {
                     decided_at,
                     actor: None,
                 })
-                .map_err(|_| ApprovalBrokerError::new("approval request was already abandoned"))?;
+                .is_err()
+            {
+                notify_error.get_or_insert_with(|| {
+                    ApprovalBrokerError::new("approval request was already abandoned")
+                });
+            }
         }
-        // Session-scoped grants die with their deleted channel.
+        // Session-scoped grants die with their deleted channel even if one
+        // cancelled request's receiver was already gone.
         let mut expired = Vec::new();
         if let Ok(mut rules) = self.rules.lock() {
             rules.retain(|rule| {
@@ -1572,7 +1589,28 @@ impl RuntimeApprovalBroker {
         for id in expired {
             self.queue_delete_rule(id);
         }
+        if let Some(error) = notify_error {
+            return Err(error);
+        }
         Ok(())
+    }
+
+    /// Drops mode overrides owned by a deleted project and its channels from
+    /// the live snapshot. Callers apply this after durable deletion instead of
+    /// re-reading the store, so a failed read cannot leave a revoked permissive
+    /// policy active (and a reused project id starts without a stale override).
+    fn remove_deleted_project_overrides(&self, project: &ProjectId, channels: &[ChannelId]) {
+        if let Ok(mut current) = self.mode_overrides.lock() {
+            let deleted_channels: HashSet<String> = channels
+                .iter()
+                .map(|channel| channel.0.to_string())
+                .collect();
+            current.retain(|override_| {
+                !((override_.scope == ModeScope::Project && override_.scope_id == project.as_str())
+                    || (override_.scope == ModeScope::Chat
+                        && deleted_channels.contains(&override_.scope_id)))
+            });
+        }
     }
 }
 
@@ -2243,6 +2281,109 @@ mod approval_tests {
                 choice: Arc::from("once")
             }
         );
+    }
+
+    /// A cancelled request whose receiver is already gone must not stop
+    /// channel retirement from draining the rest or expiring session grants.
+    #[tokio::test]
+    async fn retire_channels_closed_receiver_still_drains_and_expires_grants() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::new(
+            events_tx,
+            None,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+        let deleted = ChannelId(4);
+        broker.replace_rules(vec![ApprovalRule {
+            id: "rule-closed-receiver".into(),
+            action: RuleAction::Allow,
+            scope: RuleScope::Session,
+            provider: Some("opencode_v2".into()),
+            session_id: Some("s1".into()),
+            agent: Some(MemberId(7)),
+            channel: Some(deleted),
+            action_kind: None,
+            tool_name: None,
+            command_exact: Some("echo OK".into()),
+            command_pattern: None,
+            created_at: 1,
+            source: "card".into(),
+            source_request_id: None,
+        }]);
+
+        let mut abandoned = request();
+        abandoned.cc_request_id = ApprovalId::from("opencode-v2:s1:abandoned");
+        let abandoned_broker = broker.clone();
+        let waiting =
+            tokio::spawn(async move { abandoned_broker.request_decision(abandoned).await });
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(CoreEvent::ApprovalRequested(_))
+        ));
+        waiting.abort();
+        let _ = waiting.await;
+
+        let err = broker.retire_channels(&[deleted]).unwrap_err();
+        assert!(
+            err.message
+                .as_ref()
+                .contains("approval request was already abandoned"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(broker.rules_snapshot().is_empty());
+        assert!(
+            broker.pending.lock().unwrap().requests.is_empty(),
+            "cancelled request must still be drained"
+        );
+
+        // The closed-channel gate still rejects later requests from the
+        // deleted channel.
+        let mut late = request();
+        late.cc_request_id = ApprovalId::from("opencode-v2:s1:late-closed-receiver");
+        let err = broker.request_decision(late).await.unwrap_err();
+        assert!(
+            err.message.as_ref().contains("retired"),
+            "expected 'retired' in error, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn deleted_project_overrides_are_removed_from_the_live_snapshot() {
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let broker =
+            RuntimeApprovalBroker::new(events_tx, None, Arc::new(SystemClock), HashMap::new());
+        let project = ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
+        let survivor = ProjectId::parse("11111111-2222-4333-8444-555555555555").unwrap();
+        let deleted = ChannelId(4);
+        let survivor_channel = ChannelId(5);
+        let override_ = |scope: ModeScope, scope_id: &str, mode: ExecutionMode| ModeOverride {
+            scope,
+            scope_id: scope_id.to_string(),
+            mode,
+            updated_by: "hx".into(),
+            updated_at: 1,
+        };
+        broker.replace_mode_overrides(vec![
+            override_(ModeScope::Project, project.as_str(), ExecutionMode::Yolo),
+            override_(ModeScope::Chat, &deleted.0.to_string(), ExecutionMode::Yolo),
+            override_(
+                ModeScope::Chat,
+                &survivor_channel.0.to_string(),
+                ExecutionMode::AcceptEdits,
+            ),
+            override_(ModeScope::Project, survivor.as_str(), ExecutionMode::AskAll),
+        ]);
+
+        broker.remove_deleted_project_overrides(&project, &[deleted]);
+
+        let remaining = broker.mode_overrides_snapshot();
+        assert_eq!(remaining.len(), 2, "unexpected snapshot: {remaining:?}");
+        assert!(remaining.iter().all(|o| {
+            o.scope_id == survivor_channel.0.to_string() || o.scope_id == survivor.as_str()
+        }));
     }
 
     /// A replay of the late retired request from the previous test.
@@ -5054,6 +5195,7 @@ impl Actor {
             } => {
                 let r = self.delete_project(&id, forget_empty);
                 let _ = reply.send(r);
+                self.recheck_blocked_dispatches();
             }
             Cmd::RevalidateDispatches { attempt, sequence } => {
                 // A timer from a sequence that was replaced: the current one
@@ -5555,28 +5697,43 @@ impl Actor {
         Ok(member)
     }
 
-    /// Deletes/forgets a project, retiring its host sessions and closing the
-    /// broker to its channels before publishing the reduced mode overrides.
+    /// Deletes/forgets a project, closing the broker to its channels before
+    /// durable catalog deletion, then revoking tokens, closing sessions, and
+    /// dropping the deleted scopes from the broker's mode snapshot before any
+    /// deferred filesystem cleanup error is returned.
     fn delete_project(&mut self, id: &ProjectId, forget_empty: bool) -> Result<bool, String> {
-        let gone = if forget_empty {
-            self.engine.forget_empty_project(id)
-        } else {
-            self.engine.delete_project(id)
-        }
-        .map_err(|e| e.to_string())?;
-        let Some(gone) = gone else {
-            return Ok(false);
+        let approvals = self.approvals.clone();
+        let close_channels = |channels: &[ChannelId]| {
+            // Close the broker gate before durable deletion takes effect, so a
+            // session still mid-turn cannot select an automatic decision from
+            // the old snapshot after the catalog rows are gone.
+            if let Err(error) = approvals.retire_channels(channels) {
+                chaos_log::log(
+                    chaos_log::Level::Warn,
+                    "chaos-core.host",
+                    format!("could not retire deleted project's approval channels: {error}"),
+                );
+            }
         };
-        // Close the broker to these channels first, so a session that is still
-        // mid-turn cannot have a late request auto-allowed by the reduced
-        // overrides we publish below.
-        if let Err(error) = self.approvals.retire_channels(&gone) {
-            chaos_log::log(
-                chaos_log::Level::Warn,
-                "chaos-core.host",
-                format!("could not retire deleted project's approval channels: {error}"),
-            );
-        }
+        let (gone, cleanup_error) = if forget_empty {
+            let gone = self
+                .engine
+                .forget_empty_project_with(id, close_channels)
+                .map_err(|e| e.to_string())?;
+            let Some(gone) = gone else {
+                return Ok(false);
+            };
+            (gone, None)
+        } else {
+            let deleted = self
+                .engine
+                .delete_project_with(id, close_channels)
+                .map_err(|e| e.to_string())?;
+            let Some(deleted) = deleted else {
+                return Ok(false);
+            };
+            (deleted.channels, deleted.cleanup_error)
+        };
         let keys: Vec<_> = self
             .slots
             .keys()
@@ -5592,8 +5749,13 @@ impl Actor {
             }
             self.engine.session_closed(key.0, key.1);
         }
-        let overrides = self.engine.mode_overrides().map_err(|e| e.to_string())?;
-        self.approvals.replace_mode_overrides(overrides);
+        // Apply the deletion delta directly rather than re-reading the store
+        // after durable removal: a failed read must not keep a revoked
+        // permissive override alive, even for a project id later reused.
+        self.approvals.remove_deleted_project_overrides(id, &gone);
+        if let Some(error) = cleanup_error {
+            return Err(error);
+        }
         Ok(true)
     }
 

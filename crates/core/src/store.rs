@@ -652,6 +652,16 @@ pub struct Store {
     project_errors: Vec<OpenError>,
 }
 
+/// Outcome of deleting a project's catalog rows. `channels` are retained so
+/// the host can retire tokens/sessions/broker state even if removing the
+/// project's on-disk DB directory failed; `cleanup_error` is returned to the
+/// caller only after that runtime retirement completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectDeletion {
+    pub channels: Vec<ChannelId>,
+    pub cleanup_error: Option<String>,
+}
+
 /// Sets or clears (None) the mode override at one scope on `c`. The engine's
 /// mode write path runs this and [`record_mode_change_db`] in one transaction,
 /// so a mode change can never commit without its audit entry.
@@ -1578,6 +1588,22 @@ impl Store {
         Ok(p)
     }
     pub fn forget_empty_project(&mut self, id: &ProjectId) -> Result<Option<Vec<ChannelId>>> {
+        self.forget_empty_project_with(id, |_| {})
+    }
+
+    /// Like [`Store::forget_empty_project`], but calls `before_delete` with
+    /// the doomed channel ids after validation and immediately before the
+    /// durable catalog deletion. The host closes its approval broker gate in
+    /// that callback so no new broker decision can slip between durable
+    /// removal and channel retirement.
+    pub fn forget_empty_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> Result<Option<Vec<ChannelId>>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
         // Fail closed: we must be able to inspect project storage to prove it empty.
         // If the project DBs cannot be opened/read, do not delete core metadata.
         self.ensure_project_open(id)
@@ -1593,6 +1619,7 @@ impl Store {
             .into_iter()
             .map(|c| c.id)
             .collect::<Vec<_>>();
+        before_delete(&channels);
         let gone = forget_empty_project_core(&self.core, id, &channels)?;
         if gone.is_some() {
             self.projects.remove(id);
@@ -1612,9 +1639,25 @@ impl Store {
     /// disk (`root_path`) and `.chaos/project.toml` are never touched.
     ///
     /// Fails if this is the last remaining project (last-project guard).
-    /// Returns `Ok(Some(channels))` when deleted, `Ok(None)` when the
-    /// project does not exist.
-    pub fn delete_project(&mut self, id: &ProjectId) -> Result<Option<Vec<ChannelId>>> {
+    /// Returns `Ok(Some(deletion))` when the catalog rows were deleted,
+    /// `Ok(None)` when the project does not exist. A filesystem cleanup
+    /// failure is reported in [`ProjectDeletion::cleanup_error`] so the
+    /// caller can still retire runtime state built from the deleted channels.
+    pub fn delete_project(&mut self, id: &ProjectId) -> Result<Option<ProjectDeletion>> {
+        self.delete_project_with(id, |_| {})
+    }
+
+    /// Like [`Store::delete_project`], but calls `before_delete` with the
+    /// doomed channel ids after validation and immediately before the durable
+    /// catalog deletion. See [`Store::forget_empty_project_with`].
+    pub fn delete_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> Result<Option<ProjectDeletion>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
         // Last-project guard: never delete the final project.
         let count: i64 = self
             .core
@@ -1637,22 +1680,29 @@ impl Store {
             .collect();
         // Drop open project DB connections before removing files.
         self.projects.remove(id);
+        // Let the host close its approval broker gate before the durable
+        // catalog deletion takes effect.
+        before_delete(&channels);
         // Delete core rows (all tables that reference the project).
         delete_project_core(&self.core, id, &channels)?;
         // Remove in-memory indexes.
         self.channel_project.retain(|_, p| p != id);
         self.message_project.retain(|_, (p, _)| p != id);
         self.batch_project.retain(|_, p| p != id);
-        // Remove the on-disk Projects/<id>/ directory.
+        // Remove the on-disk Projects/<id>/ directory, but keep the deletion
+        // outcome so runtime retirement still happens if cleanup fails.
         let dir = self.project_dir(id);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| {
-                rusqlite::Error::ToSqlConversionFailure(
-                    format!("failed to remove project data {}: {e}", dir.display()).into(),
-                )
-            })?;
-        }
-        Ok(Some(channels))
+        let cleanup_error = if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .err()
+                .map(|e| format!("failed to remove project data {}: {e}", dir.display()))
+        } else {
+            None
+        };
+        Ok(Some(ProjectDeletion {
+            channels,
+            cleanup_error,
+        }))
     }
 
     /// Archives a project (STRM-951): hides it from project lists while its

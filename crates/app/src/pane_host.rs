@@ -970,7 +970,7 @@ impl PaneHost {
                     format!("{} mode change(s) audited", s.changes.len())
                 };
                 format!(
-                    "{current}; {changes}. Type `mode ask-all`, `mode accept-edits`, `mode yolo`, or `mode default` to clear. Only live-verified harnesses and protocol versions enforce these modes; unsupported harnesses remain fail-closed. Protected paths, side-effect chat tools and stored rules still ask in every mode."
+                    "{current}; {changes}. Type `mode ask-all`, `mode accept-edits`, `mode yolo`, or `mode default` to clear. Only live-verified harnesses and protocol versions enforce these modes; unsupported harnesses have no verified mode enforcement and may use their native approval policy, so these settings (including Ask all) do not block their operations. For verified harnesses, protected paths, side-effect chat tools and stored rules still ask in every mode."
                 )
                 .into()
             }

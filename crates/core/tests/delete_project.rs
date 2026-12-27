@@ -89,6 +89,59 @@ fn delete_active_project_among_two_keeps_other() {
 }
 
 #[test]
+fn delete_project_retains_channels_and_defers_cleanup_error() {
+    let data = tmp("cleanup");
+    let mut store = Store::open(&data).unwrap();
+    let p1 = pid(1);
+    let p2 = pid(2);
+    seed_project(&mut store, &p1, "One");
+    seed_project(&mut store, &p2, "Two");
+    let channel = store.channel_in_project(&p1, "main").unwrap().unwrap().id;
+
+    // Replace the project DB directory with a regular file so remove_dir_all
+    // fails after the catalog rows have already been deleted.
+    let p1_dir = data.join("Projects").join(p1.to_string());
+    fs::remove_dir_all(&p1_dir).unwrap();
+    fs::write(&p1_dir, "not a directory").unwrap();
+
+    let mut seen_in_callback: Option<Vec<ChannelId>> = None;
+    let mut still_in_catalog = false;
+    let core_db = data.join("core.db");
+    let deleted = store
+        .delete_project_with(&p1, |channels| {
+            // The host closes its broker gate in this callback, before the
+            // catalog deletion takes effect.
+            seen_in_callback = Some(channels.to_vec());
+            let conn = rusqlite::Connection::open(&core_db).unwrap();
+            still_in_catalog = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM projects WHERE id = ?1",
+                    [p1.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1;
+        })
+        .unwrap()
+        .expect("catalog deletion should still happen");
+    assert!(
+        still_in_catalog,
+        "callback must run before catalog deletion"
+    );
+    assert_eq!(seen_in_callback, Some(vec![channel]));
+    assert_eq!(deleted.channels, vec![channel]);
+    let error = deleted
+        .cleanup_error
+        .expect("filesystem cleanup failure must be returned");
+    assert!(
+        error.contains("failed to remove project data"),
+        "unexpected error: {error}"
+    );
+    assert!(store.project(&p1).unwrap().is_none());
+    assert!(store.project(&p2).unwrap().is_some());
+}
+
+#[test]
 fn delete_project_removes_its_scoped_mode_overrides() {
     use chaos_core::execution_mode::{ExecutionMode, ModeScope};
 

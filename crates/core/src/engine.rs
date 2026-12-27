@@ -24,7 +24,7 @@ use crate::{
     policy::{self, Damp, Policy, PolicyState},
     protected_paths::{self, ProtectedPaths, ProtectedPathsError},
     reaction::{self, PingAnswers, PingAnswersError},
-    store::{self, NewMessage, Store},
+    store::{self, NewMessage, ProjectDeletion, Store},
     types::*,
 };
 
@@ -817,10 +817,9 @@ impl Engine {
                 project.as_str().to_string()
             }
         };
-        let old_mode = self
-            .store
-            .mode_overrides()?
-            .into_iter()
+        let mut overrides = self.store.mode_overrides()?;
+        let old_mode = overrides
+            .iter()
             .find(|o| o.scope == scope && o.scope_id == canonical)
             .map(|o| o.mode);
         let change = ModeChange {
@@ -840,7 +839,34 @@ impl Engine {
             crate::store::record_mode_change_db(c, &change)?;
             Ok(())
         })?;
-        self.mode_overrides().map_err(Into::into)
+        // Derive the returned snapshot from the committed change instead of
+        // re-reading after commit: a post-commit read error must not prevent
+        // the broker from publishing a policy Core has already durably saved.
+        match mode {
+            Some(mode) => {
+                if let Some(existing) = overrides
+                    .iter_mut()
+                    .find(|o| o.scope == scope && o.scope_id == canonical)
+                {
+                    existing.mode = mode;
+                    existing.updated_by = actor.to_string();
+                    existing.updated_at = now;
+                } else {
+                    overrides.push(ModeOverride {
+                        scope,
+                        scope_id: canonical,
+                        mode,
+                        updated_by: actor.to_string(),
+                        updated_at: now,
+                    });
+                }
+            }
+            None => overrides.retain(|o| !(o.scope == scope && o.scope_id == canonical)),
+        }
+        overrides.sort_by(|a, b| {
+            (a.scope.as_str(), a.scope_id.as_str()).cmp(&(b.scope.as_str(), b.scope_id.as_str()))
+        });
+        Ok(overrides)
     }
 
     pub fn store(&self) -> &Store {
@@ -886,7 +912,20 @@ impl Engine {
         &mut self,
         id: &ProjectId,
     ) -> rusqlite::Result<Option<Vec<ChannelId>>> {
-        let Some(gone) = self.store.forget_empty_project(id)? else {
+        self.forget_empty_project_with(id, |_| {})
+    }
+
+    /// Like [`Engine::forget_empty_project`], with a callback the host uses to
+    /// close the approval broker gate immediately before durable deletion.
+    pub fn forget_empty_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> rusqlite::Result<Option<Vec<ChannelId>>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
+        let Some(gone) = self.store.forget_empty_project_with(id, before_delete)? else {
             return Ok(None);
         };
         self.rt.retain(|(_, ch), _| !gone.contains(ch));
@@ -895,14 +934,28 @@ impl Engine {
 
     /// Deletes a project and all its data (STRM-952). See
     /// [`store::delete_project`]. Also drops any runtime state for the
-    /// deleted channels. Returns the deleted channel ids when the project
-    /// went, `None` when it was not deleted.
-    pub fn delete_project(&mut self, id: &ProjectId) -> rusqlite::Result<Option<Vec<ChannelId>>> {
-        let Some(gone) = self.store.delete_project(id)? else {
+    /// deleted channels. Returns the deletion outcome (channels plus any
+    /// deferred directory-cleanup error) when the project went, `None` when it
+    /// was not deleted.
+    pub fn delete_project(&mut self, id: &ProjectId) -> rusqlite::Result<Option<ProjectDeletion>> {
+        self.delete_project_with(id, |_| {})
+    }
+
+    /// Like [`Engine::delete_project`], with a callback the host uses to close
+    /// the approval broker gate immediately before durable deletion.
+    pub fn delete_project_with<F>(
+        &mut self,
+        id: &ProjectId,
+        before_delete: F,
+    ) -> rusqlite::Result<Option<ProjectDeletion>>
+    where
+        F: FnOnce(&[ChannelId]),
+    {
+        let Some(deleted) = self.store.delete_project_with(id, before_delete)? else {
             return Ok(None);
         };
-        self.rt.retain(|(_, ch), _| !gone.contains(ch));
-        Ok(Some(gone))
+        self.rt.retain(|(_, ch), _| !deleted.channels.contains(ch));
+        Ok(Some(deleted))
     }
 
     /// The channel `name` in `project`, created if new. The project must exist.

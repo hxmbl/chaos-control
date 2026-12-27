@@ -734,8 +734,10 @@ cannot overwrite it.
   still allow such an operation without a card. Providers with no
   live-verified mode contract (the
   `HostConfig::mode_verified_providers` list, default
-  `execution_mode::LIVE_VERIFIED_PROVIDERS`) fail closed: the default now
-  enables only `acp_v1:codex`, keyed as `protocol:harness`; every other
+  `execution_mode::LIVE_VERIFIED_PROVIDERS`) have no verified mode
+  enforcement and may use their native approval policy, so these settings
+  (including Ask all) do not block their operations: the default now enables
+  only `acp_v1:codex`, keyed as `protocol:harness`; every other
   harness/provider pair remains unsupported. Tests: `execution_mode.rs` unit
   tests, `tests/execution_modes.rs` (pins `(ACP v1, codex)` through the host
   config); live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in)
