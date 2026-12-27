@@ -142,6 +142,61 @@ fn delete_project_retains_channels_and_defers_cleanup_error() {
 }
 
 #[test]
+fn failed_catalog_delete_keeps_channel_list_for_retry() {
+    let data = tmp("retry");
+    let mut store = Store::open(&data).unwrap();
+    let p1 = pid(1);
+    let p2 = pid(2);
+    seed_project(&mut store, &p1, "One");
+    seed_project(&mut store, &p2, "Two");
+    let channel = store.channel_in_project(&p1, "main").unwrap().unwrap().id;
+    let core_db = data.join("core.db");
+    {
+        let conn = rusqlite::Connection::open(&core_db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_project_delete BEFORE DELETE ON projects
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+        )
+        .unwrap();
+    }
+
+    let err = store.delete_project(&p1).unwrap_err().to_string();
+    assert!(err.contains("forced failure"), "unexpected error: {err}");
+    assert!(
+        store.project(&p1).unwrap().is_some(),
+        "catalog row must remain after a failed delete"
+    );
+    let channels_after_failure: Vec<ChannelId> = store
+        .channels_in_project(&p1)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(
+        channels_after_failure,
+        vec![channel],
+        "retry must still see the project's channels"
+    );
+
+    {
+        let conn = rusqlite::Connection::open(&core_db).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_project_delete;")
+            .unwrap();
+    }
+
+    let mut seen: Option<Vec<ChannelId>> = None;
+    let deleted = store
+        .delete_project_with(&p1, |channels| seen = Some(channels.to_vec()))
+        .unwrap()
+        .expect("retry should delete once the catalog no longer fails");
+    assert_eq!(seen, Some(vec![channel]));
+    assert_eq!(deleted.channels, vec![channel]);
+    assert!(deleted.cleanup_error.is_none());
+    assert!(store.project(&p1).unwrap().is_none());
+    assert!(store.project(&p2).unwrap().is_some());
+}
+
+#[test]
 fn delete_project_removes_its_scoped_mode_overrides() {
     use chaos_core::execution_mode::{ExecutionMode, ModeChange, ModeScope};
 

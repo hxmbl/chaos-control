@@ -1696,13 +1696,15 @@ impl Store {
             .into_iter()
             .map(|c| c.id)
             .collect();
-        // Drop open project DB connections before removing files.
-        self.projects.remove(id);
         // Let the host close its approval broker gate before the durable
         // catalog deletion takes effect.
         before_delete(&channels);
         // Delete core rows (all tables that reference the project).
         delete_project_core(&self.core, id, &channels)?;
+        // Only drop the open project DB connection after the catalog commit:
+        // on failure a retry must still see the project's channels (that
+        // connection is where channels_in_project reads them from).
+        self.projects.remove(id);
         // Remove in-memory indexes.
         self.channel_project.retain(|_, p| p != id);
         self.message_project.retain(|_, (p, _)| p != id);

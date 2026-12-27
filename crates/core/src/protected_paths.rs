@@ -561,6 +561,79 @@ impl PathClassification {
     pub fn is_allowed(&self) -> bool {
         self.decision == PathDecision::Allow
     }
+
+    /// Combine two views of the same permission ask conservatively: allow
+    /// only when both views allow. Otherwise the result needs approval and
+    /// carries both views' targets and matches (deduplicated) and the most
+    /// specific reason (`UnknownPath` only when nothing more specific is
+    /// known).
+    pub fn strictest(self, other: Self) -> Self {
+        let both_allow = self.is_allowed() && other.is_allowed();
+        let mut targets = self.targets;
+        for target in other.targets {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        let mut matched = self.matched;
+        for pattern in other.matched {
+            if !matched.contains(&pattern) {
+                matched.push(pattern);
+            }
+        }
+        let reason = if both_allow {
+            None
+        } else {
+            [self.reason, other.reason]
+                .into_iter()
+                .flatten()
+                .find(|reason| *reason != PathApprovalReason::UnknownPath)
+                .or(self.reason)
+                .or(other.reason)
+        };
+        PathClassification {
+            decision: if both_allow {
+                PathDecision::Allow
+            } else {
+                PathDecision::Approval
+            },
+            reason,
+            targets,
+            matched,
+        }
+    }
+}
+
+/// Classify a permission ask that patches an earlier tool-call update.
+///
+/// ACP permission requests carry a partial tool-call update, so a supplied
+/// field replaces the tracked field and an omitted field falls back to it.
+/// Two views are classified and the stricter result wins:
+///
+/// - `current_paths`: the ask's targets after replacement (fail closed when a
+///   replacement empties them);
+/// - `reported_paths`: every target reported for the call across its tracked
+///   updates and the ask, so a replacement cannot erase a protected target
+///   the call exposed earlier.
+///
+/// `prior_operation` is the tracked call's operation kind when it differs
+/// from the ask's: the same paths are also classified under that kind so
+/// switching the kind cannot narrow the protected-path check.
+pub fn classify_patched_call(
+    policy: &ProtectedPathsHandle,
+    ctx: &PathMatchContext,
+    operation: OperationKind,
+    prior_operation: Option<OperationKind>,
+    current_paths: &[PathBuf],
+    reported_paths: &[PathBuf],
+) -> PathClassification {
+    let mut result = policy.classify(operation, current_paths, ctx);
+    result = result.strictest(policy.classify(operation, reported_paths, ctx));
+    if let Some(prior) = prior_operation.filter(|prior| *prior != operation) {
+        result = result.strictest(policy.classify(prior, current_paths, ctx));
+        result = result.strictest(policy.classify(prior, reported_paths, ctx));
+    }
+    result
 }
 
 /// Validated user-added protected path entries. Built-ins are always included

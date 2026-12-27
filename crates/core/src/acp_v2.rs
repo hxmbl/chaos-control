@@ -214,6 +214,25 @@ fn v2_operation(
     operation_from_acp_kind(kind.as_deref())
 }
 
+/// The tracked call's operation kind, when one was recorded. Used as a
+/// conservative second view when the ask supplies a different kind.
+fn v2_tracked_operation(tracked: Option<&TrackedToolCall>) -> Option<OperationKind> {
+    let kind = tracked?.kind.as_deref()?;
+    Some(operation_from_acp_kind(Some(kind)))
+}
+
+fn dedup_paths(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+/// Target paths the ask itself declares, applying ACP patch semantics: a
+/// supplied field (including an explicit `null`) replaces the tracked call's
+/// field, and an omitted (`undefined`) field falls back to the tracked call.
+/// Empty means the harness did not expose a path after the patch.
 fn v2_target_paths(
     req: &v2::RequestPermissionRequest,
     tracked: Option<&TrackedToolCall>,
@@ -250,9 +269,36 @@ fn v2_target_paths(
             paths.extend(protected_paths::paths_from_raw_input(raw));
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    paths.retain(|p| seen.insert(p.clone()));
-    paths
+    dedup_paths(paths)
+}
+
+/// Every target path reported for this call: the tracked call's fields plus
+/// the ask's own. The conservative backstop so a replacement (including an
+/// explicit `null`) cannot erase a protected target the same call exposed
+/// earlier.
+fn v2_reported_paths(
+    req: &v2::RequestPermissionRequest,
+    tracked: Option<&TrackedToolCall>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(tracked) = tracked {
+        paths.extend(tracked.locations.iter().cloned());
+        if let Some(raw) = &tracked.raw_input {
+            paths.extend(protected_paths::paths_from_raw_input(raw));
+        }
+    }
+    if let Some(call) = v2_subject_tool_call(req) {
+        match &call.locations {
+            MaybeUndefined::Value(locations) => {
+                paths.extend(locations.iter().map(|l| l.path.0.clone()));
+            }
+            MaybeUndefined::Null | MaybeUndefined::Undefined => {}
+        }
+        if let MaybeUndefined::Value(raw) = &call.raw_input {
+            paths.extend(protected_paths::paths_from_raw_input(raw));
+        }
+    }
+    dedup_paths(paths)
 }
 
 fn v2_path_classification(
@@ -262,8 +308,17 @@ fn v2_path_classification(
     tracked: Option<&TrackedToolCall>,
 ) -> PathClassification {
     let operation = v2_operation(req, tracked);
-    let paths = v2_target_paths(req, tracked);
-    policy.classify(operation, &paths, ctx)
+    let prior_operation = v2_tracked_operation(tracked);
+    let current_paths = v2_target_paths(req, tracked);
+    let reported_paths = v2_reported_paths(req, tracked);
+    protected_paths::classify_patched_call(
+        policy,
+        ctx,
+        operation,
+        prior_operation,
+        &current_paths,
+        &reported_paths,
+    )
 }
 
 /// Whether a v2 ask may take the read auto-allow fast path: a non-MCP
@@ -1097,6 +1152,86 @@ mod tests {
         assert_eq!(
             classification.reason,
             Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v2_request_path_replacement_cannot_drop_tracked_secret_target() {
+        let req = v2_req_with_path(Some("Read"), Some(v2::ToolKind::Read), "src/main.rs");
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: vec![std::path::PathBuf::from("/work/.env")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v2_path_classification(&req, &policy, &v2_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v2_explicit_null_replacement_cannot_drop_tracked_secret_target() {
+        let mut req = v2_req(Some("Read"), Some(v2::ToolKind::Read));
+        if let Some(v2::RequestPermissionSubject::ToolCall(s)) = &mut req.subject {
+            s.tool_call.locations = MaybeUndefined::Null;
+            s.tool_call.raw_input = MaybeUndefined::Null;
+        }
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: vec![std::path::PathBuf::from("/work/.env")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v2_path_classification(&req, &policy, &v2_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v2_empty_path_replacement_fails_closed_instead_of_reusing_tracked_safe_path() {
+        let mut req = v2_req(Some("Read"), Some(v2::ToolKind::Read));
+        if let Some(v2::RequestPermissionSubject::ToolCall(s)) = &mut req.subject {
+            s.tool_call.locations = MaybeUndefined::Value(Vec::new());
+            s.tool_call.raw_input = MaybeUndefined::Value(serde_json::json!({}));
+        }
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: Vec::new(),
+            raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v2_path_classification(&req, &policy, &v2_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::UnknownPath)
+        );
+        assert!(!v2_is_read(&req, &policy, &v2_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v2_request_kind_replacement_cannot_narrow_tracked_protected_edit() {
+        let req = v2_req_with_path(Some("Read"), Some(v2::ToolKind::Read), "src/main.rs");
+        let tracked = TrackedToolCall {
+            name: Some("Edit".into()),
+            kind: Some("edit".into()),
+            locations: vec![std::path::PathBuf::from("/work/.git/hooks/pre-commit")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v2_path_classification(&req, &policy, &v2_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::ProtectedPath)
         );
         assert!(!v2_is_read(&req, &policy, &v2_ctx(), Some(&tracked)));
     }

@@ -3280,6 +3280,9 @@ impl ChatStore {
         let core = attached.link.core.clone();
         let text = text.to_string();
         cx.spawn(async move |this, cx| {
+            // `set_execution_mode` returns the committed override snapshot;
+            // apply it even if the follow-up audit read fails so Settings
+            // never shows the previous policy after a committed save.
             let result = async {
                 let preset = text.strip_prefix("mode ").unwrap_or(&text).trim();
                 let mode = match preset {
@@ -3293,11 +3296,13 @@ impl ChatStore {
                         ));
                     }
                 };
-                core.set_execution_mode(ModeScope::Project, project.as_str(), mode, &actor)
+                let overrides = core
+                    .set_execution_mode(ModeScope::Project, project.as_str(), mode, &actor)
                     .await?;
-                let overrides = core.mode_overrides().await?;
-                let changes = core.mode_changes().await?;
-                Ok::<(Vec<ModeOverride>, Vec<ModeChange>), String>((overrides, changes))
+                let changes = core.mode_changes().await;
+                Ok::<(Vec<ModeOverride>, Result<Vec<ModeChange>, String>), String>((
+                    overrides, changes,
+                ))
             }
             .await;
             this.update(cx, |store, cx| {
@@ -3307,8 +3312,17 @@ impl ChatStore {
                 match result {
                     Ok((overrides, changes)) => {
                         a.mode_overrides = Some(overrides);
-                        a.mode_changes = Some(changes);
-                        a.mode_error = None;
+                        match changes {
+                            Ok(changes) => {
+                                a.mode_changes = Some(changes);
+                                a.mode_error = None;
+                            }
+                            Err(e) => {
+                                a.mode_error = Some(Arc::from(format!(
+                                    "mode saved, but refreshing mode history failed: {e}"
+                                )));
+                            }
+                        }
                     }
                     Err(e) => a.mode_error = Some(Arc::from(e)),
                 }

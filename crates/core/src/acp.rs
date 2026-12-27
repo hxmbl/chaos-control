@@ -1146,7 +1146,7 @@ fn v1_chat_tool_allow(req: &v1::RequestPermissionRequest) -> Option<v1::RequestP
 fn v1_operation(
     req: &v1::RequestPermissionRequest,
     tracked: Option<&TrackedToolCall>,
-) -> crate::execution_mode::OperationKind {
+) -> OperationKind {
     let kind = req
         .tool_call
         .fields
@@ -1156,8 +1156,25 @@ fn v1_operation(
     operation_from_acp_kind(kind.as_deref())
 }
 
-/// Target paths exposed by the ask (and any tracked tool-call fields it
-/// patches). Empty means the harness did not expose a path.
+/// The tracked call's operation kind, when one was recorded. Used as a
+/// conservative second view when the ask supplies a different kind.
+fn v1_tracked_operation(tracked: Option<&TrackedToolCall>) -> Option<OperationKind> {
+    let kind = tracked?.kind.as_deref()?;
+    Some(operation_from_acp_kind(Some(kind)))
+}
+
+fn dedup_paths(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+/// Target paths the ask itself declares, applying ACP patch semantics: a
+/// supplied field replaces the tracked call's field, and an omitted field
+/// falls back to the tracked call. Empty means the harness did not expose a
+/// path after the patch.
 fn v1_target_paths(
     req: &v1::RequestPermissionRequest,
     tracked: Option<&TrackedToolCall>,
@@ -1181,9 +1198,30 @@ fn v1_target_paths(
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    paths.retain(|p| seen.insert(p.clone()));
-    paths
+    dedup_paths(paths)
+}
+
+/// Every target path reported for this call: the tracked call's fields plus
+/// the ask's own. The conservative backstop so a replacement cannot erase a
+/// protected target the same call exposed earlier.
+fn v1_reported_paths(
+    req: &v1::RequestPermissionRequest,
+    tracked: Option<&TrackedToolCall>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(tracked) = tracked {
+        paths.extend(tracked.locations.iter().cloned());
+        if let Some(raw) = &tracked.raw_input {
+            paths.extend(protected_paths::paths_from_raw_input(raw));
+        }
+    }
+    if let Some(locations) = &req.tool_call.fields.locations {
+        paths.extend(locations.iter().map(|l| l.path.clone()));
+    }
+    if let Some(raw) = &req.tool_call.fields.raw_input {
+        paths.extend(protected_paths::paths_from_raw_input(raw));
+    }
+    dedup_paths(paths)
 }
 
 fn v1_path_classification(
@@ -1193,8 +1231,17 @@ fn v1_path_classification(
     tracked: Option<&TrackedToolCall>,
 ) -> PathClassification {
     let operation = v1_operation(req, tracked);
-    let paths = v1_target_paths(req, tracked);
-    policy.classify(operation, &paths, ctx)
+    let prior_operation = v1_tracked_operation(tracked);
+    let current_paths = v1_target_paths(req, tracked);
+    let reported_paths = v1_reported_paths(req, tracked);
+    protected_paths::classify_patched_call(
+        policy,
+        ctx,
+        operation,
+        prior_operation,
+        &current_paths,
+        &reported_paths,
+    )
 }
 
 /// Whether a v1 ask may take the read auto-allow fast path: a non-MCP
@@ -1663,14 +1710,19 @@ async fn run_v1(
             *session_id_for_connect.lock().expect("lock") = Some(session_id.0.clone());
             let options = serde_json::to_value(&new.config_options).unwrap_or_default();
             if harness.as_ref() == "codex" && !codex_reports_read_only(&options) {
-                let _ = conn
-                    .send_request(v1::CloseSessionRequest::new(new.session_id.clone()))
-                    .block_task()
-                    .await;
+                // Report the configuration error first so a close request the
+                // agent never answers cannot keep the session opening; bound
+                // the best-effort cleanup so the task cannot leak either.
                 fail(AgentError::new(
                     AgentErrorKind::Configuration,
                     "Codex did not report read-only session mode",
                 ));
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    conn.send_request(v1::CloseSessionRequest::new(new.session_id.clone()))
+                        .block_task(),
+                )
+                .await;
                 return Ok(());
             }
             let offered = model_option(&options);
@@ -1945,6 +1997,62 @@ mod tests {
         assert_eq!(
             classification.reason,
             Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v1_request_path_replacement_cannot_drop_tracked_secret_target() {
+        let req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), "src/main.rs");
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: vec![std::path::PathBuf::from("/work/.env")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::SecretPath)
+        );
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v1_empty_path_replacement_fails_closed_instead_of_reusing_tracked_safe_path() {
+        let mut req = v1_req(Some("Read"), Some(v1::ToolKind::Read));
+        req.tool_call.fields.locations = Some(Vec::new());
+        req.tool_call.fields.raw_input = Some(serde_json::json!({}));
+        let tracked = TrackedToolCall {
+            name: Some("Read".into()),
+            kind: Some("read".into()),
+            locations: Vec::new(),
+            raw_input: Some(serde_json::json!({"path": "src/main.rs"})),
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::UnknownPath)
+        );
+        assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
+    }
+
+    #[test]
+    fn v1_request_kind_replacement_cannot_narrow_tracked_protected_edit() {
+        let req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), "src/main.rs");
+        let tracked = TrackedToolCall {
+            name: Some("Edit".into()),
+            kind: Some("edit".into()),
+            locations: vec![std::path::PathBuf::from("/work/.git/hooks/pre-commit")],
+            raw_input: None,
+        };
+        let policy = ProtectedPathsHandle::default();
+        let classification = v1_path_classification(&req, &policy, &v1_ctx(), Some(&tracked));
+        assert_eq!(
+            classification.reason,
+            Some(crate::protected_paths::PathApprovalReason::ProtectedPath)
         );
         assert!(!v1_is_read(&req, &policy, &v1_ctx(), Some(&tracked)));
     }
