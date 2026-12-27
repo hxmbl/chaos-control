@@ -197,7 +197,7 @@ async fn yolo_asks_commands_without_exposed_paths() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn yolo_asks_commands_with_exposed_safe_paths() {
+async fn yolo_asks_commands_even_with_exposed_safe_paths() {
     let mut h = harness_with_modes().await;
     let _bot = h
         .agent(
@@ -206,7 +206,7 @@ async fn yolo_asks_commands_with_exposed_safe_paths() {
                 perm(
                     "Build",
                     "execute",
-                    json!({"command": "cargo build"}),
+                    json!({"command": "rm .git/hooks/pre-commit"}),
                     Some(vec!["src/main.rs"]),
                 ),
                 {"text": "Done."}
@@ -224,11 +224,25 @@ async fn yolo_asks_commands_with_exposed_safe_paths() {
         .await
         .unwrap();
 
+    // A command's reported location cannot describe the command's side
+    // effects (`rm .git/hooks/pre-commit` is not a write to src/main.rs), so
+    // commands ask in every mode until complete target exposure is verified.
     h.say("@bot build").await;
-    h.wait_for("yolo asks commands until exposure is verified", |e| {
+    h.wait_for("commands ask in yolo even with an exposed location", |e| {
         matches!(e, CoreEvent::ApprovalRequested(_))
     })
     .await;
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert!(
+        outcomes.is_empty(),
+        "no auto-allow for a command: {outcomes:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

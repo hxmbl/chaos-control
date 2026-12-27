@@ -880,24 +880,29 @@ impl Engine {
     }
 
     /// See [`store::forget_empty_project`]. Also drops any runtime state for
-    /// the deleted channels. Returns whether the project went.
-    pub fn forget_empty_project(&mut self, id: &ProjectId) -> rusqlite::Result<bool> {
+    /// the deleted channels. Returns the deleted channel ids when the project
+    /// went, `None` when it was not deleted.
+    pub fn forget_empty_project(
+        &mut self,
+        id: &ProjectId,
+    ) -> rusqlite::Result<Option<Vec<ChannelId>>> {
         let Some(gone) = self.store.forget_empty_project(id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         self.rt.retain(|(_, ch), _| !gone.contains(ch));
-        Ok(true)
+        Ok(Some(gone))
     }
 
     /// Deletes a project and all its data (STRM-952). See
     /// [`store::delete_project`]. Also drops any runtime state for the
-    /// deleted channels. Returns whether the project went.
-    pub fn delete_project(&mut self, id: &ProjectId) -> rusqlite::Result<bool> {
+    /// deleted channels. Returns the deleted channel ids when the project
+    /// went, `None` when it was not deleted.
+    pub fn delete_project(&mut self, id: &ProjectId) -> rusqlite::Result<Option<Vec<ChannelId>>> {
         let Some(gone) = self.store.delete_project(id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         self.rt.retain(|(_, ch), _| !gone.contains(ch));
-        Ok(true)
+        Ok(Some(gone))
     }
 
     /// The channel `name` in `project`, created if new. The project must exist.

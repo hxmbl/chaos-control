@@ -188,11 +188,6 @@ type EngineFn = Box<dyn FnOnce(&mut Engine, Millis) + Send>;
 
 enum Cmd {
     Engine(EngineFn),
-    DeleteProject {
-        id: ProjectId,
-        forget_empty: bool,
-        reply: oneshot::Sender<Result<bool, String>>,
-    },
     /// An HTTP MCP tool call: carries the session's `Scope` so the actor
     /// rejects calls from retired or superseded session epochs.
     McpTool {
@@ -290,6 +285,13 @@ enum Cmd {
         project: ProjectId,
         member: MemberId,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Deletes or forgets a project and retires its host sessions before the
+    /// broker publishes the reduced mode overrides (STRM-920).
+    DeleteProject {
+        id: ProjectId,
+        forget_empty: bool,
+        reply: oneshot::Sender<Result<bool, String>>,
     },
     /// Retries held dispatches whose batch could not be read at release.
     /// Sent by the host itself after a backoff (STRM-850).
@@ -461,6 +463,11 @@ struct PendingState {
     /// immediately rejected and recorded `NotSent` so it cannot replay
     /// (STRM-867).
     closed_scopes: HashSet<(ApprovalProvider, Arc<str>)>,
+    /// Retired channels whose project was deleted/forgotten. A request still
+    /// carrying one of these channel ids is rejected even if its provider
+    /// session was never closed cleanly, so a late in-flight request cannot
+    /// pick up a reduced mode override.
+    closed_channels: HashSet<ChannelId>,
 }
 
 impl RuntimeApprovalBroker {
@@ -486,6 +493,7 @@ impl RuntimeApprovalBroker {
             pending: std::sync::Mutex::new(PendingState {
                 requests: HashMap::new(),
                 closed_scopes: HashSet::new(),
+                closed_channels: HashSet::new(),
             }),
             outcomes: std::sync::Mutex::new(OutcomeState {
                 outcomes,
@@ -1143,7 +1151,9 @@ impl ApprovalBroker for RuntimeApprovalBroker {
                 // marks the scope closed. A closed scope is fail-closed after
                 // the lock is released and its `NotSent` outcome recorded.
                 let scope_key = (request.provider.clone(), request.session_id.clone());
-                if pending_state.closed_scopes.contains(&scope_key) {
+                if pending_state.closed_scopes.contains(&scope_key)
+                    || pending_state.closed_channels.contains(&request.channel)
+                {
                     true
                 } else {
                     if request.grantable {
@@ -1476,6 +1486,83 @@ impl RuntimeApprovalBroker {
                 let matches = rule.scope == RuleScope::Session
                     && rule.provider.as_deref() == Some(scope.provider.as_str())
                     && rule.session_id.as_deref() == Some(scope.session_id.as_ref());
+                if matches {
+                    expired.push(rule.id.clone());
+                }
+                !matches
+            });
+        }
+        for id in expired {
+            self.queue_delete_rule(id);
+        }
+        Ok(())
+    }
+
+    /// Retires every approval scope belonging to deleted channels. Marks the
+    /// channels closed before any reduced mode overrides are published, cancels
+    /// pending requests from them, and expires their session-scoped rules.
+    /// Unlike `cancel_scope_now`, this needs no provider session id: a host
+    /// session for a deleted project may still be in flight and can emit a
+    /// late request carrying only the channel id.
+    fn retire_channels(&self, channels: &[ChannelId]) -> Result<(), ApprovalBrokerError> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        let channels: HashSet<ChannelId> = channels.iter().copied().collect();
+        let cancelled = {
+            let mut pending_state = self
+                .pending
+                .lock()
+                .map_err(|_| ApprovalBrokerError::new("approval broker lock poisoned"))?;
+            pending_state
+                .closed_channels
+                .extend(channels.iter().copied());
+            let ids: Vec<ApprovalId> = pending_state
+                .requests
+                .iter()
+                .filter(|(_, entry)| channels.contains(&entry.request.channel))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| {
+                    pending_state
+                        .requests
+                        .remove(&id)
+                        .map(|entry| (id, entry.request, entry.decision))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, request, decision) in cancelled {
+            let decided_at = self.clock.now();
+            let wait_ms = decided_at.saturating_sub(request.requested_at);
+            chaos_log::log_with(
+                chaos_log::Level::Warn,
+                "chaos-core.approval",
+                format_args!(
+                    "approval resolved outcome={:?} wait_ms={wait_ms}",
+                    ApprovalResolution::Disconnect
+                ),
+                approval_log_context(&request),
+            );
+            decision
+                .send(ApprovalDecision {
+                    cc_request_id: id,
+                    decision: ApprovalDecisionKind::NotResolved {
+                        resolution: ApprovalResolution::Disconnect,
+                    },
+                    decided_at,
+                    actor: None,
+                })
+                .map_err(|_| ApprovalBrokerError::new("approval request was already abandoned"))?;
+        }
+        // Session-scoped grants die with their deleted channel.
+        let mut expired = Vec::new();
+        if let Ok(mut rules) = self.rules.lock() {
+            rules.retain(|rule| {
+                let matches = rule.scope == RuleScope::Session
+                    && rule
+                        .channel
+                        .is_some_and(|channel| channels.contains(&channel));
                 if matches {
                     expired.push(rule.id.clone());
                 }
@@ -2055,6 +2142,101 @@ mod approval_tests {
         ));
         broker.resolve(&other_id, "once").unwrap();
         let decision = pending.await.unwrap().unwrap();
+        assert_eq!(
+            decision.decision,
+            ApprovalDecisionKind::Selected {
+                choice: Arc::from("once")
+            }
+        );
+    }
+
+    /// Deleting a project retires its channels at the broker: a late request
+    /// carrying only the deleted channel id is rejected even if its provider
+    /// session was never marked closed, and pending requests/session grants
+    /// for that channel are cancelled.
+    #[tokio::test]
+    async fn retired_channel_rejects_late_requests_and_expires_session_grants() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let broker = Arc::new(RuntimeApprovalBroker::new(
+            events_tx,
+            None,
+            Arc::new(SystemClock),
+            HashMap::new(),
+        ));
+        let deleted = ChannelId(4);
+        let survivor = ChannelId(5);
+
+        // A session-scoped grant for the deleted channel must die with it.
+        let session_rule = ApprovalRule {
+            id: "rule-deleted-channel".into(),
+            action: RuleAction::Allow,
+            scope: RuleScope::Session,
+            provider: Some("opencode_v2".into()),
+            session_id: Some("s1".into()),
+            agent: Some(MemberId(7)),
+            channel: Some(deleted),
+            action_kind: None,
+            tool_name: None,
+            command_exact: Some("echo OK".into()),
+            command_pattern: None,
+            created_at: 1,
+            source: "card".into(),
+            source_request_id: None,
+        };
+        broker.replace_rules(vec![session_rule]);
+
+        // One pending request in the deleted channel, one in a live channel.
+        let mut doomed_request = request();
+        doomed_request.cc_request_id = ApprovalId::from("opencode-v2:s1:doomed");
+        let doom_id = doomed_request.cc_request_id.clone();
+        let doom_broker = broker.clone();
+        let doomed =
+            tokio::spawn(async move { doom_broker.request_decision(doomed_request).await });
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(CoreEvent::ApprovalRequested(_))
+        ));
+
+        let mut survivor_request = request();
+        survivor_request.cc_request_id = ApprovalId::from("opencode-v2:s2:survivor");
+        survivor_request.session_id = Arc::from("s2");
+        survivor_request.channel = survivor;
+        let survivor_id = survivor_request.cc_request_id.clone();
+        let survivor_broker = broker.clone();
+        let surviving =
+            tokio::spawn(async move { survivor_broker.request_decision(survivor_request).await });
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(CoreEvent::ApprovalRequested(_))
+        ));
+
+        broker.retire_channels(&[deleted]).unwrap();
+
+        let decided = doomed.await.unwrap().unwrap();
+        assert_eq!(
+            decided.decision,
+            ApprovalDecisionKind::NotResolved {
+                resolution: ApprovalResolution::Disconnect,
+            }
+        );
+        assert!(broker.rules_snapshot().is_empty());
+
+        // A late request from a session that was never closed is still
+        // rejected as retired because its channel is closed.
+        let mut late = request();
+        late.cc_request_id = ApprovalId::from("opencode-v2:s1:late-after-delete");
+        late.session_id = Arc::from("s3");
+        let err = broker.request_decision(late).await.unwrap_err();
+        assert!(
+            err.message.as_ref().contains("retired"),
+            "expected 'retired' in error, got: {}",
+            err.message
+        );
+        assert_eq!(doom_id.as_str(), "opencode-v2:s1:doomed");
+
+        // The surviving channel's pending request is still answerable.
+        broker.resolve(&survivor_id, "once").unwrap();
+        let decision = surviving.await.unwrap().unwrap();
         assert_eq!(
             decision.decision,
             ApprovalDecisionKind::Selected {
@@ -4729,48 +4911,6 @@ impl Actor {
                 // The command may have woken an agent or a chat membership.
                 self.recheck_blocked_dispatches();
             }
-            Cmd::DeleteProject {
-                id,
-                forget_empty,
-                reply,
-            } => {
-                let channels = self
-                    .engine
-                    .store()
-                    .channels_in_project(&id)
-                    .unwrap_or_default();
-                let result = if forget_empty {
-                    self.engine
-                        .forget_empty_project(&id)
-                        .map_err(|e| e.to_string())
-                } else {
-                    self.engine.delete_project(&id).map_err(|e| e.to_string())
-                };
-                if matches!(result, Ok(true)) {
-                    let deleted_channels: std::collections::HashSet<ChannelId> =
-                        channels.into_iter().map(|channel| channel.id).collect();
-                    let keys: Vec<_> = self
-                        .slots
-                        .keys()
-                        .filter(|(_, channel)| deleted_channels.contains(channel))
-                        .copied()
-                        .collect();
-                    for key in keys {
-                        if let Some(slot) = self.slots.remove(&key) {
-                            self.revoke_session_token(key.0, key.1, &slot);
-                            if let SlotState::Ready { session, .. } = slot.state {
-                                tokio::spawn(async move { session.close().await });
-                            }
-                            self.engine.session_closed(key.0, key.1);
-                        }
-                    }
-                    if let Ok(overrides) = self.engine.mode_overrides() {
-                        self.approvals.replace_mode_overrides(overrides);
-                    }
-                }
-                let _ = reply.send(result);
-                self.recheck_blocked_dispatches();
-            }
             Cmd::McpTool {
                 scope,
                 name,
@@ -4905,6 +5045,14 @@ impl Actor {
                 reply,
             } => {
                 let r = self.remove_member(&project, member, now);
+                let _ = reply.send(r);
+            }
+            Cmd::DeleteProject {
+                id,
+                forget_empty,
+                reply,
+            } => {
+                let r = self.delete_project(&id, forget_empty);
                 let _ = reply.send(r);
             }
             Cmd::RevalidateDispatches { attempt, sequence } => {
@@ -5405,6 +5553,48 @@ impl Actor {
             let _ = tx.send(Cmd::Engine(f));
         });
         Ok(member)
+    }
+
+    /// Deletes/forgets a project, retiring its host sessions and closing the
+    /// broker to its channels before publishing the reduced mode overrides.
+    fn delete_project(&mut self, id: &ProjectId, forget_empty: bool) -> Result<bool, String> {
+        let gone = if forget_empty {
+            self.engine.forget_empty_project(id)
+        } else {
+            self.engine.delete_project(id)
+        }
+        .map_err(|e| e.to_string())?;
+        let Some(gone) = gone else {
+            return Ok(false);
+        };
+        // Close the broker to these channels first, so a session that is still
+        // mid-turn cannot have a late request auto-allowed by the reduced
+        // overrides we publish below.
+        if let Err(error) = self.approvals.retire_channels(&gone) {
+            chaos_log::log(
+                chaos_log::Level::Warn,
+                "chaos-core.host",
+                format!("could not retire deleted project's approval channels: {error}"),
+            );
+        }
+        let keys: Vec<_> = self
+            .slots
+            .keys()
+            .filter(|(_, channel)| gone.contains(channel))
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(slot) = self.slots.remove(&key) {
+                self.revoke_session_token(key.0, key.1, &slot);
+                if let SlotState::Ready { session, .. } = slot.state {
+                    tokio::spawn(async move { session.close().await });
+                }
+            }
+            self.engine.session_closed(key.0, key.1);
+        }
+        let overrides = self.engine.mode_overrides().map_err(|e| e.to_string())?;
+        self.approvals.replace_mode_overrides(overrides);
+        Ok(true)
     }
 
     fn remove_member(

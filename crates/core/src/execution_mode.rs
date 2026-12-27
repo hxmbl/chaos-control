@@ -248,10 +248,15 @@ pub enum ModeVerdict {
 
 /// The mode decision table (STRM-920). Classification is by the harness's
 /// operation kind, never the title; an unknown kind fails closed in every
-/// mode. In `accept-edits` commands ask here because the command queue is
-/// STRM-926 (out of slice 1); fetches and unknown ops ask in every mode
-/// except yolo, where only a known kind is auto-allowed.
+/// mode. Commands ask in every mode, including yolo, until a harness's
+/// exposed target paths are verified to cover every side effect of a command
+/// (STRM-926); a location reported alongside a command cannot describe what
+/// the shell command will actually touch. Fetches and unknown ops ask in
+/// every mode except yolo, where a known kind is auto-allowed.
 pub fn mode_verdict(mode: ExecutionMode, kind: OperationKind) -> ModeVerdict {
+    if kind == OperationKind::Command {
+        return ModeVerdict::Ask;
+    }
     match mode {
         ExecutionMode::AskAll => ModeVerdict::Ask,
         ExecutionMode::AcceptEdits => match kind {
@@ -544,8 +549,16 @@ mod tests {
                 ModeVerdict::Ask
             );
         }
-        // yolo allows known kinds except commands, whose target exposure is not
-        // verified. Unknown kinds also fail closed.
+        // Commands ask in every mode until complete side-effect target
+        // exposure is verified (STRM-926); a reported location is not enough.
+        for mode in [
+            ExecutionMode::AskAll,
+            ExecutionMode::AcceptEdits,
+            ExecutionMode::Yolo,
+        ] {
+            assert_eq!(mode_verdict(mode, Command), ModeVerdict::Ask);
+        }
+        // yolo allows every other known kind; unknown fails closed.
         for kind in [Read, Search, Edit, Delete, Move, Fetch] {
             assert_eq!(mode_verdict(ExecutionMode::Yolo, kind), ModeVerdict::Allow);
         }
