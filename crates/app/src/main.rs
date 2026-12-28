@@ -378,6 +378,37 @@ fn bring_forward_or_open(store: &gpui::Entity<store::ChatStore>, cx: &mut App) {
 /// adds sample issue channels, for checking the sidebar's list as it grows.
 /// Quits through the core's graceful shutdown when a runtime is attached
 /// (#207): awaits `Core::shutdown` — whose per-step count lines land between
+/// The quit guard's verdict for one quit request.
+///
+/// `log` is the sink for the ignored-repeat line: production passes
+/// `debug::log`, tests pass a recording sink (STRM-1000) — `chaos_log`'s
+/// global logger is a process-wide `OnceLock`, so it cannot be swapped
+/// from a test.
+enum QuitGuard {
+    /// A shutdown is already in flight; this request changes nothing.
+    IgnoredRepeat,
+    /// No shutdown in flight; the request may proceed.
+    Proceed,
+}
+
+/// The re-entry guard every quit path shares: the first request flips
+/// `quitting` and proceeds; any later request is ignored and logged.
+fn quit_guard(
+    quitting: &std::rc::Rc<std::cell::Cell<bool>>,
+    log: &dyn Fn(debug::Level, &str, &str),
+) -> QuitGuard {
+    if quitting.replace(true) {
+        log(
+            debug::Level::Info,
+            "shutdown",
+            "repeated quit request ignored; one is already in flight",
+        );
+        QuitGuard::IgnoredRepeat
+    } else {
+        QuitGuard::Proceed
+    }
+}
+
 /// "quit requested" and "application quitting" — before `cx.quit()`. Quitting
 /// then waits for session close and cleanup, bounded by the existing
 /// timeouts. Without a runtime it quits immediately, and repeated quit
@@ -389,12 +420,9 @@ fn quit_gracefully(
     quitting: &std::rc::Rc<std::cell::Cell<bool>>,
     cx: &mut App,
 ) {
-    if quitting.replace(true) {
-        debug::log(
-            debug::Level::Info,
-            "shutdown",
-            "repeated quit request ignored; one is already in flight",
-        );
+    let sink =
+        |level: debug::Level, component: &str, message: &str| debug::log(level, component, message);
+    if matches!(quit_guard(quitting, &sink), QuitGuard::IgnoredRepeat) {
         return;
     }
     match store.read(cx).core_handle() {
@@ -453,4 +481,41 @@ fn copy_recent_logs(cx: &mut App) {
 
 fn demo_count(var: &str) -> Option<usize> {
     std::env::var(var).ok()?.parse().ok().filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STRM-1000: a repeated quit request while a shutdown is in flight is
+    /// ignored and logged through the injected sink; the first request
+    /// proceeds without logging.
+    #[test]
+    fn repeated_quit_request_is_ignored_and_logged() {
+        let quitting = std::rc::Rc::new(std::cell::Cell::new(false));
+        let lines = std::cell::RefCell::new(Vec::new());
+        let sink = |level: debug::Level, component: &str, message: &str| {
+            lines
+                .borrow_mut()
+                .push((level, component.to_string(), message.to_string()));
+        };
+
+        // First request: no shutdown in flight, so it proceeds and logs nothing.
+        assert!(matches!(quit_guard(&quitting, &sink), QuitGuard::Proceed));
+        assert!(lines.borrow().is_empty());
+
+        // Repeated request while the first is in flight: ignored + logged.
+        assert!(matches!(
+            quit_guard(&quitting, &sink),
+            QuitGuard::IgnoredRepeat
+        ));
+        let lines = lines.borrow();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, debug::Level::Info);
+        assert_eq!(lines[0].1, "shutdown");
+        assert_eq!(
+            lines[0].2,
+            "repeated quit request ignored; one is already in flight"
+        );
+    }
 }
