@@ -590,6 +590,8 @@ impl<'a> Renderer<'a> {
             offset = end;
         }
         let styled = StyledText::new(SharedString::from(full)).with_runs(runs);
+        #[cfg(test)]
+        LAST_INLINE_TEXT_LAYOUT.with(|slot| *slot.borrow_mut() = Some(styled.layout().clone()));
 
         if !has_links && !has_hover_mentions {
             return container
@@ -631,6 +633,9 @@ impl<'a> Renderer<'a> {
             });
         }
         if !mention_tips.is_empty() || !link_tips.is_empty() {
+            // GPUI keys InteractiveText's tooltip hover area to the whole text
+            // bounds: once shown for a mention (or link), the tooltip stays
+            // until the pointer leaves the paragraph rather than the range.
             text_el = text_el.tooltip(move |char_ix, window, cx| {
                 if let Some((_, dest)) = link_tips.iter().find(|(r, _)| r.contains(&char_ix)) {
                     return Some(Tooltip::text(dest.clone())(window, cx));
@@ -1609,6 +1614,23 @@ pub fn markdown_marker_highlights(
     out
 }
 #[cfg(test)]
+thread_local! {
+    /// The last inline paragraph's `TextLayout`, shared with the rendered
+    /// `StyledText` so tests can inspect the shaped line widths (STRM-1025).
+    static LAST_INLINE_TEXT_LAYOUT: std::cell::RefCell<Option<gpui::TextLayout>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn last_inline_text_layout() -> gpui::TextLayout {
+    LAST_INLINE_TEXT_LAYOUT.with(|slot| {
+        slot.borrow()
+            .clone()
+            .expect("no inline paragraph layout captured")
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{TextStyle, px};
@@ -1774,6 +1796,12 @@ mod tests {
             bounds.size.height > line_height * 4.0,
             "text after the standalone mention did not wrap: {bounds:?}"
         );
+        let layout = last_inline_text_layout();
+        let widest = max_line_width(&layout, source.len());
+        assert!(
+            widest <= px(320.0),
+            "a shaped line is wider than the paragraph: {widest:?}"
+        );
     }
 
     #[gpui::test]
@@ -1803,6 +1831,31 @@ mod tests {
             px(320.0),
             "unexpected paragraph width: {bounds:?}"
         );
+        // Measure the shaped line itself: the container is always 320px wide,
+        // so its bounds can't catch an unwrapped link overflowing the column.
+        let layout = last_inline_text_layout();
+        let line = layout
+            .line_layout_for_index(0)
+            .expect("long link line was not laid out");
+        assert!(
+            !line.wrap_boundaries().is_empty(),
+            "long link did not wrap: {line:?}"
+        );
+        assert!(
+            line.width() <= px(320.0),
+            "long link line is wider than the paragraph: {:?}",
+            line.width()
+        );
+    }
+
+    fn max_line_width(layout: &gpui::TextLayout, len: usize) -> gpui::Pixels {
+        let mut widest = px(0.0);
+        for index in 0..len {
+            if let Some(line) = layout.line_layout_for_index(index) {
+                widest = widest.max(line.width());
+            }
+        }
+        widest
     }
 
     #[gpui::test]
