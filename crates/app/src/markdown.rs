@@ -16,8 +16,8 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt, AnyElement, ClipboardItem, ElementId, FontStyle, FontWeight, Hsla,
-    Pixels, SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, prelude::*,
-    px,
+    InteractiveText, Pixels, SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle,
+    div, prelude::*, px,
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use syntect::{
@@ -280,97 +280,6 @@ fn is_safe_link_dest(dest: &str) -> bool {
     false
 }
 
-/// Whether a segmented inline flex item needs `min_w_0()` to avoid horizontal
-/// overflow. Long unbroken tokens need it (STRM-767), but normal
-/// word-wrappable segments must keep the auto min-content (longest-word)
-/// floor or flex layout can collapse them to ~0 width and wrap one
-/// character per line (STRM-913).
-fn segment_needs_min_w_0(is_link: bool, text: &str) -> bool {
-    let has_whitespace = text.chars().any(char::is_whitespace);
-    if !has_whitespace {
-        // Unbreakable token: links may be long URLs (need min_w_0); short
-        // non-link tokens like @mentions keep their min-content floor.
-        return is_link;
-    }
-    // Mixed text: if any single unbroken run is very long, min-content would
-    // overflow narrow panes, so allow shrinking below that word.
-    longest_unbroken_run(text) > 40
-}
-
-fn longest_unbroken_run(text: &str) -> usize {
-    text.split_whitespace().map(|w| w.len()).max().unwrap_or(0)
-}
-
-/// A segment in the segmented inline rendering path. Text segments become
-/// flex items; newline segments become full-width spacers that force a row
-/// break (STRM-928).
-#[derive(Debug)]
-enum Segment<'a> {
-    Text {
-        text: &'a str,
-        start: usize,
-        end: usize,
-        style: InlineStyle,
-    },
-    Newline,
-}
-
-/// Splits paragraph spans into segments at mention boundaries and newline
-/// boundaries. Newlines become their own `Segment::Newline` so the renderer
-/// can insert a row-breaking spacer instead of embedding `\n` in a flex item
-/// (where it would not force a row break).
-fn compute_segments<'a>(
-    full: &'a str,
-    spans: &[Span],
-    mention_hits: &[mention_highlight::MentionHighlight],
-) -> Vec<Segment<'a>> {
-    let mut segments = Vec::new();
-    let mut offset = 0usize;
-    for span in spans {
-        let start = offset;
-        let end = offset + span.text.len();
-        offset = end;
-        if start >= end {
-            continue;
-        }
-        let mut cuts = vec![start, end];
-        for m in mention_hits {
-            if m.range.end <= start || m.range.start >= end {
-                continue;
-            }
-            cuts.push(m.range.start.max(start));
-            cuts.push(m.range.end.min(end));
-        }
-        for (i, ch) in full[start..end].char_indices() {
-            if ch == '\n' {
-                cuts.push(start + i);
-                cuts.push(start + i + 1);
-            }
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        for w in cuts.windows(2) {
-            let a = w[0];
-            let b = w[1];
-            if a >= b || !full.is_char_boundary(a) || !full.is_char_boundary(b) {
-                continue;
-            }
-            let seg_text = &full[a..b];
-            if seg_text == "\n" {
-                segments.push(Segment::Newline);
-            } else {
-                segments.push(Segment::Text {
-                    text: seg_text,
-                    start: a,
-                    end: b,
-                    style: span.style.clone(),
-                });
-            }
-        }
-    }
-    segments
-}
-
 pub fn render_message_markdown_with_mentions(
     source: &str,
     known: &KnownMentions,
@@ -486,6 +395,7 @@ struct Renderer<'a> {
     in_list_item: usize,
     image_span_starts: Vec<usize>,
     code_block_index: usize,
+    inline_index: usize,
     context_key: String,
 }
 
@@ -525,6 +435,7 @@ impl<'a> Renderer<'a> {
             item_marker_stack: Vec::new(),
             in_list_item: 0,
             code_block_index: 0,
+            inline_index: 0,
             context_key: context_key.to_string(),
             image_span_starts: Vec::new(),
         }
@@ -642,6 +553,8 @@ impl<'a> Renderer<'a> {
         let base_style = self.base_style;
         let has_links = spans.iter().any(|s| s.style.is_link());
         let has_hover_mentions = self.mention_info.is_some() && !mention_hits.is_empty();
+        let inline_idx = self.inline_index;
+        self.inline_index += 1;
         let mut container = div().w_full().min_w_0().text_color(self.text_color);
         if let Some(level) = heading {
             let (ts, weight, color) = match level {
@@ -655,114 +568,88 @@ impl<'a> Renderer<'a> {
                 .font_weight(weight)
                 .text_color(color);
         }
-        if !has_links && !has_hover_mentions {
-            let mut runs: Vec<TextRun> = Vec::new();
-            let mut offset = 0usize;
-            for span in &spans {
-                let start = offset;
-                let end = offset + span.text.len();
-                self.push_styled_runs(
-                    &full,
-                    base_style,
-                    start,
-                    end,
-                    span.style.clone(),
-                    &mention_spans,
-                    &mut runs,
-                );
-                offset = end;
+
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut link_tips: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut offset = 0usize;
+        for span in &spans {
+            let start = offset;
+            let end = offset + span.text.len();
+            self.push_styled_runs(
+                &full,
+                base_style,
+                start,
+                end,
+                span.style.clone(),
+                &mention_spans,
+                &mut runs,
+            );
+            if let Some(dest) = &span.style.link_dest {
+                link_tips.push((start..end, dest.clone()));
             }
-            let text_el = StyledText::new(SharedString::from(full)).with_runs(runs);
+            offset = end;
+        }
+        let styled = StyledText::new(SharedString::from(full)).with_runs(runs);
+
+        if !has_links && !has_hover_mentions {
             return container
                 .whitespace_normal()
-                .child(text_el)
+                .child(styled)
                 .into_any_element();
         }
 
-        // Segmented path: links and/or hoverable mentions need their own elements.
-        container = container.flex().flex_wrap().items_baseline();
-        let mut link_idx = 0usize;
-        for seg in compute_segments(&full, &spans, &mention_hits) {
-            match seg {
-                Segment::Newline => {
-                    // A full-width zero-height spacer forces the flex container
-                    // to wrap, placing subsequent segments on a new row (STRM-928).
-                    container =
-                        container.child(div().w_full().h(px(0.0)).flex_none().into_any_element());
-                }
-                Segment::Text {
-                    text: seg_text,
-                    start: a,
-                    end: b,
-                    style,
-                } => {
-                    let mut runs: Vec<TextRun> = Vec::new();
-                    self.push_styled_runs(
-                        &full,
-                        base_style,
-                        a,
-                        b,
-                        style.clone(),
-                        &mention_spans,
-                        &mut runs,
-                    );
-                    let styled =
-                        StyledText::new(SharedString::from(seg_text.to_string())).with_runs(runs);
-                    let min_w_0 = segment_needs_min_w_0(style.is_link(), seg_text);
-                    if let Some(dest) = &style.link_dest {
-                        let is_safe = is_safe_link_dest(dest);
-                        let id = ElementId::Name(format!("md-link-{a}-{link_idx}").into());
-                        link_idx += 1;
-                        let tip = dest.clone();
-                        let mut link_el =
-                            div().id(id).whitespace_normal().tooltip(Tooltip::text(tip));
-                        if min_w_0 {
-                            link_el = link_el.min_w_0();
-                        }
-                        if is_safe {
-                            let url = dest.clone();
-                            link_el = link_el.cursor_pointer().on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            });
-                        }
-                        container = container.child(link_el.child(styled));
-                    } else if let Some(hit) = mention_hits
-                        .iter()
-                        .find(|m| m.range.start == a && m.range.end == b)
-                    {
-                        if let Some(info) =
-                            self.mention_info.as_ref().and_then(|f| f(&hit.identity))
-                        {
-                            let id = ElementId::Name(
-                                format!("md-mention-{a}-{}-{}", hit.identity, link_idx).into(),
-                            );
-                            link_idx += 1;
-                            let mut mention_el = div()
-                                .id(id)
-                                .whitespace_normal()
-                                .tooltip(Tooltip::text(info));
-                            if min_w_0 {
-                                mention_el = mention_el.min_w_0();
-                            }
-                            container = container.child(mention_el.child(styled));
-                        } else {
-                            let mut seg = div().whitespace_normal();
-                            if min_w_0 {
-                                seg = seg.min_w_0();
-                            }
-                            container = container.child(seg.child(styled));
-                        }
-                    } else {
-                        let mut seg = div().whitespace_normal();
-                        if min_w_0 {
-                            seg = seg.min_w_0();
-                        }
-                        container = container.child(seg.child(styled));
-                    }
-                }
+        // Links and/or hoverable mentions: one StyledText for the whole
+        // paragraph so text wraps normally across the column, with per-range
+        // tooltips and click targets on the interactive text (STRM-1025).
+        let mention_tips: Vec<(std::ops::Range<usize>, SharedString)> = mention_hits
+            .iter()
+            .filter_map(|m| {
+                self.mention_info
+                    .as_ref()
+                    .and_then(|f| f(&m.identity))
+                    .map(|info| (m.range.clone(), info))
+            })
+            .collect();
+        let mut click_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut click_urls: Vec<String> = Vec::new();
+        for (range, dest) in &link_tips {
+            if is_safe_link_dest(dest) {
+                click_ranges.push(range.clone());
+                click_urls.push(dest.clone());
             }
         }
-        container.into_any_element()
+
+        let mut text_el = InteractiveText::new(
+            ElementId::Name(format!("{}::inline-{}", self.context_key, inline_idx).into()),
+            styled,
+        );
+        if !click_ranges.is_empty() {
+            text_el = text_el.on_click(click_ranges, move |ix, _window, cx| {
+                if let Some(url) = click_urls.get(ix) {
+                    cx.open_url(url);
+                }
+            });
+        }
+        if !mention_tips.is_empty() || !link_tips.is_empty() {
+            text_el = text_el.tooltip(move |char_ix, window, cx| {
+                if let Some((_, dest)) = link_tips.iter().find(|(r, _)| r.contains(&char_ix)) {
+                    return Some(Tooltip::text(dest.clone())(window, cx));
+                }
+                if let Some((_, info)) = mention_tips.iter().find(|(r, _)| r.contains(&char_ix)) {
+                    return Some(Tooltip::text(info.clone())(window, cx));
+                }
+                None
+            });
+        }
+        let element = container.whitespace_normal().child(text_el);
+        #[cfg(test)]
+        let element = {
+            let debug_name = format!("{}::inline-{}", self.context_key, inline_idx);
+            element
+                .id(ElementId::Name(debug_name.clone().into()))
+                .debug_selector(move || debug_name)
+        };
+        element.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1798,24 +1685,7 @@ mod tests {
     }
 
     #[test]
-    fn segmented_inline_min_width_only_for_unbreakable_links() {
-        // STRM-767: long unbroken link URLs need min_w_0() or they overflow.
-        assert!(segment_needs_min_w_0(
-            true,
-            "https://example.com/very/long/path"
-        ));
-        // STRM-913: word-wrappable text/mentions must keep the auto
-        // min-content floor, or flex layout collapses them to ~0 width and
-        // wraps one character per line.
-        assert!(!segment_needs_min_w_0(true, "this is a normal link label"));
-        assert!(!segment_needs_min_w_0(false, "plain text with spaces"));
-        assert!(!segment_needs_min_w_0(false, "@alice"));
-        // A long unbroken word inside otherwise wrappable text would overflow
-        // if we kept the min-content floor, so allow shrinking in that case.
-        let long_word = "a".repeat(300);
-        assert!(segment_needs_min_w_0(false, &format!("prefix {long_word}")));
-
-        // Segmented path (link/mention) still renders mixed content.
+    fn inline_mention_and_link_render_interactive_text() {
         let theme = ui::Theme::light();
         let mut known = KnownMentions::new();
         known.insert_member("alice", "alice", &[] as &[&str]);
@@ -1831,80 +1701,125 @@ mod tests {
         );
     }
 
-    #[test]
-    fn standalone_mention_on_own_line_produces_newline_segment() {
-        // STRM-928: a standalone @all on its own line must produce a
-        // Segment::Newline in the segmented path, so the renderer inserts a
-        // full-width spacer that forces a flex row break. Without the fix,
-        // the \n stays embedded in a text segment and no row break occurs.
-        let mut known = KnownMentions::new();
-        known.insert_broadcasts();
-        let full = "@all\nsome text after\n\nmore text";
-        let mention_hits = mention_highlight::find_mentions(full, &known);
-        assert!(
-            !mention_hits.is_empty(),
-            "expected @all to be a known mention"
-        );
+    struct TestParagraph {
+        known: KnownMentions,
+        theme: ui::Theme,
+        source: &'static str,
+        mention_info: bool,
+    }
 
-        let spans = vec![Span {
-            text: full.to_string(),
-            style: InlineStyle::default(),
-        }];
-        let segments = compute_segments(full, &spans, &mention_hits);
-
-        // The segments must include Newline markers at each \n position.
-        // "@all\nsome text after\n\nmore text" has three \n: after @all,
-        // after "some text after", and the blank-line \n.
-        let newline_count = segments
-            .iter()
-            .filter(|s| matches!(s, Segment::Newline))
-            .count();
-        assert_eq!(
-            newline_count, 3,
-            "expected 3 newline segments for \"@all\\nsome text after\\n\\nmore text\", got {segments:?}"
-        );
-
-        // The first segment should be the @all mention text (not merged with \n).
-        match &segments[0] {
-            Segment::Text { text, .. } => assert_eq!(*text, "@all"),
-            Segment::Newline => panic!("first segment should be @all text, got Newline"),
+    impl gpui::Render for TestParagraph {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let info = |id: &str| (id == "alice").then(|| SharedString::from("Alice"));
+            let info_ref: MentionInfoFn<'_> = if self.mention_info { Some(&info) } else { None };
+            let body = render_message_markdown_with_mentions(
+                self.source,
+                &self.known,
+                info_ref,
+                self.theme.ink_soft,
+                &window.text_style(),
+                &self.theme,
+                "test",
+            );
+            div().w(px(320.0)).child(body)
         }
-        // Second segment should be Newline.
+    }
+
+    /// Renders `source` in a fixed-width column (320px) as the window root.
+    fn paragraph_window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        source: &'static str,
+        mention_info: bool,
+    ) -> (gpui::Entity<TestParagraph>, &'a mut gpui::VisualTestContext) {
+        cx.update(ui::init);
+        let mut known = KnownMentions::new();
+        known.insert_member("alice", "alice", &[] as &[&str]);
+        cx.add_window_view(|_, _| TestParagraph {
+            known,
+            theme: ui::Theme::light(),
+            source,
+            mention_info,
+        })
+    }
+
+    /// Layout probe: returns the paragraph's bounds (the paragraph container
+    /// carries a debug selector in test builds).
+    fn paragraph_bounds(
+        cx: &mut gpui::TestAppContext,
+        source: &'static str,
+        mention_info: bool,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        let (_view, cx) = paragraph_window(cx, source, mention_info);
+        cx.debug_bounds("test::inline-0")
+            .expect("paragraph debug bounds missing")
+    }
+
+    #[gpui::test]
+    async fn text_after_standalone_mention_wraps_at_paragraph_width(cx: &mut gpui::TestAppContext) {
+        let source = "@alice, go ahead. This is a long line of text before the standalone mention that must wrap across the available width.\n@alice\n's merge decision. This is a long line of text after the standalone mention that must wrap across the available width instead of clipping.\n";
+        let bounds = paragraph_bounds(cx, source, true);
+        let line_height = px(26.0);
+        assert_eq!(
+            bounds.size.width,
+            px(320.0),
+            "unexpected paragraph width: {bounds:?}"
+        );
+        // Both long logical lines must wrap; unwrapped they would fit on one
+        // line each. Two wrapped lines of ~5 visual rows each is well past 4.
         assert!(
-            matches!(segments[1], Segment::Newline),
-            "second segment should be Newline, got {segments:?}"
+            bounds.size.height > line_height * 4.0,
+            "text after the standalone mention did not wrap: {bounds:?}"
         );
     }
 
-    #[test]
-    fn standalone_member_mention_on_own_line_produces_newline_segment() {
-        // Same as above but with a member mention (not a broadcast).
-        let mut known = KnownMentions::new();
-        known.insert_member("alice", "alice", &[] as &[&str]);
-        let full = "@alice\nhello there";
-        let mention_hits = mention_highlight::find_mentions(full, &known);
-        assert!(!mention_hits.is_empty());
-
-        let spans = vec![Span {
-            text: full.to_string(),
-            style: InlineStyle::default(),
-        }];
-        let segments = compute_segments(full, &spans, &mention_hits);
-
-        let newline_count = segments
-            .iter()
-            .filter(|s| matches!(s, Segment::Newline))
-            .count();
+    #[gpui::test]
+    async fn standalone_mention_line_break_is_preserved(cx: &mut gpui::TestAppContext) {
+        // STRM-928: a mention on its own line stays on its own line, with the
+        // following text wrapping below it rather than running alongside.
+        let source = "@alice\nthis is text after a standalone mention that is long enough to wrap onto several lines at this width.\n";
+        let bounds = paragraph_bounds(cx, source, true);
         assert_eq!(
-            newline_count, 1,
-            "expected 1 newline segment, got {segments:?}"
+            bounds.size.width,
+            px(320.0),
+            "unexpected paragraph width: {bounds:?}"
         );
+        assert!(
+            bounds.size.height > px(26.0) * 2.0,
+            "standalone mention line did not break: {bounds:?}"
+        );
+    }
 
-        match &segments[0] {
-            Segment::Text { text, .. } => assert_eq!(*text, "@alice"),
-            Segment::Newline => panic!("first segment should be @alice text"),
-        }
-        assert!(matches!(segments[1], Segment::Newline));
+    #[gpui::test]
+    async fn long_unbroken_link_wraps_within_paragraph(cx: &mut gpui::TestAppContext) {
+        // STRM-767: a long link must not overflow a narrow paragraph.
+        let source = "see [https://example.com/very/long/path/that/keeps/going/for/a/while](https://example.com/very/long/path/that/keeps/going/for/a/while) after\n";
+        let bounds = paragraph_bounds(cx, source, false);
+        assert_eq!(
+            bounds.size.width,
+            px(320.0),
+            "unexpected paragraph width: {bounds:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn clicking_a_link_opens_its_url(cx: &mut gpui::TestAppContext) {
+        let source = "[click me](https://example.com/strm-1025) followed by some text\n";
+        let (_view, cx) = paragraph_window(cx, source, false);
+        let bounds = cx
+            .debug_bounds("test::inline-0")
+            .expect("paragraph debug bounds missing");
+        let position = bounds.origin + gpui::point(px(12.0), px(10.0));
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::none());
+        cx.simulate_click(position, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.com/strm-1025")
+        );
     }
 
     #[test]
