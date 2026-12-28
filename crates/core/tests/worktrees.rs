@@ -71,6 +71,9 @@ async fn worktree_fixture_with_events(
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.email", "test@example.com"]);
     git(&root, &["config", "user.name", "Test"]);
+    // A developer's global commit.gpgsign=true must not make the
+    // fixture commit fail or prompt for a signer (#167 review).
+    git(&root, &["config", "commit.gpgsign", "false"]);
     std::fs::write(root.join("README.md"), "hello\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "init"]);
@@ -169,6 +172,9 @@ async fn worktree_create_reuse_claim_snapshot_and_clean_removal() {
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.email", "test@example.com"]);
     git(&root, &["config", "user.name", "Test"]);
+    // A developer's global commit.gpgsign=true must not make the
+    // fixture commit fail or prompt for a signer (#167 review).
+    git(&root, &["config", "commit.gpgsign", "false"]);
     std::fs::write(root.join("README.md"), "hello\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "init"]);

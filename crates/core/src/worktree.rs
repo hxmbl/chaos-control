@@ -15,7 +15,10 @@
 //! time-bounded so a waiting hook cannot hang a caller forever, and
 //! output goes to private capture files rather than pipes so a hook
 //! descendant that inherits the descriptor cannot outlive the deadline
-//! by keeping a reader blocked.
+//! by keeping a reader blocked. Each subprocess also leads its own
+//! process group, so a timeout or a post-spawn error stops git and its
+//! hooks together instead of leaving a hook running past the deadline
+//! (#167 review, STRM-914).
 //!
 //! Safety is deliberately conservative: repository-location variables
 //! are scrubbed from the environment, an existing checkout is only
@@ -24,6 +27,7 @@
 //! edits hidden by assume-unchanged/skip-worktree as well as ordinary
 //! dirty state. The branch is always kept.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -123,11 +127,40 @@ impl Drop for Capture {
     }
 }
 
-/// Runs git with an optional stdin payload. Output goes to capture
-/// files, so a child (or a hook descendant) holding the write end open
-/// cannot extend the caller's wait past [`GIT_TIMEOUT`]; a timed-out
-/// child is killed and nothing is read back.
-fn git_input(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+/// Stops a spawned git process and its whole process group — its
+/// hooks and their descendants — then reaps it. On unix the child
+/// leads its own group (see the `process_group(0)` at spawn), so the
+/// group id is the child's pid and a negative-pid signal reaches the
+/// whole tree; the group can outlive its leader (git can die while a
+/// hook still runs), so the group is signalled even if the child has
+/// already exited — ESRCH just means nothing is left. On other
+/// platforms only the direct child can be stopped.
+fn stop_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The byte-exact core of the git runner: raw stdout bytes on
+/// success. Filename-carrying listings (`ls-files -z`) are not valid
+/// UTF-8 in general, so callers that handle filenames use this
+/// instead of the lossy string wrappers (#167 review, STRM-914).
+fn git_raw<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let joined = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut out = Capture::new()?;
     let mut err = Capture::new()?;
     let stdout = out
@@ -145,51 +178,96 @@ fn git_input(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, 
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    // Lead a new process group so that a timeout or a post-spawn
+    // error can stop git AND its post-checkout hook together: killing
+    // only the git process leaves the hook running, and a retry could
+    // overlap the original hook (#167 review, STRM-914).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
     if let Some(data) = input {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "could not open git stdin".to_string())?;
-        stdin
-            .write_all(data)
-            .map_err(|e| format!("could not write to git: {e}"))?;
-        // Dropping closes stdin, so git sees EOF.
+        // An error after spawning must not leak the process tree (or
+        // leave a zombie): stop git and its hooks before reporting.
+        let write_result = (|| -> Result<(), String> {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "could not open git stdin".to_string())?;
+            stdin
+                .write_all(data)
+                .map_err(|e| format!("could not write to git: {e}"))?;
+            Ok(())
+            // Dropping closes stdin, so git sees EOF.
+        })();
+        if let Err(e) = write_result {
+            stop_process_tree(&mut child);
+            return Err(e);
+        }
     }
 
-    let deadline = Instant::now() + GIT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
-        match child
-            .try_wait()
-            .map_err(|e| format!("could not run git: {e}"))?
-        {
-            Some(status) => break status,
-            None => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_process_tree(&mut child);
                     return Err(format!(
-                        "git {} timed out after {}s",
-                        args.join(" "),
-                        GIT_TIMEOUT.as_secs()
+                        "git {joined} timed out after {}s",
+                        timeout.as_secs()
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                stop_process_tree(&mut child);
+                return Err(format!("could not run git: {e}"));
             }
         }
     };
     let out = out.contents()?;
     let err = err.contents()?;
     if status.success() {
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        Ok(out)
     } else {
         let stderr = String::from_utf8_lossy(&err);
-        Err(format!("git {} failed: {}", args.join(" "), stderr.trim()))
+        Err(format!("git {joined} failed: {}", stderr.trim()))
     }
+}
+
+/// Runs git with an optional stdin payload. Output goes to capture
+/// files, so a child (or a hook descendant) holding the write end open
+/// cannot extend the caller's wait past [`GIT_TIMEOUT`]; a timed-out
+/// child and its process group are killed and nothing is read back.
+/// The output is lossy UTF-8 — fine for status text, not for
+/// filenames; filename-carrying output uses [`git_raw`].
+fn git_input(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    git_input_timeout(dir, args, input, GIT_TIMEOUT)
+}
+
+/// [`git_input`] with an explicit deadline, so tests can exercise the
+/// timeout path without waiting out [`GIT_TIMEOUT`].
+fn git_input_timeout(
+    dir: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let out = git_raw(dir, args, input, timeout)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     git_input(dir, args, None)
+}
+
+/// [`git`] returning raw stdout bytes, for listings that carry
+/// filenames (#167 review, STRM-914).
+fn git_bytes<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
+    git_raw(dir, args, None, GIT_TIMEOUT)
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {
@@ -244,26 +322,70 @@ fn verify_worktree(root: &Path, path: &Path, branch: Option<&str>) -> Result<(),
     Ok(())
 }
 
+/// The platform-exact path for a raw git filename (the bytes git
+/// stores, as printed by `ls-files -z`). Unix paths are byte strings,
+/// so the name round-trips exactly; on platforms that need UTF-8, a
+/// name that is not valid UTF-8 is refused rather than approximated —
+/// removal must never act on a mangled path (#167 review, STRM-914).
+#[cfg(unix)]
+fn os_str_from_bytes(bytes: &[u8]) -> Result<&OsStr, String> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn os_str_from_bytes(bytes: &[u8]) -> Result<&OsStr, String> {
+    std::str::from_utf8(bytes).map(OsStr::new).map_err(|_| {
+        "a tracked filename is not valid UTF-8 and this platform cannot represent it \
+         exactly; refusing removal"
+            .to_string()
+    })
+}
+
+/// Trims ASCII whitespace from both ends of a byte slice.
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if !first.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if !last.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
 /// The directories a cone-mode sparse checkout includes. `None` when
 /// sparse checkout is off or not in cone mode: non-cone patterns are
 /// gitignore-style and not evaluated here, so a missing flagged file
-/// stays a hidden deletion (the safe refusal).
+/// stays a hidden deletion (the safe refusal). Directory names are
+/// raw bytes, like the filenames they are matched against.
 struct SparseCone {
-    dirs: Vec<String>,
+    dirs: Vec<Vec<u8>>,
 }
 
 impl SparseCone {
     /// Whether `file` sits outside every included directory. Files at
-    /// the repository root are always in the cone.
-    fn excludes(&self, file: &str) -> bool {
-        if !file.contains('/') {
+    /// the repository root are always in the cone, and so are files
+    /// directly inside a cone directory's ancestor directories — cone
+    /// mode includes those too (#167 review, STRM-914).
+    fn excludes(&self, file: &[u8]) -> bool {
+        let Some(slash) = file.iter().rposition(|b| *b == b'/') else {
             return false;
-        }
+        };
+        let parent = &file[..slash];
         !self.dirs.iter().any(|dir| {
-            file == dir
+            file == dir.as_slice()
                 || file
-                    .strip_prefix(dir.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
+                    .strip_prefix(dir.as_slice())
+                    .is_some_and(|rest| rest.starts_with(b"/"))
+                || dir
+                    .strip_prefix(parent)
+                    .is_some_and(|rest| rest.starts_with(b"/"))
         })
     }
 }
@@ -277,12 +399,12 @@ fn sparse_cone(path: &Path) -> Option<SparseCone> {
     if !enabled("core.sparseCheckout") || !enabled("core.sparseCheckoutCone") {
         return None;
     }
-    let list = git(path, &["sparse-checkout", "list"]).ok()?;
+    let list = git_bytes(path, &["sparse-checkout", "list"]).ok()?;
     let dirs = list
-        .lines()
-        .map(str::trim)
+        .split(|b| *b == b'\n')
+        .map(trim_ascii)
         .filter(|line| !line.is_empty())
-        .map(|line| line.trim_end_matches('/').to_string())
+        .map(|line| line.strip_suffix(b"/").unwrap_or(line).to_vec())
         .collect();
     Some(SparseCone { dirs })
 }
@@ -291,11 +413,14 @@ fn sparse_cone(path: &Path) -> Option<SparseCone> {
 /// they are marked assume-unchanged or skip-worktree. Flag and index
 /// metadata come from one `ls-files` listing compared against each
 /// file's own entry, never a pathspec lookup that a bracketed name
-/// could widen. Regular files compare their filtered hash; symlinks
-/// compare the link text the index stores. A skip-worktree path that a
-/// cone-mode sparse checkout excludes is absent by design and skipped.
+/// could widen. The listing is parsed as raw bytes: git filenames are
+/// byte strings, not necessarily UTF-8, and a lossy conversion would
+/// open the wrong file or miss a real edit (#167 review, STRM-914).
+/// Regular files compare their filtered hash; symlinks compare the
+/// link text the index stores. A skip-worktree path that a cone-mode
+/// sparse checkout excludes is absent by design and skipped.
 fn hidden_tracked_edits(path: &Path) -> Result<Vec<String>, String> {
-    let listed = git(path, &["ls-files", "-v", "-s", "-z"])?;
+    let listed = git_bytes(path, &["ls-files", "-v", "-s", "-z"])?;
     let mut hidden = Vec::new();
     let mut sparse: Option<Option<SparseCone>> = None;
     // Executable-bit changes are tracked only when core.fileMode is on
@@ -307,11 +432,17 @@ fn hidden_tracked_edits(path: &Path) -> Result<Vec<String>, String> {
         .ok()
         .map(|value| value.trim() != "false")
         .unwrap_or(true);
-    for entry in listed.split('\0') {
+    for entry in listed.split(|b| *b == b'\0') {
         if entry.is_empty() {
             continue;
         }
-        let Some((meta, file)) = entry.split_once('\t') else {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let (meta, file) = entry.split_at(tab);
+        let file = &file[1..]; // skip the TAB
+        // The metadata fields are ASCII: flag tag, mode, object id.
+        let Ok(meta) = std::str::from_utf8(meta) else {
             continue;
         };
         let mut parts = meta.split(' ');
@@ -323,41 +454,66 @@ fn hidden_tracked_edits(path: &Path) -> Result<Vec<String>, String> {
         if !flagged || file.is_empty() || sha.is_empty() || mode == "160000" {
             continue;
         }
-        let full = path.join(file);
+        let file_os = os_str_from_bytes(file)?;
+        let full = path.join(file_os);
         if std::fs::symlink_metadata(&full).is_err() {
             let cone = sparse.get_or_insert_with(|| sparse_cone(path));
             if tag == "S" && cone.as_ref().is_some_and(|c| c.excludes(file)) {
                 continue;
             }
-            hidden.push(file.to_string());
+            hidden.push(String::from_utf8_lossy(file).into_owned());
             continue;
         }
         let hash = if mode == "120000" {
             match std::fs::read_link(&full) {
-                Ok(target) => git_input(
+                Ok(target) => git_raw(
                     path,
                     &["hash-object", "--stdin"],
                     Some(target.as_os_str().as_encoded_bytes()),
-                ),
+                    GIT_TIMEOUT,
+                )
+                .map(|out| String::from_utf8_lossy(&out).into_owned()),
                 Err(e) => Err(format!("could not read link {}: {e}", full.display())),
             }
         } else {
-            git(
-                path,
-                &["hash-object", &format!("--path={file}"), "--", file],
-            )
+            // An indexed regular file replaced by a symlink is a type
+            // change, not a content match: `hash-object` would follow
+            // the link and could return the original blob hash
+            // (#167 review, STRM-914).
+            let is_link = std::fs::symlink_metadata(&full)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link {
+                Err("type change".to_string())
+            } else {
+                let mut path_arg = OsString::from("--path=");
+                path_arg.push(file_os);
+                git_bytes(
+                    path,
+                    &[
+                        OsString::from("hash-object"),
+                        path_arg,
+                        OsString::from("--"),
+                        file_os.to_os_string(),
+                    ],
+                )
+                .map(|out| String::from_utf8_lossy(&out).into_owned())
+            }
         };
         let mut changed = !matches!(hash, Ok(ref hash) if hash.trim() == sha);
         #[cfg(unix)]
         if !changed && file_mode && mode != "120000" {
             use std::os::unix::fs::PermissionsExt;
+            // Git tracks the owner execute bit only: a mode such as
+            // 0645 on a 100755 file is a real change, while 0744 still
+            // counts as executable (#167 review, STRM-914).
             let executable = std::fs::metadata(&full)
-                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .map(|meta| meta.permissions().mode() & 0o100 != 0)
                 .unwrap_or(false);
             changed = executable != (mode == "100755");
         }
         if changed {
-            hidden.push(file.to_string());
+            hidden.push(String::from_utf8_lossy(file).into_owned());
         }
     }
     Ok(hidden)
@@ -437,6 +593,14 @@ pub fn verify(root: &Path, path: &Path, branch: &str) -> Result<(), String> {
 /// left behind by an earlier removed worktree is reused, so work is
 /// never lost by removing a worktree.
 pub fn ensure(root: &Path, handle: &str, channel: ChannelId) -> Result<Ensured, String> {
+    // Resolve a relative root before deriving the destination: a
+    // relative path passed to `git -C root` as the worktree-add
+    // argument is resolved against root again and registers the
+    // checkout under root/root/... (#167 review, STRM-914). The
+    // canonical root keeps Git, the stored path and the returned
+    // path referring to the same checkout.
+    let root = canonical(root)?;
+    let root = root.as_path();
     let path = path_for(root, handle, channel)?;
     let branch = branch_for(handle, channel)?;
     if exists(&path) {
@@ -594,18 +758,82 @@ pub fn check_removable(root: &Path, path: &Path, force_ignored: bool) -> Result<
 /// also refuse unless `force_ignored`, in which case they are discarded
 /// together with the checkout: keeping the branch cannot recover an
 /// ignored file's contents, so deleting one is an explicit choice,
-/// never a silent side effect. Git's own removal checks (a locked
-/// worktree, for instance) run first and can only refuse, never lose
-/// the ignored files.
+/// never a silent side effect. Without `force_ignored` the checkout is
+/// first moved aside atomically and the ignored files are re-checked on
+/// the moved directory immediately before deletion, so an ignored file
+/// created after the up-front status check is preserved rather than
+/// silently discarded with it (#167 review, STRM-914). Git's own
+/// removal checks (a locked worktree, for instance) run first and can
+/// only refuse, never lose the ignored files.
 pub fn remove(root: &Path, path: &Path, force_ignored: bool) -> Result<(), String> {
     check_removable(root, path, force_ignored)?;
-    // `git worktree remove` deletes the checkout (ignored files with it)
-    // and checks for blockers such as a locked worktree before touching
-    // anything. Do not pre-clean: a refusal must leave ignored files in
-    // place, and `force` only authorizes losing them together with the
-    // checkout, never bypassing git's own checks.
-    git(root, &["worktree", "remove", &path.to_string_lossy()])?;
-    Ok(())
+    if force_ignored {
+        // `git worktree remove` deletes the checkout (ignored files
+        // with it) and checks for blockers such as a locked worktree
+        // before touching anything. Do not pre-clean: a refusal must
+        // leave ignored files in place, and `force` only authorizes
+        // losing them together with the checkout, never bypassing
+        // git's own checks.
+        git(root, &["worktree", "remove", &path.to_string_lossy()])?;
+        return Ok(());
+    }
+    // No-force removal must never delete an ignored file, including
+    // one created after check_removable's status check: another status
+    // check would only narrow the interval, not enforce the guarantee.
+    // So the checkout is first moved aside atomically — the original
+    // path stops existing, so a build writing to it fails loudly — the
+    // ignored files are re-checked on the moved directory as the last
+    // step, and only then is it removed. Git's own cleanliness check
+    // still refuses untracked or modified content at removal time; on
+    // any failure the checkout is moved back for inspection.
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{} has no worktree name", path.display()))?;
+    let quarantine = path.with_file_name(format!(".{name}.removing-{}", std::process::id()));
+    git(
+        root,
+        &[
+            "worktree",
+            "move",
+            &path.to_string_lossy(),
+            &quarantine.to_string_lossy(),
+        ],
+    )?;
+    let result = (|| -> Result<(), String> {
+        let ignored = git_bytes(
+            &quarantine,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ],
+        )?;
+        if !ignored.is_empty() {
+            return Err(format!(
+                "{} gained ignored file(s) while being removed; refusing — remove them \
+                 yourself or pass force to discard them with the checkout",
+                path.display()
+            ));
+        }
+        git(root, &["worktree", "remove", &quarantine.to_string_lossy()])?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // Hand the checkout back at its original path for inspection.
+        let _ = git(
+            root,
+            &[
+                "worktree",
+                "move",
+                &quarantine.to_string_lossy(),
+                &path.to_string_lossy(),
+            ],
+        );
+    }
+    result
 }
 
 #[cfg(test)]
@@ -656,6 +884,41 @@ mod tests {
     }
 
     #[test]
+    fn ensure_resolves_a_relative_root() {
+        let root = repo("relative-root");
+        // A relative path to the same directory: enough `..`
+        // components to reach the filesystem root from the test's
+        // working directory, then the absolute path without its
+        // leading slash (#167 review, STRM-914).
+        let depth = std::env::current_dir().unwrap().components().count();
+        let mut relative = PathBuf::new();
+        for _ in 0..depth + 1 {
+            relative.push("..");
+        }
+        relative.push(root.strip_prefix("/").unwrap());
+        let wt = ensure(&relative, "bot", ChannelId(24)).unwrap();
+        // The checkout lands at the real location — not nested under
+        // a relative re-resolution — and the returned path is clean.
+        assert!(wt.path.is_absolute(), "path was: {}", wt.path.display());
+        assert!(
+            !wt.path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        );
+        assert!(wt.path.join("README.md").exists());
+        assert_eq!(
+            wt.path,
+            canonical(&root)
+                .unwrap()
+                .join(".chaos/worktrees")
+                .join("bot-24")
+        );
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn channels_get_distinct_worktrees() {
         let root = repo("channels");
         let one = ensure(&root, "bot", ChannelId(1)).unwrap();
@@ -680,6 +943,66 @@ mod tests {
         assert!(again.created);
         assert!(again.path.join("README.md").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_timed_out_git_takes_its_hook_process_group_with_it() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = repo("hook-kill");
+            // A post-checkout hook that records its pid and then
+            // sleeps: git waits for the hook, so `worktree add`
+            // outlives a short deadline and the timeout path must
+            // stop the whole process group, hook included (#167
+            // review, STRM-914).
+            let pid_file = root.join("hook.pid");
+            let hook = root.join(".git/hooks/post-checkout");
+            std::fs::write(
+                &hook,
+                format!("#!/bin/sh\necho $$ > '{}'\nsleep 60\n", pid_file.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook, perms).unwrap();
+
+            let wt = root.join(".chaos/worktrees/hook-1");
+            let err = git_input_timeout(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "chaos/hook-1",
+                    wt.to_str().unwrap(),
+                ],
+                None,
+                Duration::from_millis(1500),
+            )
+            .unwrap_err();
+            assert!(err.contains("timed out"), "error was: {err}");
+
+            // The hook (and its `sleep`) must be gone, not just git.
+            let hook_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .expect("the hook should have run before the deadline")
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if unsafe { libc::kill(hook_pid, 0) } != 0 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "hook process {hook_pid} survived the timeout kill"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -990,6 +1313,229 @@ mod tests {
             std::fs::set_permissions(&file, perms).unwrap();
             remove(&root, &wt.path, false).unwrap();
             assert!(!wt.path.exists());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn non_utf8_filenames_are_checked_byte_exactly() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let root = repo("non-utf8");
+            let run = |args: &[&str]| {
+                let out = git_command(&root).args(args).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            // macOS filesystems reject non-UTF-8 names, so the raw
+            // name lives only in git objects and the index (added
+            // with `--cacheinfo`, which never touches the
+            // filesystem) — the state a Linux-created repository
+            // produces on a Mac. Its lossy UTF-8 form names a real,
+            // unchanged sibling with the same blob: the old lossy
+            // parsing compared the sibling and let the missing
+            // flagged file pass (#167 review, STRM-914).
+            let raw = std::ffi::OsStr::from_bytes(b"bad-\xff-name.txt");
+            let sibling = std::ffi::OsStr::from_bytes(b"bad-\xef\xbf\xbd-name.txt");
+            std::fs::write(root.join(sibling), "payload\n").unwrap();
+            let out = git_command(&root)
+                .arg("add")
+                .arg("--")
+                .arg(sibling)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git add failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            run(&["commit", "-qm", "lossy sibling"]);
+            let sha = git(&root, &["hash-object", "--", sibling.to_str().unwrap()]).unwrap();
+            // Put the raw name into HEAD through the index: commit
+            // reads the index, never the filesystem.
+            let out = git_command(&root)
+                .arg("update-index")
+                .arg("--add")
+                .arg("--cacheinfo")
+                .arg("100644")
+                .arg(sha.trim())
+                .arg(raw)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "cacheinfo failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            run(&["commit", "-qm", "raw name in tree"]);
+            let out = git_command(&root)
+                .arg("update-index")
+                .arg("--assume-unchanged")
+                .arg(raw)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            // The byte-exact check must report the missing flagged
+            // file; a lossy comparison would have matched the
+            // unchanged sibling instead and reported nothing.
+            let hidden = hidden_tracked_edits(&root).unwrap();
+            assert_eq!(hidden.len(), 1, "hidden was: {hidden:?}");
+            assert!(hidden[0].contains('\u{FFFD}'), "hidden was: {hidden:?}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn sparse_cone_ancestor_files_are_protected() {
+        let root = repo("cone-ancestor");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("a/b/inner.txt"), "inner\n").unwrap();
+        std::fs::write(root.join("a/peer.txt"), "peer\n").unwrap();
+        std::fs::write(root.join("other/excluded.txt"), "excluded\n").unwrap();
+        let run = |args: &[&str]| {
+            let out = git_command(&root).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["add", "."]);
+        run(&["commit", "-qm", "cone candidates"]);
+        run(&["sparse-checkout", "set", "a/b"]);
+
+        let wt = ensure(&root, "bot", ChannelId(22)).unwrap();
+        let run_wt = |args: &[&str]| {
+            let out = git_command(&wt.path).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // Cone mode includes files directly under the ancestor
+        // directory `a`, so `a/peer.txt` is present in the checkout.
+        assert!(wt.path.join("a/peer.txt").exists());
+        assert!(!wt.path.join("other/excluded.txt").exists());
+
+        // Deleting a file directly under the ancestor directory is a
+        // hidden deletion, not an intentional sparse absence
+        // (#167 review, STRM-914).
+        std::fs::remove_file(wt.path.join("a/peer.txt")).unwrap();
+        run_wt(&["update-index", "--skip-worktree", "a/peer.txt"]);
+        let err = remove(&root, &wt.path, false).unwrap_err();
+        assert!(err.contains("hidden"), "error was: {err}");
+        assert!(wt.path.exists());
+
+        // Restore it: the genuinely excluded `other/excluded.txt`
+        // stays absent by design and removal proceeds.
+        run_wt(&["update-index", "--no-skip-worktree", "a/peer.txt"]);
+        run_wt(&["checkout", "--", "a/peer.txt"]);
+        remove(&root, &wt.path, false).unwrap();
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flagged_execute_bit_comparison_uses_the_owner_bit() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = repo("owner-exec");
+            let run = |args: &[&str]| {
+                let out = git_command(&root).args(args).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run(&["config", "core.fileMode", "true"]);
+            // Track README.md as executable (index mode 100755).
+            let mut perms = std::fs::metadata(root.join("README.md"))
+                .unwrap()
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(root.join("README.md"), perms).unwrap();
+            run(&["add", "README.md"]);
+            run(&["commit", "-qm", "executable readme"]);
+
+            let wt = ensure(&root, "bot", ChannelId(23)).unwrap();
+            let file = wt.path.join("README.md");
+            let run_wt = |args: &[&str]| {
+                let out = git_command(&wt.path).args(args).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            // 100755 -> 0645: the group/other execute bits are set but
+            // not the owner's. Git reports this change; the hidden
+            // check must too (#167 review, STRM-914).
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_mode(0o645);
+            std::fs::set_permissions(&file, perms).unwrap();
+            run_wt(&["update-index", "--assume-unchanged", "README.md"]);
+            let err = remove(&root, &wt.path, false).unwrap_err();
+            assert!(err.contains("hidden"), "error was: {err}");
+            assert!(wt.path.exists());
+
+            // 0744: the owner execute bit is set, so the file still
+            // counts as executable and the flagged edit is clean.
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_mode(0o744);
+            std::fs::set_permissions(&file, perms).unwrap();
+            remove(&root, &wt.path, false).unwrap();
+            assert!(!wt.path.exists());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn flagged_regular_file_replaced_by_symlink_refuses_removal() {
+        #[cfg(unix)]
+        {
+            let root = repo("type-change");
+            let run = |args: &[&str]| {
+                let out = git_command(&root).args(args).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            // A second file with README.md's content ("hello\n").
+            std::fs::write(root.join("target.txt"), "hello\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-qm", "same content"]);
+
+            let wt = ensure(&root, "bot", ChannelId(25)).unwrap();
+            let run_wt = |args: &[&str]| {
+                let out = git_command(&wt.path).args(args).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            // Replace the tracked regular file with a symlink to a
+            // file with identical contents: `hash-object` would
+            // follow the link and match the original blob, but the
+            // type change is real (#167 review, STRM-914).
+            std::fs::remove_file(wt.path.join("README.md")).unwrap();
+            std::os::unix::fs::symlink("target.txt", wt.path.join("README.md")).unwrap();
+            run_wt(&["update-index", "--assume-unchanged", "README.md"]);
+            let err = remove(&root, &wt.path, false).unwrap_err();
+            assert!(err.contains("hidden"), "error was: {err}");
+            assert!(wt.path.exists());
             let _ = std::fs::remove_dir_all(&root);
         }
     }
