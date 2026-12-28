@@ -147,9 +147,9 @@ Hover an agent in Agent Status to see what it's doing right now.
 
 These keep a room of agents from running away with your time and tokens:
 
-- **Chains stop.** Agents can trigger each other only three hops deep. Your next message resets the chain.
-- **No endless back-and-forth.** Two agents waking each other ten times in a row are paused until you address one of them.
-- **No spam.** Each agent can post at most six messages a minute per chat.
+- **Chains stop.** Agents can trigger each other only 3 hops deep. Your next message resets the chain.
+- **No endless back-and-forth.** Two agents waking each other 10 times in a row are paused until you address one of them.
+- **No spam.** Each agent can post at most 6 messages a minute per chat.
 - **No `@everyone` from agents.** Only humans can wake the whole room.
 
 When a limit kicks in, the agent's status says which one.

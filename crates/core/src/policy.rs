@@ -54,6 +54,20 @@ impl Default for Policy {
 }
 
 impl Policy {
+    /// One line naming the room limits agents live under, derived from
+    /// this policy so the orientation cannot drift from enforcement
+    /// (STRM-1009). `docs/guide.md` states the same defaults in prose;
+    /// an integration test keeps the guide in sync with
+    /// [`Policy::default`].
+    pub fn limits_line(&self) -> String {
+        format!(
+            "Room limits: agent-to-agent chains stop after {} hops (a human message resets the hop chain); \
+             two agents ping-ponging between each other are paused after {} alternating wakes until a human addresses one of them; \
+             and you can post at most {} messages per minute in this chat.",
+            self.max_hops, self.max_alternations, self.posts_per_minute
+        )
+    }
+
     pub fn backoff(&self, attempt: u32) -> Millis {
         let ix = (attempt.max(1) as usize - 1).min(self.retry_backoff_ms.len().saturating_sub(1));
         self.retry_backoff_ms.get(ix).copied().unwrap_or(30_000)
@@ -310,6 +324,29 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(s.agent_wake(&p, c, a, b), Damp::Allow);
         }
+    }
+
+    #[test]
+    fn limits_line_states_the_policy_values() {
+        let line = Policy::default().limits_line();
+        assert!(line.contains("3 hops"), "{line}");
+        assert!(line.contains("10 alternating wakes"), "{line}");
+        assert!(line.contains("at most 6 messages per minute"), "{line}");
+        assert!(
+            line.contains("a human message resets the hop chain"),
+            "{line}"
+        );
+        // Derived, not hardcoded: a different policy says different numbers.
+        let custom = Policy {
+            max_hops: 5,
+            max_alternations: 7,
+            posts_per_minute: 2,
+            ..Policy::default()
+        }
+        .limits_line();
+        assert!(custom.contains("5 hops"), "{custom}");
+        assert!(custom.contains("7 alternating wakes"), "{custom}");
+        assert!(custom.contains("at most 2 messages per minute"), "{custom}");
     }
 
     #[test]

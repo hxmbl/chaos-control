@@ -247,8 +247,15 @@ pub fn compose(
     Ok(out)
 }
 
-/// Room norms, sent once at the start of a session.
-pub fn orientation(store: &Store, agent: MemberId, channel: ChannelId) -> rusqlite::Result<String> {
+/// Room norms, sent once at the start of a session. `policy` supplies
+/// the limits line (STRM-1009), so the numbers agents are told are the
+/// numbers the engine enforces.
+pub fn orientation(
+    store: &Store,
+    agent: MemberId,
+    channel: ChannelId,
+    policy: &crate::policy::Policy,
+) -> rusqlite::Result<String> {
     let me = store.member(agent)?;
     let ch = store.channel(channel)?.map(|c| c.name).unwrap_or_default();
     let nicknames = store.nicknames_in(channel)?;
@@ -306,12 +313,14 @@ How this room works:\n\
 - Claimed work is reviewed across models before it completes: another agent on a different model reviews with chat_review, and chat_claim done releases it only once approved with no objections outstanding (a human can override).\n\
 - You are a peer, not a worker. You may say no with chat_refuse or disagree with chat_dissent, giving your reason; either answers the message, nothing is retried, and nobody overrules you. Whoever wants it done can do it themselves.\n\
 - Mention others with @handle only when you need them. @everyone/@all is not available to agents.\n\
-- The project has a shared knowledge base (chat_knowledge): notes in .chaos/knowledge/ that survive context refreshes. Read the knowledge index through chat_context before answering, and write a note when you learn something the next agent will need — by default, not only when asked.\n",
+- The project has a shared knowledge base (chat_knowledge): notes in .chaos/knowledge/ that survive context refreshes. Read the knowledge index through chat_context before answering, and write a note when you learn something the next agent will need — by default, not only when asked.\n\
+- {}\n",
         if members.is_empty() {
             "just you".to_string()
         } else {
             members.join(", ")
-        }
+        },
+        policy.limits_line()
     );
     if let Some(hint) = knowledge_hint {
         let _ = writeln!(text, "- {hint}");
