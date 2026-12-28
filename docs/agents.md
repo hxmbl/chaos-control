@@ -317,8 +317,10 @@ message for now; a Linear source is a later step.
 - **Worktrees (STRM-692).** `chat_worktree` (no `message_id`; `remove:
   true` removes) gets or creates the caller's git worktree for the
   project: `.chaos/worktrees/<handle>` in the project folder on branch
-  `chaos/<handle>`, clean from HEAD — `.chaos/` is git-excluded in the
-  main checkout, so it never shows as untracked noise there. One per
+  `chaos/<handle>` — a newly created branch starts clean from HEAD,
+  while a recreated one checks out the branch's retained tip, which can
+  be behind the project HEAD. `.chaos/` is git-excluded in the main
+  checkout, so it never shows as untracked noise there. One per
   agent x channel, recorded in `agent_worktrees`; repeat calls return
   the same one. Each tool call asks for user approval through the
   approval broker (STRM-923). Removal refuses while dirty (committed
