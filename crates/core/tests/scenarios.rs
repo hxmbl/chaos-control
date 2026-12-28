@@ -108,6 +108,10 @@ async fn single_mention_gets_exactly_one_reply() {
         )),
         "orientation names the rate limit: {prompt}"
     );
+    assert!(
+        prompt.contains("rate_limited with a retry time"),
+        "orientation says what happens past the rate limit: {prompt}"
+    );
     assert!(prompt.contains(&format!("You owe a reply to id:{}", ping.id)));
 }
 

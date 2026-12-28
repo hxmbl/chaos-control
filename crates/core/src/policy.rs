@@ -63,7 +63,7 @@ impl Policy {
         format!(
             "Room limits: agent-to-agent chains stop after {} hops (a human message resets the hop chain); \
              two agents ping-ponging between each other are paused after {} alternating wakes until a human addresses one of them; \
-             and you can post at most {} messages per minute in this chat.",
+             and you can post at most {} messages per minute in this chat — past that, chat_send answers rate_limited with a retry time.",
             self.max_hops, self.max_alternations, self.posts_per_minute
         )
     }
@@ -332,6 +332,7 @@ mod tests {
         assert!(line.contains("3 hops"), "{line}");
         assert!(line.contains("10 alternating wakes"), "{line}");
         assert!(line.contains("at most 6 messages per minute"), "{line}");
+        assert!(line.contains("rate_limited with a retry time"), "{line}");
         assert!(
             line.contains("a human message resets the hop chain"),
             "{line}"
