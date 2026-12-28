@@ -3360,7 +3360,7 @@ impl Engine {
         let answers = self.ping_answers(agent, channel);
         let prompt = notify::compose(&self.store, agent, channel, pending.id, window_to, &answers)
             .map_err(|e| PostError::Store(e.to_string()))?;
-        let orientation = notify::orientation(&self.store, agent, channel)
+        let orientation = notify::orientation(&self.store, agent, channel, &self.policy)
             .map_err(|e| PostError::Store(e.to_string()))?;
         let has_direct = triggers.iter().any(|t| t.reason.is_direct());
         let rt = self.rt.entry((agent, channel)).or_default();
@@ -3457,7 +3457,7 @@ impl Engine {
             window_to,
             &answers,
         );
-        let orientation = notify::orientation(&self.store, d.agent, d.channel);
+        let orientation = notify::orientation(&self.store, d.agent, d.channel, &self.policy);
         match (prompt, orientation) {
             (Ok(prompt), Ok(orientation)) => DispatchRefresh::Dispatch(Dispatch {
                 prompt: Arc::from(prompt),

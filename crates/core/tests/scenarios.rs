@@ -80,7 +80,69 @@ async fn single_mention_gets_exactly_one_reply() {
         prompt.contains("by default, not only when asked"),
         "room norms make writing notes the default"
     );
+    // STRM-1009: the orientation names the room limits up front, with
+    // the enforced values (derived from Policy, not transcribed).
+    let policy = chaos_core::policy::Policy::default();
+    assert!(
+        prompt.contains(&format!(
+            "Room limits: agent-to-agent chains stop after {} hops",
+            policy.max_hops
+        )),
+        "orientation names the hop limit: {prompt}"
+    );
+    assert!(
+        prompt.contains("a human message resets the hop chain"),
+        "orientation says a human message resets the hop chain: {prompt}"
+    );
+    assert!(
+        prompt.contains(&format!(
+            "after {} alternating wakes",
+            policy.max_alternations
+        )),
+        "orientation names the ping-pong damper limit: {prompt}"
+    );
+    assert!(
+        prompt.contains(&format!(
+            "at most {} messages per minute",
+            policy.posts_per_minute
+        )),
+        "orientation names the rate limit: {prompt}"
+    );
+    assert!(
+        prompt.contains("rate_limited with a retry time"),
+        "orientation says what happens past the rate limit: {prompt}"
+    );
     assert!(prompt.contains(&format!("You owe a reply to id:{}", ping.id)));
+}
+
+/// STRM-1009: `docs/guide.md` states the built-in limits in prose.
+/// Its numbers must stay in sync with `Policy::default()` — the values
+/// agents are held to — so a policy change that forgets the guide
+/// fails here instead of drifting.
+#[test]
+fn guide_limits_match_default_policy() {
+    let guide = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/guide.md"),
+    )
+    .expect("docs/guide.md readable from the workspace");
+    let policy = chaos_core::policy::Policy::default();
+    for needle in [
+        format!("only {} hops deep", policy.max_hops),
+        format!("{} times in a row", policy.max_alternations),
+        format!(
+            "at most {} messages a minute per chat",
+            policy.posts_per_minute
+        ),
+    ] {
+        assert!(
+            guide.contains(&needle),
+            "guide.md must keep `{needle}` in sync with Policy::default() ({policy:?})"
+        );
+    }
+    assert!(
+        guide.contains("resets the chain"),
+        "guide.md must say a human message resets the hop chain"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
