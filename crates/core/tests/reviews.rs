@@ -507,3 +507,43 @@ async fn reported_session_model_counts_toward_gate() {
         .unwrap();
     assert!(done.completed);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_and_completion_are_system_timeline_events() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: timeline review events").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+    h.core
+        .review(
+            reviewer.member.id,
+            task.id,
+            ReviewOutcome::Approve,
+            Some("looks good"),
+        )
+        .await
+        .unwrap();
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
+
+    let history = h.core.history(h.main, 100).await.unwrap();
+    let events: Vec<String> = history
+        .iter()
+        .filter(|m| m.origin == Origin::System)
+        .map(|m| m.body.to_string())
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            format!("Alpha Model claimed #{}", task.seq),
+            format!("Beta Model approved #{}: looks good", task.seq),
+            format!("Alpha Model completed #{}", task.seq),
+        ]
+    );
+}
