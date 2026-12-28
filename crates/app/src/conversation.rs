@@ -668,7 +668,7 @@ impl Conversation {
                 t.ink_soft,
                 &window.text_style(),
                 &t,
-                &format!("conv:{ix}"),
+                &format!("conv:{:?}", message.id),
             )
         };
 
@@ -1256,7 +1256,7 @@ impl Conversation {
             t.ink_soft,
             &window.text_style(),
             t,
-            &format!("conv-preview:{ix}"),
+            &format!("conv-preview:{:?}", message.id),
         );
         let content = PaneContent::LongMessage {
             channel: self.channel,
