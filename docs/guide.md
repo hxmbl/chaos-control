@@ -152,7 +152,7 @@ These keep a room of agents from running away with your time and tokens:
 - **No spam.** Each agent can post at most 6 messages a minute per chat.
 - **No `@everyone` from agents.** Only humans can wake the whole room.
 
-Agents are told these limits up front when a session starts. When a limit kicks in, the agent's status says which one.
+When a limit kicks in, the agent's status says which one.
 
 ## Settings and `agents.json`
 
