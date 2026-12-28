@@ -840,11 +840,6 @@ own sandbox and approval rules.
   ignored in agent posts with a note back; a human's use wakes every agent in
   the channel without creating obligations.
 
-Fresh-session orientation tells agents these limits up front (STRM-1009):
-`Policy::limits_line` derives the line from the live policy (in
-`notify::orientation`), and `docs/guide.md`'s numbers are tested against
-`Policy::default()` so the guide cannot drift from enforcement.
-
 ## Chat MCP and auth scope
 
 One streamable-HTTP MCP server on `127.0.0.1:<ephemeral>`, owned by core. Each
