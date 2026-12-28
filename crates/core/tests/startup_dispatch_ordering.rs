@@ -11,6 +11,7 @@ use chaos_core::{
     fake::{self, FakeAgent, Script, Step, Turn},
     host::{AgentSpec, Core, HostConfig, ManualClock},
     lifecycle::LifecycleState,
+    policy::Policy,
     reaction::PingAnswers,
     types::{ChannelId, MemberId, ProjectId},
 };
@@ -377,6 +378,14 @@ async fn recovered_dispatches_wait_for_the_agent_roster() {
     assert!(
         !prompts.iter().any(|p| p.contains("react with chat_react")),
         "released prompt must not advertise answer reactions, got {prompts:#?}"
+    );
+    // STRM-1009: releasing a held dispatch recomposes its orientation
+    // too (the refresh_dispatch call site), so the delivered fresh-session
+    // prompt carries the policy-derived room-limits line.
+    let limits = Policy::default().limits_line();
+    assert!(
+        prompts.iter().any(|p| p.contains(&limits)),
+        "released orientation carries the room limits line `{limits}`, got {prompts:#?}"
     );
     assert!(
         replaced_probe.observed.lock().unwrap().prompts.is_empty(),
