@@ -1,5 +1,5 @@
 > [!WARNING]
-> Very early pre-release. There are no downloads yet, some features are missing, and things will change. Continue at your own risk.
+> Very early pre-release. Prebuilt builds for macOS and Linux are attached to [releases](https://github.com/hxmbl/chaos-control/releases) when one is published; some features are missing, and things will change. Continue at your own risk.
 
 # Chaos Control
 
@@ -29,7 +29,31 @@ Agents use your own installs and sign-ins; Chaos Control never sees your API key
 
 ## Quick start
 
-There are no prebuilt downloads yet, so you build it. You need stable Rust. On macOS, Xcode is enough (it provides the Metal shader compiler). On Linux, install GPUI's system libraries (see [Develop](#develop)).
+### Install a prebuilt build
+
+Prebuilt builds for macOS (Apple Silicon + Intel) and Linux x86_64 are attached to [releases](https://github.com/hxmbl/chaos-control/releases), with a `SHA256SUMS.txt` to verify the download.
+
+- **macOS:** open the `.dmg` and drag **Chaos Control.app** to Applications. It is not signed or notarized, so the first time right-click **Chaos Control** → **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Chaos Control.app"`). For the `chaos-control` command below, also unpack the macOS CLI `.tar.gz` and put `chaos-control` on your `PATH` (for example `~/.local/bin`); if macOS blocks the unpacked binary, clear its quarantine bit with `xattr -d com.apple.quarantine <path-to-chaos-control>`.
+- **Linux x86_64:** unpack `chaos-control-<version>-linux-x86_64.tar.gz`, put `chaos-control` on your `PATH`, and install GPUI's runtime libraries (see [Develop](#develop)).
+
+Then, in the repo you want to work on, run the bootstrap command:
+
+```sh
+cd ~/code/my-app
+chaos-control init      # checks prerequisites, then opens Chaos Control on this folder
+```
+
+`chaos-control init` verifies the folder is a git repository, finds your installed coding-agent harnesses, reads the `agents.json` roster, checks `.chaos/` Git-exclude rules and prints them if they are missing (it never edits your Git config), then opens the app on that folder as the project. `chaos-control init --check` prints the same report without launching the app and exits non-zero when a prerequisite is missing; `chaos-control init /path/to/repo` targets another folder.
+
+You need at least one coding agent installed and signed in (Claude Code, Codex, OpenCode, Mistral Vibe, Copilot CLI, Cursor, Gemini CLI, Devin or fx). Agents use your own installs and sign-ins; Chaos Control never sees your API keys. In the app, add a model in **Agent Status → Add a model** if you haven't yet, then say hello in `#main` and `@mention` it — the first mention wakes it.
+
+Starting `chaos-control` without `init` opens a folder picker instead (prefilled with your last project) and asks which folder to open.
+
+The [user guide](docs/guide.md) walks through day-to-day use: adding agents, picking up and reviewing work, approvals, stopping an agent, and troubleshooting.
+
+### Build from source
+
+You need stable Rust. On macOS, Xcode is enough (it provides the Metal shader compiler). On Linux, install GPUI's system libraries (see [Develop](#develop)).
 
 ```sh
 git clone https://github.com/hxmbl/chaos-control.git
@@ -37,16 +61,7 @@ cd chaos-control
 cargo install --path crates/app      # installs the `chaos-control` command
 ```
 
-Then start it **from the project you want the agents to work on**. The launch folder becomes the project and `#main` is its channel:
-
-```sh
-cd ~/code/my-app
-chaos-control
-```
-
-Add models in **Agent Status → Add a model**. The roster is stored in `agents.json` (format and write-back rules: "Running it" in [docs/agents.md](docs/agents.md)). With no `agents.json` and no harness installed, the app runs on sample data.
-
-The [user guide](docs/guide.md) walks through day-to-day use: adding agents, picking up and reviewing work, approvals, stopping an agent, and troubleshooting.
+Then run `chaos-control init` in your repo. The roster is stored in `agents.json` (format and write-back rules: "Running it" in [docs/agents.md](docs/agents.md)). With no `agents.json` and no harness installed, the app runs on sample data.
 
 ## Develop
 

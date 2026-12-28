@@ -22,7 +22,16 @@ Chaos Control is a group chat where you and your coding agents work on a project
 
 ## Install
 
-There are no prebuilt downloads yet. You need stable Rust ([rustup.rs](https://rustup.rs)).
+### Prebuilt build
+
+Prebuilt builds are attached to [releases](https://github.com/hxmbl/chaos-control/releases). Verify the download with the release's `SHA256SUMS.txt` first.
+
+- **macOS:** open the `.dmg` and drag **Chaos Control.app** to Applications. It is not signed or notarized, so the first time right-click **Chaos Control** → **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Chaos Control.app"`). For the terminal command below, also unpack the macOS CLI `.tar.gz` and put `chaos-control` on your `PATH`; if macOS blocks the unpacked binary, run `xattr -d com.apple.quarantine <path-to-chaos-control>`.
+- **Linux x86_64:** unpack `chaos-control-<version>-linux-x86_64.tar.gz`, put `chaos-control` on your `PATH`, and install GPUI's runtime libraries; the list is in the [README](../README.md#develop).
+
+### Build from source
+
+You need stable Rust ([rustup.rs](https://rustup.rs)).
 
 - **macOS:** install Xcode (it provides the Metal shader compiler).
 - **Linux:** install GPUI's system libraries; the list is in the [README](../README.md#develop).
@@ -39,16 +48,20 @@ You also need at least one coding agent installed and signed in, such as Claude 
 
 ## Open a project
 
-**The folder you launch Chaos Control from is the project.** Open a terminal in your repo and run it:
+**A project is a folder** — normally a git repo. From the repo, run the bootstrap command:
 
 ```sh
 cd ~/code/my-app
-chaos-control
+chaos-control init
 ```
+
+`init` verifies the folder is a git repository, finds installed harnesses, reads your `agents.json` roster, checks `.chaos/` Git-exclude rules and prints the next steps, then opens Chaos Control on that folder as the project. `chaos-control init --check` prints the same report without launching (exit code 1 when a prerequisite is missing); `chaos-control init /path/to/repo` targets another folder.
+
+Starting `chaos-control` without `init` opens a folder picker instead (prefilled with your last project) so you confirm the folder before a project opens.
 
 The first time, Chaos Control writes a small `.chaos/project.toml` there. It holds only an ID and a display name, so the project's history follows the folder. Every project has a `#main` chat to start in. Start more chats with **New chat** in the left sidebar.
 
-Chaos Control will suggest a couple of lines for `.git/info/exclude` (or your `.gitignore`) so its local files stay out of `git status`. It never edits those files itself; copy the lines in if you want them.
+Chaos Control will suggest a couple of lines for `.git/info/exclude` (or your `.gitignore`) so its local files stay out of `git status`; `chaos-control init` prints the same rules. It never edits those files itself; copy the lines in if you want them.
 
 ## Add agents
 
@@ -207,7 +220,7 @@ The full list is in [ARCHITECTURE.md](../ARCHITECTURE.md#shortcuts).
 
 ## Troubleshooting
 
-**I only see sample data.** Chaos Control didn't find any agents and has no `agents.json`. Install and sign in to an agent, then restart from your project folder.
+**I only see sample data.** Chaos Control didn't find any agents and has no `agents.json`. Run `chaos-control init --check` in your repo to see what's missing: install and sign in to an agent, then add a model in the app (or edit the roster in `agents.json`).
 
 **An agent is red.** Hover it for the reason. Usually it's signed out or out of credit: sign in to that agent in a terminal, then `@mention` it to retry.
 
@@ -217,7 +230,7 @@ The full list is in [ARCHITECTURE.md](../ARCHITECTURE.md#shortcuts).
 
 **Agents are talking in circles.** Use **Stop and check chat**, or post a message: your message resets the chain limit.
 
-**The wrong project opened.** The project is the folder you launched from. Quit, `cd` to the right repo and launch again. If a copied `.chaos/project.toml` makes two folders look like the same project, Chaos Control asks you what to do instead of guessing.
+**The wrong project opened.** The project is the folder you open, not the directory the app was launched from: quit and run `chaos-control init /path/to/repo`, or pick the right folder in the app's folder picker, or **New chat** in the sidebar. If a copied `.chaos/project.toml` makes two folders look like the same project, Chaos Control asks you what to do instead of guessing.
 
 **What happened in a run?** Open the default log or select a file with `--log-file path.log`. `message routed` reports which agents were skipped and why. `turn dispatched` gives the wake reasons, and `turn started` means the agent accepted delivery. Search for the same `turn=<id>` to see tool categories, approvals and the outcome. Retried delivery keeps the turn ID and increments `attempt`. These lines do not include chat text, prompts, tool arguments or raw provider errors. Use `--verbose` if you need more diagnostic events.
 

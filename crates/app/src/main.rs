@@ -10,6 +10,7 @@ mod debug;
 mod directory_picker;
 #[cfg(target_os = "macos")]
 mod dock;
+mod init;
 mod instance;
 mod lifecycle_controls;
 mod lifecycle_runtime;
@@ -45,9 +46,10 @@ actions!(
 );
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
     // `chaos-control mcp-bridge`: the stdio MCP server agents start when they
     // can't take our chat tools over HTTP. URL and token arrive in the env.
-    if std::env::args().nth(1).as_deref() == Some("mcp-bridge") {
+    if args.get(1).map(String::as_str) == Some("mcp-bridge") {
         if let Err(err) = chaos_core::mcp::bridge_main() {
             chaos_log::log(
                 chaos_log::Level::Error,
@@ -57,6 +59,44 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    // `chaos-control init [--check] [folder]` (STRM-1006): first-run check,
+    // then open the app on that folder. `--check` reports and exits without
+    // launching (non-zero when a prerequisite is missing).
+    let mut launch_folder: Option<std::path::PathBuf> = None;
+    if args.get(1).map(String::as_str) == Some("init") {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        match init::parse_args(&args[2..], &cwd) {
+            Ok(init::Parsed::Help) => {
+                println!("{}", init::USAGE);
+                return;
+            }
+            Err(error) => {
+                eprintln!("chaos-control init: {error}\n\n{}", init::USAGE);
+                std::process::exit(2);
+            }
+            Ok(init::Parsed::Run(options)) => {
+                let report = init::run(&options.folder);
+                print!("{}", init::render(&report));
+                if options.check {
+                    if report.ready() {
+                        println!(
+                            "\nReady. Run `chaos-control init` without --check to open this \
+                             folder in Chaos Control."
+                        );
+                        return;
+                    }
+                    eprintln!("\nNot ready yet - fix the failures above.");
+                    std::process::exit(1);
+                }
+                if !report.ready() {
+                    eprintln!("\nNot ready yet - fix the failures above.");
+                    std::process::exit(1);
+                }
+                println!("\nOpening Chaos Control on this project...");
+                launch_folder = Some(options.folder);
+            }
+        }
     }
     // Acquire instance lock early to avoid polluting session state with a duplicate launch.
     // STRM-948: a second launch attaches to the running host instead of exiting silently.
@@ -92,7 +132,6 @@ fn main() {
             None
         }
     };
-    let args: Vec<String> = std::env::args().collect();
     let no_color = args.iter().any(|a| a == "--no-color");
     let verbose = args.iter().any(|a| a == "--verbose" || a == "-v");
     let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
@@ -123,7 +162,7 @@ fn main() {
     let _control = control;
     // The agent runtime, when a harness is installed or an agents.json
     // exists (see agents.rs).
-    let core = agents::start();
+    let core = agents::start(launch_folder);
 
     // STRM-996: env-gated smoke mode for the packaged-app startup smoke
     // test; off unless CHAOS_CONTROL_SMOKE=1.

@@ -101,7 +101,7 @@ use crate::{
     recents,
 };
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 pub struct AgentsConfig {
     #[serde(default)]
     pub human: HumanConfig,
@@ -115,7 +115,7 @@ pub struct AgentsConfig {
     pub agents: Vec<AgentConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct HumanConfig {
     pub handle: String,
     pub name: String,
@@ -131,7 +131,7 @@ impl Default for HumanConfig {
 }
 
 /// Overrides for one preset harness.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 pub struct HarnessOverride {
     pub command: Option<PathBuf>,
     pub args: Option<Vec<String>>,
@@ -582,6 +582,10 @@ pub fn parse_brand(name: Option<&str>) -> Brand {
 /// runs on sample data alone). The one failure returned is data from a newer
 /// build: the app shows that instead of sample data.
 ///
+/// `folder` is `Some` only when the user already confirmed a project folder
+/// on the command line (`chaos-control init`): it opens straight away. A
+/// standalone launch passes `None` and the folder picker asks (STRM-947/949).
+///
 /// Reconciles the recents `unavailable` flags with on-disk reality at
 /// launch (STRM-949, #191 review): a folder whose recorded path is missing
 /// gets flagged so it is not auto-restored, and a flag left over from a
@@ -609,7 +613,7 @@ pub(crate) fn refresh_unavailable_flags(rec: &mut recents::RecentsFile, data_dir
     }
 }
 
-pub fn start() -> Result<Option<CoreLink>, StartError> {
+pub fn start(folder: Option<PathBuf>) -> Result<Option<CoreLink>, StartError> {
     let start_time = std::time::Instant::now();
     let data = data_dir();
     let mut rec = recents::load(&data);
@@ -684,13 +688,23 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
     // launch never auto-restores either — the directory picker opens at
     // startup (prefilled with the last used folder) and the user confirms
     // the folder before any project, and its agents, start. Core starts
-    // with no project open either way.
-    crate::debug::log(
-        crate::debug::Level::Info,
-        "runtime",
-        "starting with no project open; the launch picker asks for a folder",
-    );
-    match start_with_in(config, found, path, data, None) {
+    // with no project open either way. Exception (STRM-1006): `chaos-control
+    // init` already confirmed the folder on the command line — `folder` is
+    // that folder, and it opens directly.
+    if folder.is_some() {
+        crate::debug::log(
+            crate::debug::Level::Info,
+            "runtime",
+            "starting with the folder given by `chaos-control init`",
+        );
+    } else {
+        crate::debug::log(
+            crate::debug::Level::Info,
+            "runtime",
+            "starting with no project open; the launch picker asks for a folder",
+        );
+    }
+    match start_with_in(config, found, path, data, folder) {
         Ok(link) => {
             let elapsed = start_time.elapsed();
             crate::debug::log(
@@ -718,7 +732,7 @@ pub fn start() -> Result<Option<CoreLink>, StartError> {
 
 /// A roster entry's display name: its own, else the model id, else
 /// "<harness> default".
-fn entry_name(m: &MemberConfig) -> String {
+pub(crate) fn entry_name(m: &MemberConfig) -> String {
     m.name.clone().unwrap_or_else(|| match &m.model {
         Some(id) => id.clone(),
         None => format!(
