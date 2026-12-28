@@ -1618,7 +1618,7 @@ thread_local! {
     /// The last inline paragraph's `TextLayout`, shared with the rendered
     /// `StyledText` so tests can inspect the shaped line widths (STRM-1025).
     static LAST_INLINE_TEXT_LAYOUT: std::cell::RefCell<Option<gpui::TextLayout>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
