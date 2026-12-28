@@ -18,7 +18,8 @@ immediate-mode elements) instead of a webview.
 - `app`: the binary. One view per region: `Titlebar`, `Sidebar`,
   `RightSidebar`, `Conversation`, `Composer`, laid out by the
   root `Workspace` view, plus `PaneHost` (what the pane shows), the
-  `AppSettings` global and `project` (which project the launch folder is).
+  `AppSettings` global and `project` (which folder a project is; the startup
+  picker or `chaos-control init` confirms it).
   Message bodies render as markdown (`markdown.rs`), with known
   `@mentions` highlighted (`mention_highlight.rs`); `profile.rs` is the
   local user profile, `project_context.rs` defines the active-project
@@ -53,8 +54,9 @@ both through `CoreEvent::Agent`; presence is never part of the chat log.
 
 When an `agents.json` exists **or** any known harness is installed
 (auto-detection, `chaos_core::harness`), `main.rs` starts `chaos-core`
-in-process on its own two-thread tokio runtime (`agents::start`), works out
-the launch folder's project (see Storage model below) and hands the link to
+in-process on its own two-thread tokio runtime (`agents::start`), opens the
+folder confirmed at launch (`chaos-control init`) or waits for the startup
+folder picker (see Storage model below) and hands the link to
 `ChatStore::attach_core`. No hand-written `agents.json` is needed. From then on the sidebar shows that project's
 channels from core and #main is the project's own `main` channel:
 

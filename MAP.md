@@ -46,6 +46,7 @@ Rendering model and perf context: [ARCHITECTURE.md#state](ARCHITECTURE.md#state)
 | --- | --- | --- |
 | App-side store and core event folding | `crates/app/src/store.rs` | `ChatStore`, `StoreEvent`, `Attached`, `pending_approval`, `apply_core_event` |
 | Core attach / launch / harness detection | `crates/app/src/agents.rs` | `start`, `CoreLink`, `OpenProject`, `LinkedAgent`, `data_dir`, `agents_file` |
+| First-run check and launch (`chaos-control init`) | `crates/app/src/init.rs` | `parse_args`, `run`, `evaluate`, `render`, `Report` |
 | `agents.json` edits | `crates/app/src/agents_file.rs` | `Entry`, `set_members`, `add_member`, `remove_member` |
 | Project identity and `.chaos/project.toml` | `crates/app/src/project.rs`, `crates/app/src/project_context.rs` | `decide`, `Confirm`, `ProjectContext`, `ProjectLifecycle` |
 | Recents and profile persistence | `crates/app/src/{recents,profile}.rs` | `RecentsFile`, `Profile` |

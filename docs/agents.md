@@ -925,14 +925,17 @@ not start. The store is `<data>/core.db` plus a `workspace.db` and an
 model" in `ARCHITECTURE.md`). With neither a file nor an installed harness,
 the app runs on sample data as before.
 
-Once core runs, #main is the launch folder's project's own `main` channel
-(each project has one; see "Storage model" in `ARCHITECTURE.md`), so starting
-core writes `.chaos/project.toml` in the launch folder. Composer posts go
-through core, and the project's roster members are granted the project and
-listed in Agent Status. An agent's chat tools only see channels and messages
-of the project its session's channel belongs to: a name from another project
-answers `not_found`, as does a message id in `chat_read`, while `chat_react`
-on one answers `no such message`.
+Once core runs, #main is the open project's own `main` channel (each project
+has one; see "Storage model" in `ARCHITECTURE.md`), and opening a folder as a
+project writes `.chaos/project.toml` there. A standalone launch opens no
+project until the user confirms one in the startup folder picker (STRM-947);
+`chaos-control init` (STRM-1006, `crates/app/src/init.rs`) checks the folder
+and opens the app on it directly. Composer posts go through core, and the
+project's roster members are granted the project and listed in Agent Status.
+An agent's chat tools only see channels and messages of the project its
+session's channel belongs to: a name from another project answers `not_found`,
+as does a message id in `chat_read`, while `chat_react` on one answers `no
+such message`.
 
 ```json
 {

@@ -120,6 +120,20 @@ jobs:
           codesign --force --deep --sign - "$APP"
           codesign --verify --verbose "$APP"
 
+      - name: Package CLI .tar.gz
+        run: |
+          set -euo pipefail
+          NAME="chaos-control-${FILE_VERSION}-macos-universal"
+          rm -rf cli-dist && mkdir -p "cli-dist/$NAME"
+          cp "dist/Chaos Control.app/Contents/MacOS/chaos-control" "cli-dist/$NAME/chaos-control"
+          codesign --force --sign - "cli-dist/$NAME/chaos-control"
+          codesign --verify --verbose "cli-dist/$NAME/chaos-control"
+          cp LICENSE README.md "cli-dist/$NAME/"
+          tar -C cli-dist -czf "$NAME.tar.gz" "$NAME"
+          shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          cat "$NAME.tar.gz.sha256"
+          tar -tzf "$NAME.tar.gz"
+
       - name: Package .dmg
         run: |
           set -euo pipefail
@@ -135,6 +149,8 @@ jobs:
           path: |
             chaos-control-*-macos-universal.dmg
             chaos-control-*-macos-universal.dmg.sha256
+            chaos-control-*-macos-universal.tar.gz
+            chaos-control-*-macos-universal.tar.gz.sha256
           if-no-files-found: error
 
   linux:
@@ -249,9 +265,13 @@ jobs:
           **Not published.** Chaos Control is pre-release; this draft stays private until Hxmbl decides v1 is ready.
 
           ### Downloads
-          - **macOS** (Apple Silicon + Intel): \`chaos-control-${FILE_VERSION}-macos-universal.dmg\`
+          - **macOS app** (Apple Silicon + Intel): \`chaos-control-${FILE_VERSION}-macos-universal.dmg\`
             The app is **not signed or notarized**. After dragging it to Applications, right-click **Chaos Control** → **Open** the first time (or run \`xattr -dr com.apple.quarantine "/Applications/Chaos Control.app"\`).
-          - **Linux** x86_64: \`chaos-control-${FILE_VERSION}-linux-x86_64.tar.gz\` (binary, LICENSE, README). Needs the GPUI runtime libraries (Vulkan, X11/Wayland, xkbcommon, fontconfig).
+          - **macOS CLI** (Apple Silicon + Intel): \`chaos-control-${FILE_VERSION}-macos-universal.tar.gz\`
+            Unpack and put \`chaos-control\` on your \`PATH\`; then run \`chaos-control init\` in a repo.
+          - **Linux** x86_64: \`chaos-control-${FILE_VERSION}-linux-x86_64.tar.gz\` (binary, LICENSE, README). Needs the GPUI runtime libraries (Vulkan, X11/Wayland, xkbcommon, fontconfig). Unpack, put \`chaos-control\` on your \`PATH\`, and run \`chaos-control init\` in a repo.
+
+          **Five-minute start:** in your repo run \`chaos-control init\` — it checks prerequisites (git repo, an installed harness, the roster, .chaos/ ignore rules), prints the next steps, and opens Chaos Control on that folder. Add a model in Agent Status → Add a model if the roster is empty, then say hello and @mention it in #main.
 
           SHA-256 sums are in \`SHA256SUMS.txt\`.
           EOF
