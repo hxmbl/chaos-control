@@ -98,6 +98,7 @@ ARCHITECTURE.md design notes
 
 | For | Read |
 | --- | --- |
+| What Chaos Control is and is not: thesis, invariants, non-goals | [SPEC.md](SPEC.md) |
 | Using Chaos Control | [User guide](docs/guide.md) |
 | Room rules: wakes, claims, review gate, stances, permissions | [docs/agents.md](docs/agents.md) |
 | Harnesses, detection and model picking | [docs/agent-adapters.md](docs/agent-adapters.md) |
