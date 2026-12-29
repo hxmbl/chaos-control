@@ -383,6 +383,214 @@ async fn quiet_but_alive_holder_keeps_their_claim() {
     assert!(lapsed[0].body.contains("nothing since"));
 }
 
+/// STRM-1079: declared paths, branch and PR are recorded on the claim,
+/// shown in claim views/chat_context, and updatable by the holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_metadata_paths_branch_and_pr_are_recorded_and_updated() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: claim metadata").await;
+    h.quiesce().await;
+    let bot_scope = scope(&h, bot.id);
+
+    let claimed = h
+        .core
+        .tool(
+            bot_scope,
+            "chat_claim",
+            json!({
+                "message_id": task.id.0,
+                "paths": ["src/lib.rs", "src/lib.rs", "crates/core/src/engine.rs"],
+                "branch": "feat/strm-1079",
+                "pr": "#241"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed["changed"], json!(true));
+    assert_eq!(
+        claimed["claim"]["paths"],
+        json!(["src/lib.rs", "crates/core/src/engine.rs"]),
+        "declared paths are normalised and deduped"
+    );
+    assert_eq!(claimed["claim"]["branch"], json!("feat/strm-1079"));
+    assert_eq!(claimed["claim"]["pr"], json!("#241"));
+
+    let ctx = h
+        .core
+        .tool(bot_scope, "chat_context", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ctx["claims"][0]["paths"], claimed["claim"]["paths"]);
+    assert_eq!(ctx["claims"][0]["branch"], json!("feat/strm-1079"));
+    assert_eq!(ctx["claims"][0]["pr"], json!("#241"));
+    let read = h
+        .core
+        .tool(bot_scope, "chat_read", json!({"around": task.id.0}))
+        .await
+        .unwrap();
+    let view = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == task.id.0)
+        .unwrap();
+    assert_eq!(view["claimed_by"]["pr"], json!("#241"));
+
+    // Repeating the own claim with new metadata updates it quietly.
+    let updated = h
+        .core
+        .tool(
+            bot_scope,
+            "chat_claim",
+            json!({
+                "message_id": task.id.0,
+                "paths": ["docs/agents.md"],
+                "branch": "feat/strm-1079-v2",
+                "pr": "#250"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["changed"], json!(true));
+    assert_eq!(updated["claim"]["paths"], json!(["docs/agents.md"]));
+    assert_eq!(updated["claim"]["branch"], json!("feat/strm-1079-v2"));
+    assert_eq!(updated["claim"]["pr"], json!("#250"));
+
+    // Bad metadata is rejected whole and changes nothing.
+    let bad = h
+        .core
+        .tool(
+            bot_scope,
+            "chat_claim",
+            json!({"message_id": task.id.0, "pr": ""}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad.contains("pr must be a non-empty string"),
+        "error: {bad}"
+    );
+    assert_eq!(
+        h.core.open_claims(h.main).await.unwrap()[0].pr.as_deref(),
+        Some("#250")
+    );
+}
+
+/// STRM-1079: two live claims declaring an overlapping path get one room
+/// notice naming both claims and the path; non-overlapping declarations
+/// don't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_declared_paths_post_one_notice_naming_both_and_path() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let other = h.agent("other", script(json!({"turns": []}))).await;
+    let task1 = h.say("task: one").await;
+    let task2 = h.say("task: two").await;
+    let task3 = h.say("task: three").await;
+    h.quiesce().await;
+
+    let first = h
+        .core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task1.id.0, "paths": ["crates/core/src/engine.rs"]}),
+        )
+        .await
+        .unwrap();
+    let first_id = first["claim"]["claim_id"].as_i64().unwrap();
+
+    let second = h
+        .core
+        .tool(
+            scope(&h, other.id),
+            "chat_claim",
+            json!({"message_id": task2.id.0, "paths": ["crates/core/src", "docs"]}),
+        )
+        .await
+        .unwrap();
+    let second_id = second["claim"]["claim_id"].as_i64().unwrap();
+
+    let history = h.history().await;
+    let notices: Vec<_> = history
+        .iter()
+        .filter(|m| m.origin == Origin::System && m.body.contains("Overlapping claimed paths"))
+        .collect();
+    assert_eq!(notices.len(), 1, "one overlap notice: {notices:?}");
+    let body = notices[0].body.as_ref();
+    assert!(body.contains(&format!("claim #{first_id}")), "body: {body}");
+    assert!(
+        body.contains(&format!("claim #{second_id}")),
+        "body: {body}"
+    );
+    assert!(body.contains("crates/core/src"), "body: {body}");
+    assert!(body.contains(&format!("#{}", task1.seq)), "body: {body}");
+    assert!(body.contains(&format!("#{}", task2.seq)), "body: {body}");
+
+    // A non-overlapping declaration adds no notice.
+    h.core
+        .tool(
+            scope(&h, other.id),
+            "chat_claim",
+            json!({"message_id": task3.id.0, "paths": ["README.md"]}),
+        )
+        .await
+        .unwrap();
+    let history = h.history().await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|m| m.origin == Origin::System && m.body.contains("Overlapping"))
+            .count(),
+        1
+    );
+}
+
+/// STRM-1079: completion shows the PR and says merged only when local git
+/// can see it (here no project folder, so PR shows without inventing merged).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_shows_pr_and_never_invents_merged() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: completed with PR").await;
+    h.quiesce().await;
+    h.core
+        .tool(
+            scope(&h, bot.id),
+            "chat_claim",
+            json!({"message_id": task.id.0, "pr": "#241", "branch": "feat/x"}),
+        )
+        .await
+        .unwrap();
+
+    // Human completes past the gate (recorded as override); completion
+    // still carries PR metadata and the local-git merged verdict (false,
+    // not invented).
+    let done = h.core.complete_claim(h.hx.id, task.id).await.unwrap();
+    assert!(done.completed);
+    let history = h.history().await;
+    let note = history
+        .iter()
+        .find(|m| m.origin == Origin::System && m.body.contains("completed #"))
+        .unwrap();
+    assert!(note.body.contains("(PR #241)"), "note: {}", note.body);
+    assert!(!note.body.contains("merged"), "note: {}", note.body);
+    let stored = h
+        .core
+        .with_engine({
+            let task_id = task.id;
+            let main = h.main;
+            move |e, _| e.store().latest_claim(main, task_id)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.pr.as_deref(), Some("#241"));
+    assert_eq!(stored.merged, Some(false));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusing_a_claimed_message_frees_the_claim() {
     let mut h = Harness::new().await;

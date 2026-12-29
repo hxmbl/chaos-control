@@ -343,6 +343,17 @@ message for now; a Linear source is a later step.
   claim that is quiet but whose holder is alive and answering elsewhere
   is kept; the next-claim path also closes a stale episode it sees and
   does not double-post the notice.
+- **What a claim says about the work (STRM-1079).** `chat_claim` takes
+  optional `paths` (files/directories the work will touch), `branch`,
+  and `pr`; repeating your own claim with them updates the claim
+  quietly. Claim views and `chat_context` show `paths`, `branch`, `pr`
+  (and `merged` once known). A new claim whose declared paths overlap
+  another live claim's in the channel posts one quiet system notice
+  naming both claims and the path before any code is written. At
+  completion the timeline note and result show the PR, and
+  `merged: true` only when local git can see the branch commit or a
+  commit naming the PR number on the default branch — never from a
+  network call and never invented.
 - **Seen again.** Message views carry `claimed_by` {message_id, handle,
   name, claimed_at} while a claim is open; `chat_context` lists the
   channel's `claims`. The room norms in the orientation and

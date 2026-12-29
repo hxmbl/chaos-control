@@ -227,6 +227,9 @@ enum Cmd {
         scope: Scope,
         name: String,
         args: Value,
+        /// Host-computed local-git merged verdict for a `chat_claim`
+        /// completion (STRM-1079); `None` for every other tool call.
+        claim_merged: Option<bool>,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     /// Preflight for a side-effecting chat tool before it asks for approval:
@@ -1095,28 +1098,28 @@ async fn execute_chat_tool(
             .get("message_id")
             .and_then(Value::as_u64)
             .map(|id| MessageId(id as i64));
-        let release = args.get("done").and_then(Value::as_bool).unwrap_or(false)
-            || args.get("remove").and_then(Value::as_bool).unwrap_or(false);
-        let send_tx = tx.clone();
-        let normal = async move {
+        let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+        let release = done || args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+        let normal = move |claim_merged: Option<bool>| async move {
             let (reply, wait) = oneshot::channel();
-            send_tx
-                .send(Cmd::McpTool {
-                    scope,
-                    name,
-                    args,
-                    reply,
-                })
-                .map_err(|_| GONE.to_string())?;
+            tx.send(Cmd::McpTool {
+                scope,
+                name,
+                args,
+                claim_merged,
+                reply,
+            })
+            .map_err(|_| GONE.to_string())?;
             wait.await.map_err(|_| GONE.to_string())?
         };
-        return run_claim_tool(tx, rt, operations, scope, message, release, normal).await;
+        return run_claim_tool(tx, rt, operations, scope, message, release, done, normal).await;
     }
     let (reply, wait) = oneshot::channel();
     tx.send(Cmd::McpTool {
         scope,
         name,
         args,
+        claim_merged: None,
         reply,
     })
     .map_err(|_| GONE.to_string())?;
@@ -2906,6 +2909,10 @@ struct ClaimPrep {
     /// Another member's live claim blocks this one: there is no
     /// claim to place, so no worktree to ensure.
     blocked: bool,
+    /// The open claim's reported branch/PR, for the host's local-git
+    /// merged verdict on completion (STRM-1079).
+    branch: Option<Arc<str>>,
+    pr: Option<Arc<str>>,
 }
 
 fn claim_prep_inner(
@@ -2922,17 +2929,50 @@ fn claim_prep_inner(
         return Ok(None);
     }
     let is_agent = matches!(store.member(member)?, Some(mm) if mm.kind == MemberKind::Agent);
-    let (is_holder, blocked) = match store.open_claim(m.channel, message)? {
-        Some(open) if open.agent == member => (true, false),
-        Some(open) if now.saturating_sub(open.claimed_at) <= CLAIM_TTL_MS => (false, true),
-        _ => (false, false),
+    let (is_holder, blocked, branch, pr) = match store.open_claim(m.channel, message)? {
+        Some(open) if open.agent == member => (true, false, open.branch, open.pr),
+        Some(open) if now.saturating_sub(open.claimed_at) <= CLAIM_TTL_MS => {
+            (false, true, open.branch, open.pr)
+        }
+        _ => (false, false, None, None),
     };
     Ok(Some(ClaimPrep {
         channel: m.channel,
         is_agent,
         is_holder,
         blocked,
+        branch,
+        pr,
     }))
+}
+
+/// Computes the local-git merged verdict for a claim completion off the
+/// actor (STRM-1079). `None` when the claim has no branch/PR to check;
+/// `Some(false)` when local git cannot see it, so a merge is never invented.
+async fn compute_claim_merged(
+    tx: &mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    channel: ChannelId,
+    branch: Option<Arc<str>>,
+    pr: Option<Arc<str>>,
+) -> Option<bool> {
+    if branch.is_none() && pr.is_none() {
+        return None;
+    }
+    let Some(root) = claim_project_root(tx, channel).await.ok().flatten() else {
+        return Some(false);
+    };
+    let branch = branch.map(|b| b.to_string());
+    let pr = pr.map(|p| p.to_string());
+    match rt
+        .spawn_blocking(move || {
+            crate::worktree::merged_on_default(&root, branch.as_deref(), pr.as_deref())
+        })
+        .await
+    {
+        Ok(merged) => Some(merged),
+        Err(_) => Some(false),
+    }
 }
 
 async fn claim_prep(
@@ -3081,27 +3121,35 @@ async fn remove_claim_worktree(
 /// worktree or reports keeping a dirty one. `normal` is the plain
 /// tool call, run in between; `message`/`release` are its parsed
 /// shape, re-read here from the same args the caller forwards.
-async fn run_claim_tool<F>(
+#[allow(clippy::too_many_arguments)]
+async fn run_claim_tool<F, Fut>(
     tx: &mpsc::UnboundedSender<Cmd>,
     rt: &tokio::runtime::Handle,
     operations: Arc<tokio::sync::Mutex<()>>,
     scope: Scope,
     message: Option<MessageId>,
     release: bool,
+    done: bool,
     normal: F,
 ) -> Result<Value, String>
 where
-    F: std::future::Future<Output = Result<Value, String>>,
+    F: FnOnce(Option<bool>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
 {
     let Some(message) = message else {
-        return normal.await;
+        return normal(None).await;
     };
     let prep = claim_prep(tx, scope.agent, message).await.ok().flatten();
     let Some(prep) = prep else {
-        return normal.await;
+        return normal(None).await;
+    };
+    let merged = if done {
+        compute_claim_merged(tx, rt, prep.channel, prep.branch.clone(), prep.pr.clone()).await
+    } else {
+        None
     };
     if !prep.is_agent {
-        return normal.await;
+        return normal(merged).await;
     }
     // The worktree is per agent x channel of the claimed message. A
     // claim can name a message in another channel of the same project
@@ -3119,7 +3167,7 @@ where
         }
     };
     if release {
-        let mut result = normal.await?;
+        let mut result = normal(merged).await?;
         let released = result
             .get("changed")
             .and_then(Value::as_bool)
@@ -3148,7 +3196,7 @@ where
             .await
             .map_err(|e| e.to_string())?;
     }
-    let mut result = normal.await?;
+    let mut result = normal(merged).await?;
     if let (Some(note), Some(obj)) = (note, result.as_object_mut()) {
         obj.insert("worktree_note".into(), Value::String(note));
     }
@@ -4052,8 +4100,38 @@ impl Core {
         // STRM-1078: completing is a release for worktree tidy-up
         // (see `claim`): the holder's clean worktree is removed.
         let prep = claim_prep(&self.tx, member, message).await.ok().flatten();
+        // STRM-1079: compute the local-git merged verdict off the actor and
+        // pass it in; the engine never shells out.
+        let merged = match &prep {
+            Some(p) => {
+                compute_claim_merged(
+                    &self.tx,
+                    &self.rt,
+                    p.channel,
+                    p.branch.clone(),
+                    p.pr.clone(),
+                )
+                .await
+            }
+            None => None,
+        };
+        let meta = crate::engine::ClaimMeta {
+            merged,
+            ..Default::default()
+        };
         let outcome = self
-            .with_engine(move |e, now| e.claim(now, member, message, false, true))
+            .with_engine(move |e, now| {
+                let has_meta = meta.merged.is_some();
+                e.claim_episode_with_meta(
+                    now,
+                    member,
+                    message,
+                    false,
+                    None,
+                    true,
+                    has_meta.then_some(&meta),
+                )
+            })
             .await
             .map_err(PostError::Store)??;
         self.tidy_released_claim_worktree(
@@ -4571,15 +4649,26 @@ impl Core {
                 || args.get("remove").and_then(Value::as_bool).unwrap_or(false);
             let name_owned = name.to_string();
             let args_owned = args.clone();
-            let normal = async move {
-                match self
-                    .with_engine(move |e, now| {
-                        mcp::call_tool(e, now, scope, &name_owned, &args_owned).map_err(|e| e.0)
-                    })
-                    .await
-                {
-                    Ok(inner) => inner,
-                    Err(e) => Err(e),
+            let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+            let tx_cmd = self.tx.clone();
+            let normal = move |claim_merged: Option<bool>| {
+                let tx_cmd = tx_cmd.clone();
+                let name_owned = name_owned.clone();
+                let args_owned = args_owned.clone();
+                async move {
+                    let (reply, wait) = oneshot::channel();
+                    let f: EngineFn = Box::new(move |e, now| {
+                        let _ = reply.send(mcp::call_tool_with_claim_verdict(
+                            e,
+                            now,
+                            scope,
+                            &name_owned,
+                            &args_owned,
+                            claim_merged,
+                        ));
+                    });
+                    tx_cmd.send(Cmd::Engine(f)).map_err(|_| GONE.to_string())?;
+                    wait.await.map_err(|_| GONE.to_string())?.map_err(|e| e.0)
                 }
             };
             return run_claim_tool(
@@ -4589,6 +4678,7 @@ impl Core {
                 scope,
                 message,
                 release,
+                done,
                 normal,
             )
             .await;
@@ -5573,6 +5663,7 @@ impl Actor {
                 scope,
                 name,
                 args,
+                claim_merged,
                 reply,
             } => {
                 let r = if self.session_open(scope) {
@@ -5585,8 +5676,15 @@ impl Actor {
                         } else {
                             None
                         };
-                        let out = mcp::call_tool(&mut self.engine, now, scope, &name, &args)
-                            .map_err(|e| e.0);
+                        let out = mcp::call_tool_with_claim_verdict(
+                            &mut self.engine,
+                            now,
+                            scope,
+                            &name,
+                            &args,
+                            claim_merged,
+                        )
+                        .map_err(|e| e.0);
                         if let Some(before) = before {
                             let after = self
                                 .worktree_selection(scope.agent, scope.channel)
