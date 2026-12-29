@@ -228,6 +228,14 @@ Batch lifecycle: `pending -> dispatched -> accepted -> settled` (or `failed`).
   dies, the batch is `failed`, its open obligations become `unmet`, and one
   system note says so. The next wake gets a fresh notification built from the
   cursor, not a replay.
+- **Turn deadline (STRM-1075).** Every turn has a silence deadline
+  (`Policy::turn_deadline_ms`, 20 minutes by default), armed at dispatch and
+  reset by acceptance and by any activity or usage event the harness reports.
+  When it expires the session is interrupted, the batch is `failed` with
+  reason "stopped answering after N minutes", its open obligations become
+  `unmet`, the agent goes red with presence "stopped answering after N
+  minutes", and one system note says so. The accepted turn is never retried
+  automatically; an ordinary ping clears the red state and tries again.
 - `delivered_through` advances on acceptance; `read_through` is the max of
   that and what the agent read forward with `chat_read`.
 - At startup, batches left `dispatched` are requeued (never accepted, so safe)

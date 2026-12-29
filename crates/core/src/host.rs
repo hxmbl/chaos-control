@@ -5984,6 +5984,33 @@ impl Actor {
                         }
                         self.engine.session_closed(agent, channel);
                     }
+                    Effect::Interrupt { agent, channel } => {
+                        match self.slots.get(&(agent, channel)) {
+                            Some(Slot {
+                                state: SlotState::Ready { session, .. },
+                                ..
+                            }) => {
+                                let session = session.clone();
+                                tokio::spawn(async move {
+                                    let _ = session.interrupt().await;
+                                });
+                            }
+                            // The turn timed out while its session was still
+                            // opening: drop the slot so the late open result
+                            // closes that session instead of delivering to it
+                            // (STRM-1075).
+                            Some(Slot {
+                                state: SlotState::Opening { .. },
+                                ..
+                            }) => {
+                                if let Some(slot) = self.slots.remove(&(agent, channel)) {
+                                    self.revoke_session_token(agent, channel, &slot);
+                                }
+                                self.engine.session_closed(agent, channel);
+                            }
+                            None => {}
+                        }
+                    }
                 }
             }
         }
