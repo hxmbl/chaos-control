@@ -5,11 +5,14 @@ them, and picks the model each one runs. The room rules (wakes, delivery,
 obligations) are in [`agents.md`](agents.md); this file covers what sits
 under them.
 
-> **Not live-verified.** Everything below is built and covered by tests
-> against a scripted fake ACP agent (`crates/core/tests/models.rs`), but
-> none of it has been run against a real harness yet. Treat launch commands
-> and model details as theoretical until the manual checks at the end pass
-> on a real machine.
+> **Mostly not live-verified.** Everything below is built and covered by tests
+> against a scripted fake ACP agent (`crates/core/tests/models.rs`); the Codex
+> preset via `codex-acp` has had live protocol checks (see "Verified and not
+> yet verified" in [`agents.md`](agents.md#verified-and-not-yet-verified)),
+> but model discovery, model selection and every other preset have not been
+> run against a real harness yet. Treat their launch commands and model
+> details as theoretical until the manual checks at the end pass on a real
+> machine.
 
 ## Members are models
 
@@ -190,8 +193,10 @@ model names for Claude Code (T3's manifest of 2026-10-28).
 
 ## Manual checks (per harness)
 
-None of these has been run yet. Each needs the harness installed and signed
-in. Protocol smoke test against the raw harness (swap `fx acp` for each
+None of these has been run yet as a full app pass. Each needs the harness
+installed and signed in. Partial live protocol checks for Codex via
+`codex-acp` are recorded in [`agents.md`](agents.md#verified-and-not-yet-verified).
+Protocol smoke test against the raw harness (swap `fx acp` for each
 launch command; ACP harnesses answer `initialize` on stdin):
 
 ```sh

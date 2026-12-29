@@ -276,7 +276,7 @@ pub fn mode_verdict(mode: ExecutionMode, kind: OperationKind) -> ModeVerdict {
 /// fails closed and modes have no effect on its requests. Live verification
 /// pins the harness and protocol version here and in the docs/agents.md
 /// capability matrix.
-pub const LIVE_VERIFIED_PROVIDERS: &[&str] = &["acp_v1:codex"];
+pub const LIVE_VERIFIED_PROVIDERS: &[&str] = &["acp_v1:codex", "acp_v2:codex"];
 
 /// Where a mode override applies (STRM-920 scope item 2). Ids are stored as
 /// strings: the member id for `Model`, the channel id for `Chat`, the project
@@ -569,6 +569,6 @@ mod tests {
 
     #[test]
     fn live_verified_harness_pairs_are_explicit() {
-        assert_eq!(LIVE_VERIFIED_PROVIDERS, &["acp_v1:codex"]);
+        assert_eq!(LIVE_VERIFIED_PROVIDERS, &["acp_v1:codex", "acp_v2:codex"]);
     }
 }

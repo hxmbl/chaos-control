@@ -16,7 +16,12 @@ use std::{
     time::Duration,
 };
 
-use chaos_core::{engine::CoreEvent, types::*};
+use chaos_core::{
+    engine::CoreEvent,
+    execution_mode::{ExecutionMode, ModeScope},
+    host::HostConfig,
+    types::*,
+};
 use common::*;
 use serde_json::{Value, json};
 
@@ -336,6 +341,151 @@ async fn v2_permission_non_read_is_asked_and_not_auto_allowed() {
         .permission_outcomes
         .clone();
     assert!(outcomes.is_empty(), "nothing is auto-allowed: {outcomes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_unverified_provider_fails_closed_in_yolo() {
+    // Only acp_v1:codex is trusted here, so a v2 codex request is unverified:
+    // even yolo must leave it on the approval card, never auto-allow it.
+    let mut h = Harness::new_with_config(HostConfig {
+        mode_verified_providers: vec!["acp_v1:codex".to_string()],
+        ..Default::default()
+    })
+    .await;
+    let bot = h
+        .agent(
+            "bot",
+            v2(json!([{"steps": [
+                {"permission_kind": {
+                    "title": "Edit file",
+                    "kind": "edit",
+                    "name": "Edit",
+                    "raw_input": {},
+                    "locations": ["src/main.rs"]
+                }},
+                {"text": "Done."}
+            ]}])),
+        )
+        .await;
+    h.core
+        .set_execution_mode(
+            ModeScope::Chat,
+            &h.main.0.to_string(),
+            Some(ExecutionMode::Yolo),
+            "hx",
+        )
+        .await
+        .unwrap();
+    let _ping = h.say("@bot edit the file").await;
+    h.wait_for(
+        "unverified v2 edit asks even in yolo",
+        |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+    )
+    .await;
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert!(
+        outcomes.is_empty(),
+        "unverified v2 path must not auto-allow: {outcomes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_verified_codex_yolo_auto_allows_safe_edit() {
+    // Default verified providers include acp_v2:codex (live-verified with
+    // codex-acp 2.18.0): a safe edit is auto-allowed under yolo, no card.
+    let mut h = Harness::new().await;
+    let _bot = h
+        .agent(
+            "bot",
+            v2(json!([{"steps": [
+                {"permission_kind": {
+                    "title": "Edit file",
+                    "kind": "edit",
+                    "name": "Edit",
+                    "raw_input": {},
+                    "locations": ["src/main.rs"]
+                }},
+                {"text": "Done."}
+            ]}])),
+        )
+        .await;
+    h.core
+        .set_execution_mode(
+            ModeScope::Chat,
+            &h.main.0.to_string(),
+            Some(ExecutionMode::Yolo),
+            "hx",
+        )
+        .await
+        .unwrap();
+    h.say("@bot edit the file").await;
+    h.until("turn settled after auto-allow", batches_in("settled", 1))
+        .await;
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "yolo answered the safe edit: {outcomes:?}"
+    );
+    assert_eq!(outcomes[0]["outcome"]["optionId"], json!("allow"));
+    h.drain();
+    assert!(
+        !h.seen
+            .iter()
+            .any(|e| matches!(e, CoreEvent::ApprovalRequested(_))),
+        "yolo must not prompt for a safe verified v2 edit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_codex_session_must_report_read_only() {
+    // The read-only launch pin is unverified unless session/new reports it;
+    // a codex v2 session that reports another mode must fail closed.
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({
+                "protocol": 2,
+                "session_mode": "agent",
+                "turns": [{"steps": [{"text": "should not run"}]}]
+            })),
+        )
+        .await;
+    let _ping = h.say("@bot hello").await;
+    let status = h
+        .wait_for("red configuration error", |e| {
+            matches!(e, CoreEvent::Agent(s) if s.agent == bot.id && s.glow == Glow::Unresponsive)
+        })
+        .await;
+    let CoreEvent::Agent(status) = status else {
+        unreachable!()
+    };
+    assert!(
+        status
+            .presence
+            .as_deref()
+            .is_some_and(|p| p.contains("read-only session mode")),
+        "expected the read-only config error, got: {:?}",
+        status.presence
+    );
+    assert!(h.by(bot.id).await.is_empty());
+    assert!(
+        h.fake("bot").observed.lock().unwrap().prompts.is_empty(),
+        "the prompt must not reach a session that failed the read-only check"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

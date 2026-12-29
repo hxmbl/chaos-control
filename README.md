@@ -12,7 +12,7 @@ It is not a task router and has no lead agent. No component assigns work. An age
 The runtime is the `chaos-core` crate (`crates/core`); `crates/app` is one client of it. The semantics below are implemented in `crates/core/src/engine.rs`, with tests in `crates/core/tests/claims.rs` and `crates/core/tests/reviews.rs`.
 
 - **One open claim per message.** `chat_claim` places or releases a claim. A second claim on the same message changes nothing and reports the current holder. Only a human can force-release another member's claim.
-- **Claim TTL.** A claim older than `CLAIM_TTL_MS` (2 hours) is released as `timeout` when the next claim on that message arrives. Expiry is lazy — evaluated on claim, no background timer.
+- **Claim expiry.** A claim lapses when a core timer sweep sees no holder activity anywhere in the project for `CLAIM_TTL_MS` (2 hours); a holder that goes Unresponsive is released at once, without waiting for the next claim. Each lapse closes the episode as `timeout` or `unresponsive` and posts one system notice. The next-claim path also closes a stale episode it sees, without a second notice.
 - **Accepted is not completed.** `ClaimOutcome` separates `accepted` (the work was taken) from `completed` (the claim was released as done). A chat ack is not done.
 - **Cross-model review gate.** Completing a claim (`done: true`) needs at least one `approve` from a reviewer on a known *different* model than the claimant, and no outstanding `object` or `request_changes` — each reviewer's latest word since the claim was placed counts (`GateSummary::passes`). Same-model approvals are recorded but do not count. A human can complete past the gate; the release is recorded as an `override` with the gate state attached.
 - **Recorded stances.** Refusals (`chat_refuse`) and dissents (`chat_dissent`) are first-class answers, recorded as rows in the `stances` table with who, target, reason and model. They are never overruled.
@@ -25,7 +25,7 @@ Agents also keep project notes in `.chaos/knowledge/` — plain Markdown files c
 - **Native OpenCode v2 adapter.** `crates/core/src/opencode_v2.rs` is the default path for the `opencode` harness. It is its own adapter, not an ACP path.
 - **Presets.** `crates/core/src/harness.rs` ships ten harness presets: Codex, fx, Mistral Vibe, Claude Code, Copilot CLI, OpenCode, Kiro CLI, Devin, Cursor Agent and Gemini CLI. Detection, launch commands and model picking: [docs/agent-adapters.md](docs/agent-adapters.md).
 
-Agents use your own installs and sign-ins; Chaos Control never sees your API keys. None of the presets has been run against a real harness yet — coverage is against a scripted fake agent (see "Verified and not yet verified" in [docs/agents.md](docs/agents.md)). Permission mediation is incremental (STRM-612); the current state and the evidence matrix are in [docs/agents.md](docs/agents.md#permissions).
+Agents use your own installs and sign-ins; Chaos Control never sees your API keys. Codex via `codex-acp` has had live protocol checks (ACP v2 handshake/usage and permission allow/reject round trips, ACP v1 permission round trip; see "Verified and not yet verified" in [docs/agents.md](docs/agents.md)); the other presets, model discovery and model selection are covered only against a scripted fake agent. Permission mediation is incremental (STRM-612); the current state and the evidence matrix are in [docs/agents.md](docs/agents.md#permissions).
 
 ## Quick start
 

@@ -815,17 +815,22 @@ cannot overwrite it.
   still allow such an operation without a card. Providers with no
   live-verified mode contract (the
   `HostConfig::mode_verified_providers` list, default
-  `execution_mode::LIVE_VERIFIED_PROVIDERS`) have no verified mode
-  enforcement and may use their native approval policy, so these settings
-  (including Ask all) do not block their operations: the default now enables
-  only `acp_v1:codex`, keyed as `protocol:harness`; every other
-  harness/provider pair remains unsupported. Tests: `execution_mode.rs` unit
-  tests, `tests/execution_modes.rs` (pins `(ACP v1, codex)` through the host
-  config); live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in)
-  **verified** with its session mode pinned to `read-only`
-  (`INITIAL_AGENT_MODE=read-only`) — asks carry kind + rawInput and the allow
-  round trip works; without the pin it emits no asks and auto-runs
-  (unsupported as configured).
+  `execution_mode::LIVE_VERIFIED_PROVIDERS`) get no mode-based auto-allow:
+  mode overrides have no effect on them and their permission asks still
+  surface as cards. They may still run operations under their own native
+  policy without emitting an ask; CC cannot block what the harness never
+  surfaces (STRM-596). The default enables `acp_v1:codex` and
+  `acp_v2:codex`, keyed as `protocol:harness`; every other harness/provider
+  pair remains unsupported. Tests: `execution_mode.rs` unit tests,
+  `tests/execution_modes.rs` (pins `(ACP v1, codex)` through the host
+  config), `tests/v2.rs` (unverified v2 fails closed; verified v2 mode
+  auto-allow; non-read-only Codex session refused). Live verification:
+  2026-12-27 codex-acp 2.13.0 (ACP v1, signed in) and 2026-12-29 codex-acp
+  2.18.0 (ACP v2 selected, signed in) are **verified** with the session mode
+  pinned to `read-only` (`INITIAL_AGENT_MODE=read-only`, reported as
+  `read-only` at `session/new`; v2 refuses a session that does not report
+  it). Asks carry kind + rawInput and allow/reject round trips work; without
+  the pin Codex emits no asks and auto-runs (unsupported as configured).
 - **Harness usage (STRM-1004).** ACP `usage_update` (context used/size,
   optional cumulative `cost` and `cumulativeUsage`) and per-model-call
   `token_usage` updates are normalised by the adapter into protocol-neutral
@@ -873,7 +878,7 @@ not real-orchestrator evidence.
 | Broker replay guard (`host.rs:302-333`) | `request_decision` rejects an ID already pending **or already resolved** (decided, cancelled, or recovered from `approval_outcomes`) | No reopened request, no second decision | Original outcome is preserved | `host.rs` unit tests plus `tests/approval_real_orchestrator.rs` (replay after resolution → one provider effect only). |
 | Native v2 bypass/no-ask/no-prompt (no `permission.asked` emitted) | None — CC cannot observe a prompt that never fires; `answer_permission` only sees emitted frames | Unsupported/unverified; CC cannot mediate or prove fail-safe behavior | n/a | Classified unsupported/unverified by evidence limit, not by assumption. `tests/opencode_v2_approval.rs` covers no-permission.asked unmediated path; no real-flow bypass evidence. Do not claim protection. |
 | ACP v1 `Read`/`Search` (`acp.rs`) | `v1_is_read`: kind `Read`/`Search`, non-MCP name/provenance, and `protected_paths::classify` allows exposed target path(s) (known and not secret). `Think`, missing paths, secret paths fail through to the broker. | Provider-native auto-allow via `select_allow_v1` → `adapter::auto_allow` only for safe known paths; otherwise CC-mediated | No CC outcome on auto-allow; outcomes on the broker path | `tests/scenarios.rs` (safe-path read auto-allow, no prompt), `tests/protected_paths.rs` (secret read, unknown path, locations); STRM-922. |
-| ACP v2 `Read`/`Search` (`acp_v2.rs`) | `v2_is_read`: subject `ToolCall` kind `Read`/`Search`, non-MCP name/provenance, and `protected_paths::classify` allows exposed target path(s). `Think`, missing paths, secret paths fail through to the broker. | Provider-native auto-allow via `select_allow_v2` only for safe known paths; otherwise CC-mediated | No CC outcome on auto-allow; outcomes on the broker path | `tests/v2.rs` (safe-path read auto-allow, no prompt), `tests/protected_paths.rs` (secret read, unknown path); STRM-922. |
+| ACP v2 `Read`/`Search` (`acp_v2.rs`) | `v2_is_read`: subject `ToolCall` kind `Read`/`Search`, non-MCP name/provenance, and `protected_paths::classify` allows exposed target path(s). `Think`, missing paths, secret paths fail through to the broker. | Provider-native auto-allow via `select_allow_v2` only for safe known paths; otherwise CC-mediated | No CC outcome on auto-allow; outcomes on the broker path | `tests/v2.rs` (safe-path read auto-allow, no prompt), `tests/protected_paths.rs` (secret read, unknown path), `tests/live_codex_v2.rs` (ignored live: codex-acp 2.18.0 v2 asks are brokered; reject blocks, allow executes); STRM-922. |
 | Protected paths (`protected_paths.rs`, STRM-922) | Built-in list + project custom entries; edits/deletes/moves need approval in every mode (classifier has no mode input); secret reads need approval; `Command`/`Fetch`/`Unknown` and unknown target paths fail closed to approval; `.chaos/` excludes `.chaos/worktrees/...` checkouts. | CC-mediated by path classification; adapters attach `path_policy` classification to approval request `context` | Existing approval outcomes; classification in request context | Unit tests in `protected_paths.rs` (every built-in category, every `ExecutionMode` incl. YOLO, unknown fail closed, custom validation/visibility, traversal normalization); `tests/protected_paths.rs` (ACP v1/v2 secret read, unknown path, protected edit, custom entry live on open session, visible list); `tests/opencode_v2_approval.rs` (OpenCode action/resources/argument path classification). |
 | Target-path exposure (STRM-922 matrix) | ACP v1/v2: `toolCall.locations` + `rawInput` + earlier tracked tool-call updates (`PathExposure::ProtocolExposed`). Native OpenCode v2: `action`/`resources` + correlated tool arguments keyed by `source.id` (`PathExposure::ActionFields`, best effort). Anything else `Unavailable`. | Adapter classifies; unknown fails closed to approval | Classification attached to approval request context | `execution_mode.rs` (`path_exposure_for_harness` test); adapter unit/integration tests above. Live per-action shapes for OpenCode v2 are not verified live. |
 | ACP v1/v2 all other kinds (`acp.rs:862-875`, `acp_v2.rs:308-321`) | Fallthrough from the kind check | CC-mediated with `ProviderOptions` (option IDs and kind — allow/reject — passed through); no broker → `Cancelled` | `Allowed` for allow options, `Denied` for reject options, `Sent` for unknown option kinds, `NotSent`/`Failed` for unresolved/error; option kind stored on `ProviderOption.kind` | `tests/scenarios.rs` / `tests/v2.rs` show the request is surfaced, not answered. `tests/approval_real_orchestrator.rs` covers allow, deny, replay-after-resolution, cancel and interrupt fail-closed through the real Core/engine/host with the fake agent; native-v2 and loss/disconnect/restart paths still open. |
@@ -881,7 +886,7 @@ not real-orchestrator evidence.
 | Approval grants and rules (`approval_rules.rs`, `host.rs`, STRM-925/1012) | `request_decision` computes `grantable` (not chat_mcp, not delegated, path classification present, no protected targets/reason, concrete command for unclassified ops, provider allow-once exists); stored allow/ask/deny rules evaluate only when grantable; card grants `grant:once/session/always` and provider `always` map to a one-time allow plus a stored rule in `approval_rules`; grants never apply to protected paths (922), side-effect gates (923) or delegated contexts (744) | Auto-decided: `Selected` allow-once/reject with `actor=rule:<id>`; card grants: `Selected` provider one-time choice plus `approval_rules` row; outcomes recorded by adapters as before; hit recorded in `approval_rule_hits` | `approval_rules.rs` unit tests (segments, glob, precedence, protected/delegated exemption, input parsing); `tests/approval_grants.rs` (session grant answered once then reused without a card, protected paths always ask and refuse grant tokens, command pattern allow/deny/revoke, agent-scoped always grant + protected still asks, chat_mcp gate never grantable) |
 | Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
-| `ask-all` / `accept-edits` / `yolo` modes (STRM-920 slice 1) | No `session/set_mode`/mode-config mutation in product code (unchanged); modes are enforced CC-side in the broker: a grantable request is auto-allowed when the resolved mode's verdict allows its operation kind, else surfaced as a card. Commands ask in every mode (including yolo) because a command's reported location does not prove its side effects until target exposure is verified (STRM-926); `accept-edits` allows edits/deletes/moves and `yolo` allows other known kinds. Hard edges (`hard_edges_clear`), unknown kinds, commands, unexposed-path unclassified ops and stored rules behave identically in every mode | CC-mediated auto-decision (`actor=mode:<mode>`) for the verified `(ACP v1, codex)` harness pair; card otherwise | Auto-decided outcomes recorded like rule decisions; `approval_rule_hits` only for rules | Slice 1 wired and fake-tested (`tests/execution_modes.rs`, pins `(ACP v1, codex)` via `HostConfig::mode_verified_providers`); `LIVE_VERIFIED_PROVIDERS` contains `acp_v1:codex` only. Codex uses the harness-specific `INITIAL_AGENT_MODE=read-only` launch pin, so other ACP harnesses remain unsupported even if they share `acp_v1`. Live verification 2026-12-27: codex-acp 2.13.0 (ACP v1, signed in) **verified** with this read-only pin — it emits `session/request_permission` with kind + rawInput (protocol-exposed) and the allow-answer round trip works; without the pin (default `agent`/auto-review) it emits no asks and auto-runs even `rm`, so it is unsupported as configured. Scope decision 2026-11-20 stands: `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` and `tests/opencode_v2_approval.rs` still assert no mode endpoint is called — CC never calls provider mode APIs (pinning the harness's own session mode via ACP is the adapter contract, STRM-920 item 3, not a provider mode API). |
+| `ask-all` / `accept-edits` / `yolo` modes (STRM-920 slice 1) | No `session/set_mode`/mode-config mutation in product code (unchanged); modes are enforced CC-side in the broker: a grantable request is auto-allowed when the resolved mode's verdict allows its operation kind, else surfaced as a card. Commands ask in every mode (including yolo) because a command's reported location does not prove its side effects until target exposure is verified (STRM-926); `accept-edits` allows edits/deletes/moves and `yolo` allows other known kinds. Hard edges (`hard_edges_clear`), unknown kinds, commands, unexposed-path unclassified ops and stored rules behave identically in every mode | CC-mediated auto-decision (`actor=mode:<mode>`) for the verified `(ACP v1, codex)` and `(ACP v2, codex)` harness pairs; card otherwise | Auto-decided outcomes recorded like rule decisions; `approval_rule_hits` only for rules | Slice 1 wired and fake-tested (`tests/execution_modes.rs`, pins `(ACP v1, codex)` via `HostConfig::mode_verified_providers`; `tests/v2.rs` covers unverified fail-closed and verified v2 auto-allow); `LIVE_VERIFIED_PROVIDERS` contains `acp_v1:codex` and `acp_v2:codex`. Codex uses the harness-specific `INITIAL_AGENT_MODE=read-only` launch pin, so other ACP harnesses remain unsupported even if they share `acp_v1`/`acp_v2`; v2 `session/new` must report `read-only` or the session fails closed. Live verification: codex-acp 2.13.0 (ACP v1, 2026-12-27) and codex-acp 2.18.0 (ACP v2 selected, 2026-12-29, signed in) **verified** — asks carry kind + rawInput (protocol-exposed), allow and reject round trips work, and rejecting a shell write prevented the file (tests/live_codex_v2.rs, ignored); without the pin Codex emits no asks and auto-runs even `rm`, so it is unsupported as configured. Scope decision 2026-11-20 stands: `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` and `tests/opencode_v2_approval.rs` still assert no mode endpoint is called — CC never calls provider mode APIs (pinning the harness's own session mode via ACP is the adapter contract, STRM-920 item 3, not a provider mode API). |
 | Harness usage (`usage_update`, `token_usage`; STRM-1004) | ACP v1/v2 parse `usage_update` (used/size, optional cost/cumulativeUsage) and `token_usage` (per-call token counts + optional model) into normalised `SessionUsage` / `ModelCallUsage` events; v1 advertises `session.tokenUsage` | Informational, not an approval path: stored in project `agents.db` (`session_usage` per agent × channel; `model_call_usage` per call) and logged; no mode or permission decision reads it | Session context used/size, cost amount/currency, cumulative total; per-call token breakdown, optional model, turn | Live verification 2026-12-27: **codex-acp 2.18.0** (ACP v2 selected, signed in, read-only pin) arrived with `token_usage` total/input/output/thought/cachedRead/cachedWrite (no model field; attributed to configured session model) and `usage_update` used/size; no cost on the ChatGPT plan. `tests/usage.rs` covers v1+v2 parsing/storage, fallback model attribution, and a harness that sends none; `usage.rs` unit tests cover patches/cost/cumulative. |
 
 ### Retained ACP guarantees
@@ -1029,7 +1034,7 @@ such message`.
 - `detect` (default `true`): look for installed harnesses.
   `CHAOS_CONTROL_DETECT=0` also turns it off.
 - `harnesses`: overrides per preset id (`codex`, `fx`, `vibe`,
-  `claude-code`, `copilot`, `opencode`, `devin`, `cursor`, `gemini`):
+  `claude-code`, `copilot`, `opencode`, `kiro`, `devin`, `cursor`, `gemini`):
   `command`, `args`, `env` (object), `record`, `acp_v2` (default `true`),
   `chat_tools` (`"auto"` or `"stdio"`). A harness with a `command` here
   counts as installed even when detection didn't find it.
@@ -1094,7 +1099,8 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   recorded but not counted, objections/change-requests block until
   superseded, own/unclaimed reviews refused, human override, views.
 - `tests/claims.rs` / `tests/worktrees.rs`: task claiming (claim/release/
-  force-release, lazy TTL timeout, refuse-frees-claim, claim views) and
+  force-release, timer-swept TTL and unresponsive-holder lapse,
+  refuse-frees-claim, claim views) and
   agent worktrees against a real temp git repo (create/reuse, claim
   snapshot, dirty-removal refusal, branch reuse).
 - `tests/knowledge.rs`: persistent project knowledge (STRM-674):
@@ -1141,8 +1147,15 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
 - `tests/v2.rs`: the v2 draft client path (`acp_v2.rs`) against the fake in
   v2 mode: negotiation without fallback, replies through the chat tools,
   keyed message and tool-call upserts feeding the final text, permission
-  declines inside `requires_action`, cancel, an `error` stop after
-  acceptance, and the binary speaking raw v2 JSON-RPC.
+  declines inside `requires_action`, unverified v2 requests failing closed
+  under yolo, verified `acp_v2:codex` yolo auto-allow, a non-`read-only`
+  Codex session refused, cancel, an `error` stop after acceptance, and the
+  binary speaking raw v2 JSON-RPC.
+- `tests/live_codex_v2.rs`: ignored live checks against a signed-in
+  codex-acp 2.18.0 over the selected ACP v2 draft — permission asks reach the
+  broker, rejecting blocks the file write, and an allow-once round trip
+  executes it (`cargo test -p chaos-core --test live_codex_v2 --locked --
+  --ignored --nocapture`).
 - The fake agent speaks v1 by default. `"protocol": 2` in its script makes
   it speak the v2 draft too (a v1 `initialize` still gets v1); the module
   docs in `crates/core/src/fake.rs` list what a v2 turn sends. The
@@ -1189,11 +1202,20 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   fail-closed, plus native-v2 allow, deny, replay-after-resolution, interrupt,
   and stream-close disconnect fail-closed, through the real Core/engine/host.
   Per-op real-orchestrator coverage beyond shell is partial (read/edit/write/delete/mcp covered; broader bypass/no-ask/no-prompt matrix still classified as unsupported/unverified where CC cannot observe a prompt), native-v2 reply-delivery failure is now covered at real-orchestrator level, and other callback-loss/recovery/restart real-orchestrator coverage remains open; no-permission.asked unmediated and no-broker fail-closed cases are evidenced — see the permission evidence matrix above.
-- **Harnesses (not live-verified):** none of the harness presets (Codex
-  via `codex-acp`, fx, Mistral Vibe, Claude Code via claude-agent-acp
-  0.99.1, Copilot CLI, opencode, Devin, Cursor, Gemini), model discovery
-  or model selection has been run against a real harness. They are tested
-  against the fakes only; manual checks are in `agent-adapters.md`.
+- **Live permissions (ACP v2, Codex):** codex-acp 2.18.0, signed in, read-only
+  pin, over the selected ACP v2 draft: `session/new` reports the `mode`
+  option as `read-only`; a `session/request_permission` ask for a shell write
+  reaches the approval broker with its kind and rawInput, rejecting it blocks
+  the write, and an allow-once round trip executes it (`tests/live_codex_v2.rs`,
+  ignored by default). The v2 path fails closed when a Codex session does not
+  report `read-only`.
+- **Harnesses:** Codex via codex-acp has the live checks above plus ACP v1
+  permission round trip and usage checks (2026-12-27, codex-acp 2.13.0 /
+  2.18.0). The other presets (fx, Mistral Vibe, Claude Code via
+  claude-agent-acp 0.99.1, Copilot CLI, opencode, Kiro CLI, Devin, Cursor,
+  Gemini), model discovery and model selection have not been run against a
+  real harness; they are tested against the fakes only. Manual checks are in
+  `agent-adapters.md`.
 - **Roster follow-ups (2026-10-31, not live-verified):** the
   model cache and background probe, discovery awaited off the tokio
   runtime (`tests/models.rs`), and `agents.json` write-back (unit tests in
