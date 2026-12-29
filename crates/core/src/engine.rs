@@ -75,6 +75,9 @@ pub enum Effect {
     Dispatch(Dispatch),
     /// Close the session for agent x channel (idle).
     Close { agent: MemberId, channel: ChannelId },
+    /// Interrupt the turn in flight for agent x channel (turn deadline,
+    /// STRM-1075). An opening session is cancelled instead.
+    Interrupt { agent: MemberId, channel: ChannelId },
     /// Tell the UI.
     Event(Box<CoreEvent>),
 }
@@ -422,6 +425,9 @@ struct Rt {
     hold_dispatch: bool,
     /// When the in-flight turn was dispatched (for duration in logs).
     turn_started: Option<Millis>,
+    /// When the in-flight turn next hits its silence deadline; reset by any
+    /// activity the harness reports (STRM-1075).
+    turn_deadline: Option<Millis>,
 }
 
 pub struct Engine {
@@ -3363,6 +3369,7 @@ impl Engine {
         let orientation = notify::orientation(&self.store, agent, channel, &self.policy)
             .map_err(|e| PostError::Store(e.to_string()))?;
         let has_direct = triggers.iter().any(|t| t.reason.is_direct());
+        let deadline_ms = self.policy.turn_deadline_ms;
         let rt = self.rt.entry((agent, channel)).or_default();
         rt.retry_at = None;
         rt.sent_in_turn.clear();
@@ -3376,6 +3383,7 @@ impl Engine {
         }
         rt.idle_since = None;
         rt.turn_started = Some(now);
+        rt.turn_deadline = Some(now.saturating_add(deadline_ms));
         let mut wakes: Vec<_> = triggers.iter().map(|t| t.reason.as_str()).collect();
         wakes.sort_unstable();
         wakes.dedup();
@@ -3544,6 +3552,7 @@ impl Engine {
         rt.status = None;
         rt.idle_since = None;
         rt.turn_started = None;
+        rt.turn_deadline = None;
         self.publish_status(agent, channel);
     }
 
@@ -3610,6 +3619,14 @@ impl Engine {
         channel: ChannelId,
         event: AgentEvent,
     ) {
+        // Any event the harness reports is activity: give the in-flight turn
+        // another full deadline (STRM-1075).
+        let deadline_ms = self.policy.turn_deadline_ms;
+        if let Some(rt) = self.rt.get_mut(&(agent, channel))
+            && rt.turn_started.is_some()
+        {
+            rt.turn_deadline = Some(now.saturating_add(deadline_ms));
+        }
         match event {
             AgentEvent::Accepted { turn } => self.accepted(now, agent, channel, turn),
             AgentEvent::Activity { label } => {
@@ -3760,7 +3777,10 @@ impl Engine {
         if read {
             self.publish_receipt(agent, channel);
         }
+        let deadline_ms = self.policy.turn_deadline_ms;
         let rt = self.rt.entry((agent, channel)).or_default();
+        // Acceptance is activity too: the silence deadline starts from here.
+        rt.turn_deadline = Some(now.saturating_add(deadline_ms));
         let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
         // Delivery succeeded, so stop waiting to retry the batch. The failure
         // count is cleared only when a turn completes: an accepted turn whose
@@ -3801,6 +3821,7 @@ impl Engine {
             let rt = self.rt.entry((agent, channel)).or_default();
             let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
             rt.turn_started = None;
+            rt.turn_deadline = None;
             rt.failures += 1;
             let failures = rt.failures;
             let (retry_at, red_reason) = if kind == AgentErrorKind::Auth {
@@ -3916,6 +3937,7 @@ impl Engine {
             let rt = self.rt.entry((agent, channel)).or_default();
             let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
             rt.turn_started = None;
+            rt.turn_deadline = None;
             rt.failures += 1;
             rt.sent_in_turn.clear();
             let failures = rt.failures;
@@ -4052,6 +4074,7 @@ impl Engine {
         rt.status = None;
         rt.idle_since = Some(now);
         rt.turn_started = None;
+        rt.turn_deadline = None;
         if *outcome == TurnOutcome::Completed {
             // A working turn recovered the agent: clear the failure episode so
             // a later new failure is counted and announced again.
@@ -4097,7 +4120,7 @@ impl Engine {
                     .idle_since
                     .filter(|_| rt.phase == Phase::Open)
                     .map(|t| t + self.policy.idle_close_ms);
-                [rt.retry_at, idle]
+                [rt.retry_at, idle, rt.turn_deadline]
             })
             .flatten()
             .min()
@@ -4106,6 +4129,12 @@ impl Engine {
     pub fn tick(&mut self, now: Millis) {
         let keys: Vec<_> = self.rt.keys().copied().collect();
         for (agent, channel) in keys {
+            let due_deadline = self.rt[&(agent, channel)]
+                .turn_deadline
+                .is_some_and(|t| t <= now);
+            if due_deadline {
+                self.turn_timed_out(now, agent, channel);
+            }
             let due_retry = self.rt[&(agent, channel)]
                 .retry_at
                 .is_some_and(|t| t <= now);
@@ -4132,6 +4161,71 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// A turn reported no harness activity for a whole deadline (STRM-1075):
+    /// interrupt it, fail the batch once with a reason, leave its open
+    /// obligations `unmet`, make the agent red with a clear presence and post
+    /// one room notice. The accepted batch is never retried; an ordinary ping
+    /// clears the red state and tries again.
+    fn turn_timed_out(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
+        let Ok(Some(batch)) = self.store.in_flight_batch(agent, channel) else {
+            if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+                rt.turn_deadline = None;
+            }
+            return;
+        };
+        let label = self.policy.turn_deadline_label();
+        let reason = format!("stopped answering after {label}");
+        if let Ok(open) = self.store.open_obligations(batch.id) {
+            for t in open {
+                let _ =
+                    self.store
+                        .resolve_obligation(t, ObligationState::Unmet, None, "turn_timeout");
+            }
+        }
+        let _ = self
+            .store
+            .set_batch_state(batch.id, BatchState::Failed, now, Some(&reason));
+        let handle = self
+            .store
+            .member(agent)
+            .ok()
+            .flatten()
+            .map(|m| m.handle)
+            .unwrap_or_else(|| Arc::from("agent"));
+        let notice = format!(
+            "@{handle} {reason}. Its turn was interrupted and failed; mention it again to retry."
+        );
+        let _ = self.system_note(now, channel, &notice);
+        let duration_ms = self
+            .rt
+            .get(&(agent, channel))
+            .and_then(|rt| rt.turn_started.map(|s| now.saturating_sub(s)));
+        chaos_log::log_with(
+            LogLevel::Warn,
+            LOG,
+            format!(
+                "turn failed phase=deadline kind=Timeout error=\"{reason}\"{}",
+                duration_ms
+                    .map(|ms| format!(" duration_ms={ms}"))
+                    .unwrap_or_default()
+            ),
+            log_ctx(agent, channel).turn(batch.id),
+        );
+        if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+            rt.turn_started = None;
+            rt.turn_deadline = None;
+            rt.activity = None;
+            rt.status = None;
+            rt.sent_in_turn.clear();
+            rt.idle_since = Some(now);
+            rt.retry_at = None;
+            rt.note = None;
+            rt.red = Some(Arc::from(reason));
+        }
+        self.publish_status(agent, channel);
+        self.effects.push(Effect::Interrupt { agent, channel });
     }
 
     // ---------- reads for tools ----------

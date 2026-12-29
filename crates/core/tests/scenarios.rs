@@ -656,10 +656,10 @@ async fn slow_v1_turn_is_never_retried_after_acceptance() {
         st.presence.as_deref(),
         Some("working: Running the full test suite")
     );
-    // Two hours of fake time pass in big steps; nothing may re-send.
-    for _ in 0..12 {
-        h.advance(10 * 60 * 1000).await;
-    }
+    // Ten minutes of fake time pass; nothing may re-send. (A turn silent for
+    // the full 20-minute deadline now fails instead: STRM-1075,
+    // tests/turn_deadline.rs.)
+    h.advance(10 * 60 * 1000).await;
     assert_eq!(h.prompts("bot").len(), 1);
     assert_eq!(h.count("SELECT attempts FROM batches").await, 1);
     h.fake("bot").gates.open("done");
@@ -681,8 +681,8 @@ async fn slow_v1_turn_is_never_retried_after_acceptance() {
     );
     assert_eq!(h.prompts("bot").len(), 1);
 
-    // Slow *before* acceptance (no update at all yet) is not a failure either:
-    // it is never retried while the request is outstanding.
+    // Slow *before* acceptance (no update at all yet) is not retried while the
+    // request is outstanding; well within the turn deadline it stays dispatched.
     let mut h = Harness::new().await;
     let slow = h
         .agent(

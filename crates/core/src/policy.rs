@@ -37,6 +37,9 @@ pub struct Policy {
     pub retry_backoff_ms: Vec<Millis>,
     /// A session with no turn for this long is closed (agent goes blue).
     pub idle_close_ms: Millis,
+    /// A turn that reports no harness activity for this long is interrupted
+    /// and failed once at the deadline (STRM-1075).
+    pub turn_deadline_ms: Millis,
 }
 
 impl Default for Policy {
@@ -49,6 +52,7 @@ impl Default for Policy {
             max_failures: 3,
             retry_backoff_ms: vec![1_000, 5_000, 30_000],
             idle_close_ms: 10 * 60 * 1000,
+            turn_deadline_ms: 20 * 60 * 1000,
         }
     }
 }
@@ -63,9 +67,25 @@ impl Policy {
         format!(
             "Room limits: agent-to-agent chains stop after {} hops (a human message resets the hop chain); \
              two agents ping-ponging between each other are paused after {} alternating wakes until a human addresses one of them; \
-             and you can post at most {} messages per minute in this chat — past that, chat_send answers rate_limited with a retry time.",
-            self.max_hops, self.max_alternations, self.posts_per_minute
+             you can post at most {} messages per minute in this chat — past that, chat_send answers rate_limited with a retry time; \
+             and a turn that reports no harness activity for {} is interrupted and failed, so mention the agent again to retry.",
+            self.max_hops,
+            self.max_alternations,
+            self.posts_per_minute,
+            self.turn_deadline_label()
         )
+    }
+
+    /// The turn deadline in whole minutes, rounded up (never zero), for
+    /// presence and room notices ("stopped answering after 20 minutes").
+    pub fn turn_deadline_label(&self) -> String {
+        let minutes = self
+            .turn_deadline_ms
+            .saturating_add(59_999)
+            .checked_div(60_000)
+            .unwrap_or(1)
+            .max(1);
+        format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
     }
 
     pub fn backoff(&self, attempt: u32) -> Millis {
