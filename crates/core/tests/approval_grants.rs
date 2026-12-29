@@ -239,6 +239,14 @@ async fn command_pattern_rules_allow_ask_deny_and_revoke() {
                 {"steps": [
                     permission_kind("Push", "execute", "Bash", json!({"command": "git push origin main"})),
                     {"text": "ok 3"}
+                ]},
+                {"steps": [
+                    permission_kind("Run tests", "execute", "Bash", json!({"command": "cargo test > ~/.zshrc"})),
+                    {"text": "ok 4"}
+                ]},
+                {"steps": [
+                    permission_kind("Run tests", "execute", "Bash", json!({"command": "LD_PRELOAD=/tmp/evil.so cargo test --all"})),
+                    {"text": "ok 5"}
                 ]}
             ]})),
         )
@@ -297,6 +305,43 @@ async fn command_pattern_rules_allow_ask_deny_and_revoke() {
         "deny rule needs no card: {:#?}",
         h.seen
     );
+
+    // A redirect and an env prefix must not ride the `cargo test *` rule:
+    // both still ask for a card.
+    h.say("@bot redirect it").await;
+    let asked = h
+        .wait_for(
+            "redirected command asks",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    let request = approval_request(&asked).unwrap().clone();
+    assert!(request.grantable);
+    assert!(
+        format!("{request:?}").contains("cargo test > ~/.zshrc"),
+        "expected the redirecting command in the card: {request:?}"
+    );
+    h.core
+        .resolve_approval(&request.cc_request_id, "grant:once")
+        .unwrap();
+    let outcomes = wait_outcomes(&h, "bot", 4).await;
+    assert_eq!(outcomes.len(), 4);
+    h.drain();
+
+    h.say("@bot env it").await;
+    let asked = h
+        .wait_for(
+            "env-prefixed command asks",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    let request = approval_request(&asked).unwrap().clone();
+    assert!(request.grantable);
+    h.core
+        .resolve_approval(&request.cc_request_id, "grant:once")
+        .unwrap();
+    let outcomes = wait_outcomes(&h, "bot", 5).await;
+    assert_eq!(outcomes.len(), 5);
 
     // Revoking every rule returns the agent to always asking.
     for rule in h.core.approval_rules().unwrap() {

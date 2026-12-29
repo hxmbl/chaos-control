@@ -11,8 +11,10 @@
 //! - Grants never carry across a delegation (STRM-744): a request whose
 //!   context names a delegator is never auto-allowed and cannot be remembered.
 //! - Command patterns must match every shell segment (`&&`, `;`, pipes,
-//!   subshells, env prefixes). Anything that cannot be parsed conservatively
-//!   does not match, so the request asks.
+//!   subshells, and any leading env assignments). Unquoted redirects must be
+//!   named by the pattern — with the same operator and a concrete target — so
+//!   a trailing `*` cannot approve `cargo test > ~/.zshrc`. Anything that
+//!   cannot be parsed conservatively does not match, so the request asks.
 //! - Unknown/unclassified requests fail closed to asking.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -573,8 +575,11 @@ pub fn command_matches_exact(exact: &str, command: &str) -> bool {
     exact.trim() == command.trim()
 }
 
-/// Pattern match for a command-pattern rule: every shell segment (after
-/// leading env assignments) must match the glob (`*` any run, `?` one char).
+/// Pattern match for a command-pattern rule: every shell segment must match
+/// the glob (`*` any run, `?` one char). Leading env assignments stay part of
+/// the segment, so a pattern must name them. An unquoted redirect in a segment
+/// must be named by the pattern with the same operator and a concrete target,
+/// so `cargo test *` cannot approve `cargo test > ~/.zshrc`.
 /// Unparseable commands never match.
 pub fn command_matches_pattern(pattern: &str, command: &str) -> bool {
     let pattern = pattern.trim();
@@ -589,66 +594,96 @@ pub fn command_matches_pattern(pattern: &str, command: &str) -> bool {
     }
     segments
         .iter()
-        .all(|segment| glob_match(pattern, strip_env_prefix(segment)))
+        .all(|segment| command_segment_matches(pattern, segment))
 }
 
 /// Splits a shell command into segments at `&&`, `||`, `;`, `|`, `&`,
 /// newlines, `(`, `)`, `$(`, backticks and process substitution. Returns
 /// `None` when quotes are unbalanced, so callers fail closed.
+///
+/// Unquoted redirects stay in their segment (including the `&` of `&>`,
+/// `>&` and `<&`, which is not a background separator).
 pub fn command_segments(command: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = command.chars().collect();
     let mut segments = Vec::new();
     let mut current = String::new();
-    let mut chars = command.chars().peekable();
     let mut quote: Option<char> = None;
-    while let Some(ch) = chars.next() {
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
         if let Some(q) = quote {
             if ch == q {
                 quote = None;
+                current.push(ch);
             } else if q == '"' && ch == '\\' {
-                if let Some(next) = chars.next() {
-                    current.push(ch);
-                    current.push(next);
+                current.push(ch);
+                if i + 1 < chars.len() {
+                    i += 1;
+                    current.push(chars[i]);
                 }
-                continue;
+            } else {
+                current.push(ch);
             }
-            current.push(ch);
+            i += 1;
             continue;
         }
         match ch {
             '\'' | '"' => {
                 quote = Some(ch);
                 current.push(ch);
+                i += 1;
             }
             '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(ch);
-                    current.push(next);
+                current.push(ch);
+                if i + 1 < chars.len() {
+                    i += 1;
+                    current.push(chars[i]);
                 }
+                i += 1;
+            }
+            '&' if chars.get(i + 1) == Some(&'>') => {
+                let len = redirect_op_len(&chars[i..]);
+                for c in &chars[i..i + len] {
+                    current.push(*c);
+                }
+                i += len;
+            }
+            '>' | '<' => {
+                if chars.get(i + 1) == Some(&'(') {
+                    // Process substitution is a segment boundary.
+                    i += 2;
+                    push_segment(&mut segments, &mut current);
+                } else {
+                    let len = redirect_op_len(&chars[i..]);
+                    for c in &chars[i..i + len] {
+                        current.push(*c);
+                    }
+                    i += len;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                i += 2;
+                push_segment(&mut segments, &mut current);
             }
             '&' | '|' | ';' | '\n' | '\r' | '(' | ')' | '`' => {
                 // `&&`, `||` collapse naturally: an empty segment is skipped.
                 push_segment(&mut segments, &mut current);
-                if (ch == '&' || ch == '|') && chars.peek() == Some(&ch) {
-                    chars.next();
+                i += 1;
+                if (ch == '&' || ch == '|') && chars.get(i) == Some(&ch) {
+                    i += 1;
                 }
             }
-            '$' | '<' | '>' if chars.peek() == Some(&'(') => {
-                chars.next();
-                push_segment(&mut segments, &mut current);
+            _ => {
+                current.push(ch);
+                i += 1;
             }
-            _ => current.push(ch),
         }
     }
     if quote.is_some() {
         return None;
     }
     push_segment(&mut segments, &mut current);
-    segments
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .into()
+    Some(segments)
 }
 
 fn push_segment(segments: &mut Vec<String>, current: &mut String) {
@@ -659,30 +694,236 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
-/// Drops leading `NAME=value` env assignments from a shell segment.
-pub fn strip_env_prefix(segment: &str) -> &str {
-    let mut rest = segment.trim_start();
-    while let Some(eq) = rest.find('=') {
-        let name = &rest[..eq];
-        if name.is_empty()
-            || name
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_ascii_alphabetic() || c == '_'))
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
+/// Length in chars of the redirect operator starting at `chars[0]`, including
+/// an optional `&`/`|` suffix (`>>&`, `>&`, `>|`, `&>>`, `&>`, `<<<`, `<<-`,
+/// `<<`, `<&`, `<>`). Defaults to one char (`>`, `<`).
+fn redirect_op_len(chars: &[char]) -> usize {
+    let starts = |pat: &[char]| chars.get(..pat.len()) == Some(pat);
+    if starts(&['&', '>', '>']) || starts(&['<', '<', '<']) || starts(&['<', '<', '-']) {
+        3
+    } else if starts(&['&', '>'])
+        || starts(&['>', '>'])
+        || starts(&['>', '|'])
+        || starts(&['>', '&'])
+        || starts(&['<', '<'])
+        || starts(&['<', '&'])
+        || starts(&['<', '>'])
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn is_redirect_start(chars: &[char], i: usize) -> bool {
+    match chars.get(i) {
+        Some('>') | Some('<') => true,
+        Some('&') => chars.get(i + 1) == Some(&'>'),
+        _ => false,
+    }
+}
+
+fn is_shell_meta(ch: char) -> bool {
+    matches!(
+        ch,
+        '&' | '|' | ';' | '<' | '>' | '(' | ')' | '`' | '\n' | '\r'
+    )
+}
+
+/// One unquoted redirect clause: the operator (with any file-descriptor
+/// prefix) and its target word as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Redirect {
+    op: String,
+    target: String,
+}
+
+fn take_trailing_digit_token(text: &mut String) -> String {
+    let start = text
+        .rfind(char::is_whitespace)
+        .map(|ix| ix + 1)
+        .unwrap_or(0);
+    let token = &text[start..];
+    if !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()) {
+        let fd = token.to_string();
+        text.truncate(start);
+        fd
+    } else {
+        String::new()
+    }
+}
+
+fn parse_redirect_target(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut target = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = start;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                target.push(ch);
+                i += 1;
+            } else if q == '"' && ch == '\\' && i + 1 < chars.len() {
+                target.push(ch);
+                target.push(chars[i + 1]);
+                i += 2;
+            } else {
+                target.push(ch);
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            target.push(ch);
+            i += 1;
+        } else if ch == '\\' && i + 1 < chars.len() {
+            target.push(ch);
+            target.push(chars[i + 1]);
+            i += 2;
+        } else if ch.is_whitespace() || is_shell_meta(ch) {
+            break;
+        } else {
+            target.push(ch);
+            i += 1;
+        }
+    }
+    if quote.is_some() || target.is_empty() {
+        return None;
+    }
+    Some((target, i))
+}
+
+/// Splits a segment (or a pattern) into its base command text and its unquoted
+/// redirect clauses. Returns `None` for malformed input — unbalanced quotes, a
+/// redirect without a target, or ordinary text after a redirect — so matching
+/// fails closed.
+fn parse_redirects(text: &str) -> Option<(String, Vec<Redirect>)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut base = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                base.push(ch);
+            } else if q == '"' && ch == '\\' {
+                base.push(ch);
+                if i + 1 < chars.len() {
+                    i += 1;
+                    base.push(chars[i]);
+                }
+            } else {
+                base.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            base.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            base.push(ch);
+            if i + 1 < chars.len() {
+                i += 1;
+                base.push(chars[i]);
+            }
+            i += 1;
+            continue;
+        }
+        if (ch == '<' || ch == '>') && chars.get(i + 1) == Some(&'(') {
+            return None;
+        }
+        if is_redirect_start(&chars, i) {
             break;
         }
-        // An assignment token ends at the first whitespace.
-        let after = &rest[eq + 1..];
-        let Some(space) = after.find(char::is_whitespace) else {
-            // The whole segment is an assignment: keep it so it cannot match
-            // a real command pattern by accident.
-            break;
-        };
-        rest = after[space..].trim_start();
+        base.push(ch);
+        i += 1;
     }
-    rest
+    if quote.is_some() {
+        return None;
+    }
+    if i >= chars.len() {
+        return Some((base.trim().to_string(), Vec::new()));
+    }
+
+    let mut fd = if matches!(chars.get(i), Some('&')) {
+        String::new()
+    } else {
+        take_trailing_digit_token(&mut base)
+    };
+    let mut redirects = Vec::new();
+    loop {
+        if !is_redirect_start(&chars, i) {
+            return None;
+        }
+        let op_len = redirect_op_len(&chars[i..]);
+        let mut op = fd;
+        for c in &chars[i..i + op_len] {
+            op.push(*c);
+        }
+        i += op_len;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let (target, next) = parse_redirect_target(&chars, i)?;
+        i = next;
+        redirects.push(Redirect { op, target });
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            // Digits after a redirect are only allowed as the next redirect's
+            // file descriptor.
+            if matches!(chars.get(i), Some('>') | Some('<')) && chars.get(i + 1) != Some(&'(') {
+                fd = chars[start..i].iter().collect();
+            } else {
+                return None;
+            }
+        } else {
+            fd = String::new();
+        }
+    }
+    Some((base.trim().to_string(), redirects))
+}
+
+fn command_segment_matches(pattern: &str, segment: &str) -> bool {
+    let Some((seg_base, seg_redirects)) = parse_redirects(segment) else {
+        return false;
+    };
+    let Some((pat_base, pat_redirects)) = parse_redirects(pattern) else {
+        return false;
+    };
+    if seg_redirects.is_empty() {
+        return pat_redirects.is_empty() && glob_match(pattern, segment);
+    }
+    if pat_redirects.is_empty() || pat_redirects.len() != seg_redirects.len() {
+        return false;
+    }
+    if !glob_match(&pat_base, &seg_base) {
+        return false;
+    }
+    seg_redirects.iter().zip(&pat_redirects).all(|(seg, pat)| {
+        pat.op == seg.op
+            && pat
+                .target
+                .chars()
+                .any(|c| !matches!(c, '*' | '?' | '\'' | '"'))
+            && glob_match(&pat.target, &seg.target)
+    })
 }
 
 /// Simple glob: `*` matches any run of characters, `?` one character.
@@ -879,8 +1120,36 @@ mod tests {
             segments,
             vec!["FOO=1 cargo test", "echo done", "ls", "wc -l"]
         );
-        assert_eq!(strip_env_prefix("FOO=1 BAR=2 cargo test"), "cargo test");
-        assert_eq!(strip_env_prefix("FOO=1"), "FOO=1");
+        // Leading env assignments are not stripped: a pattern built for the
+        // bare command must not approve an injected environment.
+        assert!(!command_matches_pattern(
+            "cargo test *",
+            "FOO=1 cargo test --all"
+        ));
+        assert!(command_matches_pattern(
+            "FOO=1 cargo test *",
+            "FOO=1 cargo test --all"
+        ));
+        for command in [
+            "PATH=/tmp/evil cargo test",
+            "PATH=/tmp/evil cargo test --all",
+            "LD_PRELOAD=/tmp/evil.so cargo test",
+            "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib cargo test",
+            "RUSTFLAGS=-Zsanitizer=address cargo test",
+            "CARGO_HOME=/tmp/evil cargo test",
+            "PYTHONPATH=/tmp/evil cargo test",
+            "NODE_OPTIONS=--require=/tmp/evil.js cargo test",
+            "GIT_SSH_COMMAND=/tmp/evil cargo test",
+        ] {
+            assert!(
+                !command_matches_pattern("cargo test *", command),
+                "{command:?} must not match `cargo test *`"
+            );
+            assert!(
+                !command_matches_pattern("cargo test*", command),
+                "{command:?} must not match `cargo test*`"
+            );
+        }
         assert!(!command_matches_pattern(
             "cargo test *",
             "cargo test && rm -rf /"
@@ -898,6 +1167,91 @@ mod tests {
             "echo $(cargo test) && rm -rf /"
         ));
         assert!(!command_matches_pattern("echo *", "echo $(rm -rf / )"));
+    }
+
+    #[test]
+    fn redirects_need_to_be_named_by_the_pattern() {
+        // Every review case: a redirect is a chained operation and must not
+        // ride a trailing `*`.
+        for command in [
+            "cargo test > ~/.zshrc",
+            "cargo test >> ~/.ssh/authorized_keys",
+            "cargo test > .git/hooks/pre-commit",
+            "cargo test < /etc/shadow",
+            "cargo test >/dev/null",
+            "cargo test 2> /tmp/err",
+            "cargo test 2>/tmp/err",
+            "cargo test &> /tmp/out",
+            "cargo test &>> /tmp/out",
+            "cargo test >/dev/null 2>&1",
+            "cargo test 2>&1",
+            "cargo test <> /tmp/inout",
+            "cargo test << EOF",
+            "cargo test <<< 'data'",
+            "cargo test | tee /tmp/log > /tmp/out",
+            "cargo test > /tmp/out && rm -rf /",
+        ] {
+            assert!(
+                !command_matches_pattern("cargo test *", command),
+                "{command:?} must not match `cargo test *`"
+            );
+        }
+        // Quoted redirect characters are ordinary arguments, not redirects.
+        assert!(command_matches_pattern(
+            "cargo test *",
+            "cargo test '> not-a-redirect'"
+        ));
+        // A pattern that names the operator and a concrete target can allow
+        // that redirect, and only that target.
+        assert!(command_matches_pattern(
+            "cargo test > /tmp/out.txt",
+            "cargo test > /tmp/out.txt"
+        ));
+        assert!(command_matches_pattern(
+            "cargo test > /tmp/*",
+            "cargo test > /tmp/out.txt"
+        ));
+        assert!(!command_matches_pattern(
+            "cargo test > /tmp/*",
+            "cargo test > ~/.zshrc"
+        ));
+        assert!(!command_matches_pattern(
+            "cargo test > *",
+            "cargo test > ~/.zshrc"
+        ));
+        assert!(!command_matches_pattern(
+            "cargo test > /tmp/out.txt",
+            "cargo test >> /tmp/out.txt"
+        ));
+        assert!(command_matches_pattern(
+            "cargo test 2> /tmp/err",
+            "cargo test 2>/tmp/err"
+        ));
+        assert!(!command_matches_pattern(
+            "cargo test > /tmp/err",
+            "cargo test 2> /tmp/err"
+        ));
+        assert!(command_matches_pattern(
+            "cargo test > /tmp/out 2>&1",
+            "cargo test >/tmp/out 2>&1"
+        ));
+        // Malformed redirects fail closed.
+        assert!(!command_matches_pattern("cargo test *", "cargo test >"));
+        assert!(!command_matches_pattern("cargo test *", "cargo test > '"));
+        assert!(!command_matches_pattern(
+            "cargo test *",
+            "cargo test > /tmp/out extra"
+        ));
+        // Segments keep redirect operators whole instead of splitting `2>&1`
+        // at the `&`.
+        assert_eq!(
+            command_segments("cargo test 2>&1 &> /tmp/out").unwrap(),
+            vec!["cargo test 2>&1 &> /tmp/out"]
+        );
+        assert_eq!(
+            command_segments("FOO=1 cargo test > /tmp/a 2>/tmp/b; echo done").unwrap(),
+            vec!["FOO=1 cargo test > /tmp/a 2>/tmp/b", "echo done"]
+        );
     }
 
     #[test]
