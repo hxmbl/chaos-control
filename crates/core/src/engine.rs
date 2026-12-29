@@ -43,6 +43,21 @@ fn log_ctx(agent: MemberId, channel: ChannelId) -> LogContext {
     LogContext::new().agent(agent).channel(channel)
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn log_event(
     level: LogLevel,
     agent: MemberId,
@@ -412,6 +427,10 @@ enum Phase {
     Open,
 }
 
+/// How long dispatch waits before retrying after the host found the disk
+/// below its floor (STRM-1082).
+const DISK_RETRY_MS: Millis = 60_000;
+
 #[derive(Default, Debug)]
 struct Rt {
     phase: Phase,
@@ -457,6 +476,10 @@ struct Rt {
     ceiling_until: Option<Millis>,
     /// Presence line while held by the daily usage ceiling (STRM-1083).
     ceiling_held: Option<Arc<str>>,
+    /// Dispatch is held because the host's preflight found the disk below
+    /// its floor (STRM-1082); retried at `disk_retry_at`.
+    disk_held: bool,
+    disk_retry_at: Option<Millis>,
 }
 
 pub struct Engine {
@@ -472,6 +495,13 @@ pub struct Engine {
     /// instruction is not proof of compliance, so this is never persisted as
     /// a claim that the agent actually read the conversation.
     refresh: HashMap<(MemberId, ChannelId), ContextRefresh>,
+    /// Room-wide stop (STRM-1082): while set, no new turn is dispatched and
+    /// lifecycle states are untouched. Interrupting live sessions is the
+    /// host's job; resume pumps queued work again.
+    room_stopped: bool,
+    /// Channels that already got their one disk-floor notice (cleared when a
+    /// dispatch to the channel succeeds again).
+    disk_notified: std::collections::HashSet<ChannelId>,
 }
 
 /// How long a claim may sit with no activity from its holder before it
@@ -686,6 +716,8 @@ impl Engine {
             effects: Vec::new(),
             ping_answers: HashMap::new(),
             refresh: HashMap::new(),
+            room_stopped: false,
+            disk_notified: std::collections::HashSet::new(),
         };
         let pending = engine.store.recover(now)?;
         for (agent, channel) in pending {
@@ -1130,6 +1162,9 @@ impl Engine {
             Ok(Some(ObligationState::Ignored)) => Some(Arc::from("read, chose not to reply")),
             _ => None,
         };
+        let disk_note: Option<Arc<str>> =
+            rt.disk_held.then(|| Arc::from("disk floor: room paused"));
+        let room_note: Option<Arc<str>> = self.room_stopped.then(|| Arc::from("room stopped"));
         let presence = if let Some(red) = &rt.red {
             Some(with_suppressed(red.clone()))
         } else if busy {
@@ -1176,6 +1211,8 @@ impl Engine {
             // latest_obligation_state only returns Ignored for the latest.
             rt.ceiling_held
                 .clone()
+                .or(disk_note)
+                .or(room_note)
                 .or(note)
                 .or_else(|| rt.status.clone())
                 .or_else(ignored_note)
@@ -3953,6 +3990,125 @@ impl Engine {
         self.publish_status(agent, channel);
     }
 
+    // --- room-wide stop and disk floor (STRM-1082) ----------------------
+
+    /// Stop or resume the whole room without changing lifecycle states.
+    /// Stopping holds dispatch (new work stays queued) and returns the agents
+    /// that have a live session or an in-flight turn so the host can
+    /// interrupt them.
+    pub fn set_room_stopped(&mut self, now: Millis, stopped: bool) -> Vec<MemberId> {
+        let _ = now;
+        self.room_stopped = stopped;
+        let keys: Vec<_> = self.rt.keys().copied().collect();
+        for (agent, channel) in &keys {
+            self.publish_status(*agent, *channel);
+        }
+        if stopped {
+            let mut agents: Vec<MemberId> = self
+                .rt
+                .iter()
+                .filter_map(|((agent, channel), rt)| {
+                    let live = rt.phase == Phase::Open
+                        || self
+                            .store
+                            .in_flight_batch(*agent, *channel)
+                            .ok()
+                            .flatten()
+                            .is_some();
+                    live.then_some(*agent)
+                })
+                .collect();
+            agents.sort_unstable();
+            agents.dedup();
+            agents
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn room_stopped(&self) -> bool {
+        self.room_stopped
+    }
+
+    /// Resume the room after a stop and pump every queued (pending) batch.
+    pub fn resume_room(&mut self, now: Millis) {
+        self.room_stopped = false;
+        let mut keys: Vec<(MemberId, ChannelId)> = self.rt.keys().copied().collect();
+        if let Ok(pending) = self.store.pending_batches() {
+            for pair in pending {
+                if !keys.contains(&pair) {
+                    keys.push(pair);
+                }
+            }
+        }
+        for (agent, channel) in keys {
+            self.publish_status(agent, channel);
+            self.pump(now, agent, channel);
+        }
+    }
+
+    /// The host preflight found the disk below the floor: undo the just-made
+    /// dispatch (the batch stays pending), record one room notice per channel
+    /// episode and retry after `DISK_RETRY_MS`.
+    pub fn disk_floor_hold(
+        &mut self,
+        now: Millis,
+        agent: MemberId,
+        channel: ChannelId,
+        batch: BatchId,
+        free_bytes: u64,
+        floor_bytes: u64,
+    ) -> Result<(), PostError> {
+        let _ = self.store.requeue_batch(batch);
+        {
+            let rt = self.rt.entry((agent, channel)).or_default();
+            rt.turn_started = None;
+            rt.turn_deadline = None;
+            rt.activity = None;
+            rt.idle_since = Some(now);
+            rt.sent_in_turn.clear();
+            rt.disk_held = true;
+            rt.disk_retry_at = Some(now.saturating_add(DISK_RETRY_MS));
+        }
+        if self.disk_notified.insert(channel) {
+            let notice = format!(
+                "Room paused: disk space is below the safety floor ({} free, floor {}). No new work will start until space frees up.",
+                format_bytes(free_bytes),
+                format_bytes(floor_bytes)
+            );
+            log_event(
+                LogLevel::Warn,
+                agent,
+                channel,
+                format_args!("disk floor: free={free_bytes} floor={floor_bytes}"),
+            );
+            let _ = self.system_note(now, channel, &notice);
+        }
+        self.publish_status(agent, channel);
+        Ok(())
+    }
+
+    /// A dispatch to `channel` passed the host's disk preflight again: clear
+    /// the disk hold/notice for every agent in that channel.
+    pub fn disk_floor_cleared(&mut self, now: Millis, channel: ChannelId) {
+        let _ = now;
+        self.disk_notified.remove(&channel);
+        let agents: Vec<MemberId> = self
+            .rt
+            .iter()
+            .filter_map(|((agent, ch), rt)| {
+                (*ch == channel && (rt.disk_held || rt.disk_retry_at.is_some())).then_some(*agent)
+            })
+            .collect();
+        for agent in agents {
+            if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+                rt.disk_held = false;
+                rt.disk_retry_at = None;
+            }
+            self.publish_status(agent, channel);
+        }
+    }
+
     // ---------- delivery ----------
 
     /// Dispatches the pending batch for agent x channel if nothing is in flight
@@ -4017,6 +4173,9 @@ impl Engine {
         channel: ChannelId,
         reason: Option<&'static str>,
     ) -> Result<(), PostError> {
+        if self.room_stopped {
+            return Ok(());
+        }
         let rt = self.rt.entry((agent, channel)).or_default();
         if rt.hold_dispatch {
             return Ok(());
@@ -4025,6 +4184,9 @@ impl Engine {
             return Ok(());
         }
         if rt.retry_at.is_some_and(|t| t > now) {
+            return Ok(());
+        }
+        if rt.disk_retry_at.is_some_and(|t| t > now) {
             return Ok(());
         }
         if self.store.in_flight_batch(agent, channel)?.is_some() {
@@ -4887,7 +5049,13 @@ impl Engine {
                     .idle_since
                     .filter(|_| rt.phase == Phase::Open)
                     .map(|t| t + self.policy.idle_close_ms);
-                [rt.retry_at, idle, rt.turn_deadline, rt.ceiling_until]
+                [
+                    rt.retry_at,
+                    idle,
+                    rt.turn_deadline,
+                    rt.ceiling_until,
+                    rt.disk_retry_at,
+                ]
             })
             .flatten()
             .min();
@@ -4935,6 +5103,16 @@ impl Engine {
             if due_ceiling {
                 self.clear_ceiling_hold(agent, channel);
                 self.pump_with_reason(now, agent, channel, Some("ceiling"));
+            }
+            let due_disk = self.rt[&(agent, channel)]
+                .disk_retry_at
+                .is_some_and(|t| t <= now);
+            if due_disk {
+                self.rt
+                    .get_mut(&(agent, channel))
+                    .expect("key")
+                    .disk_retry_at = None;
+                self.pump_with_reason(now, agent, channel, Some("disk"));
             }
             let rt = &self.rt[&(agent, channel)];
             let idle_due = rt.phase == Phase::Open
