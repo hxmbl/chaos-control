@@ -337,6 +337,11 @@ pub enum AgentEvent {
     SessionUsage(SessionUsageUpdate),
     /// Harness-reported token usage for one model call.
     ModelCallUsage(ModelCallUsage),
+    /// The harness compacted the session's context (STRM-1077): the
+    /// conversation it was carrying was replaced by whatever the harness kept.
+    /// Emitted once per completed compaction; the engine also raises it from
+    /// a collapsing context-usage count when the harness reports no compaction.
+    ContextCompacted,
     /// The turn finished. `final_text` is the agent's last assistant text, a
     /// fallback-reply candidate; it is never posted on its own.
     TurnEnded {

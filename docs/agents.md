@@ -881,6 +881,19 @@ cannot overwrite it.
   per channel episode, and dispatch retries every 60 s until space frees up.
   An unknown free-space reading or an unsupported platform never blocks.
   Tests: `tests/room_stop_disk_floor.rs`.
+- **Context compaction (STRM-1077).** The v1 client advertises
+  `session.compaction`; ACP v1/v2 `compaction_update` with status `completed`
+  becomes one `AgentEvent::ContextCompacted`. A harness that reports no
+  compaction event is caught when its context window collapses to under half
+  its previous fill. On compaction the agent's presence reads
+  `context compacted`, one quiet system notice tells the room, and the agent
+  is sent one re-orientation instruction built from the record
+  (`notify::reorientation`: open claim, claimed message, worktree, branch, PR,
+  declared paths and messages since its read cursor; without a claim the
+  shorter cursor + knowledge form). The re-orientation is a synthetic turn
+  delivered after any in-flight turn ends — never a chat message, batch,
+  obligation or wake — and duplicate signals within a minute coalesce.
+  Tests: `tests/compaction.rs`.
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,

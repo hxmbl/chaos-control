@@ -835,6 +835,14 @@ async fn run(
                                 session_model.as_ref(),
                             )));
                         }
+                        v2::SessionUpdate::CompactionUpdate(update)
+                            if matches!(
+                                update.status,
+                                MaybeUndefined::Value(v2::CompactionStatus::Completed)
+                            ) && t.compactions.insert(update.compaction_id.0.to_string()) =>
+                        {
+                            out.push(AgentEvent::ContextCompacted);
+                        }
                         _ => {}
                     }
                 }
@@ -992,10 +1000,15 @@ async fn run(
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     Cmd::Prompt { turn, text, done } => {
-                        *t_main.lock().expect("lock") = Tracker {
-                            turn: Some(turn),
-                            ..Tracker::default()
-                        };
+                        {
+                            let mut t = t_main.lock().expect("lock");
+                            let compactions = std::mem::take(&mut t.compactions);
+                            *t = Tracker {
+                                turn: Some(turn),
+                                compactions,
+                                ..Tracker::default()
+                            };
+                        }
                         let sent = conn.send_request(v2::PromptRequest::new(
                             session_id.clone(),
                             vec![v2::ContentBlock::Text(v2::TextContent::new(

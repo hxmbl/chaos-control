@@ -354,6 +354,11 @@ enum Cmd {
         prompt: Arc<str>,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// The synthetic re-orientation prompt could not be delivered (STRM-1077).
+    ReorientFailed {
+        agent: MemberId,
+        channel: ChannelId,
+    },
     RemoveMember {
         project: ProjectId,
         member: MemberId,
@@ -6207,6 +6212,9 @@ impl Actor {
                     let _ = reply.send(r);
                 });
             }
+            Cmd::ReorientFailed { agent, channel } => {
+                self.engine.reorient_failed(now, agent, channel);
+            }
             Cmd::SetProtectedPaths {
                 project,
                 entries,
@@ -6600,6 +6608,46 @@ impl Actor {
                             }
                         }
                         self.engine.session_closed(agent, channel);
+                    }
+                    Effect::Reorient {
+                        agent,
+                        channel,
+                        prompt,
+                    } => {
+                        let ready = match self.slots.get(&(agent, channel)) {
+                            Some(Slot {
+                                state: SlotState::Ready { session, .. },
+                                retire: false,
+                                ..
+                            }) => Some(session.clone()),
+                            _ => None,
+                        };
+                        match ready {
+                            Some(session) => {
+                                let tx = self.tx.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = session.deliver(BatchId(-1), prompt).await {
+                                        chaos_log::log_with(
+                                            chaos_log::Level::Warn,
+                                            "chaos-core.host",
+                                            format!(
+                                                "re-orientation delivery failed: {}",
+                                                error.message
+                                            ),
+                                            chaos_log::Context::new().agent(agent).channel(channel),
+                                        );
+                                        let _ = tx.send(Cmd::ReorientFailed { agent, channel });
+                                    }
+                                });
+                            }
+                            // No live session (closed/retiring): let the engine
+                            // resume queued work; the next fresh session gets a
+                            // full orientation anyway.
+                            None => {
+                                let now = self.clock.now();
+                                self.engine.reorient_failed(now, agent, channel);
+                            }
+                        }
                     }
                     Effect::Interrupt { agent, channel } => {
                         match self.slots.get(&(agent, channel)) {
