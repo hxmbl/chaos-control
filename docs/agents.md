@@ -861,6 +861,19 @@ cannot overwrite it.
   `daily usage ceiling reached (used/limit)`, one room notice is posted that
   day, and the work resumes at the next local midnight or as soon as the
   ceiling is raised or cleared. A turn already running is never interrupted.
+- **Room-wide stop and disk floor (STRM-1082).** `Core::stop_all` holds all
+  dispatch without changing any agent's lifecycle state and interrupts every
+  live session (same confirmed/fallback-close reporting as `Core::stop`);
+  queued work stays pending. `Core::resume_all` releases the hold and pumps
+  the queued work; `Core::room_stopped` reports the state, and presence reads
+  `room stopped` while it is on. Separately, before starting a turn the host
+  checks free space on the project's volume (or the data directory) against
+  `HostConfig::disk_floor_bytes` (default 256 MiB; `0` disables). Below the
+  floor the just-dispatched batch is put back to pending, so the task stays
+  queued: presence reads `disk floor: room paused`, one room notice is posted
+  per channel episode, and dispatch retries every 60 s until space frees up.
+  An unknown free-space reading or an unsupported platform never blocks.
+  Tests: `tests/room_stop_disk_floor.rs`.
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,

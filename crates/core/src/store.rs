@@ -2164,6 +2164,29 @@ impl Store {
         }
         Ok(out)
     }
+    /// All `(agent, channel)` pairs with queued (pending) work, across the
+    /// loaded projects. Used to resume dispatch after a room-wide stop
+    /// (STRM-1082).
+    pub fn pending_batches(&self) -> Result<Vec<(MemberId, ChannelId)>> {
+        let mut out = Vec::new();
+        for project in self.projects.keys() {
+            let ag = self.project_agents(project)?;
+            let mut stmt = ag.prepare(
+                "SELECT DISTINCT agent_id, channel_id FROM batches WHERE state = 'pending'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    MemberId(row.get::<_, i64>(0)?),
+                    ChannelId(row.get::<_, i64>(1)?),
+                ))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Every channel a chat spans (`chat_members` maps chats to channels;
     /// per-chat membership state lives separately, in `chat_member_lifecycle`).
     pub fn chat_channels(&self, chat: ChatId) -> Result<Vec<ChannelId>> {

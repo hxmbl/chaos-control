@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -98,6 +98,33 @@ impl Clock for ManualClock {
 
 // ---------- config ----------
 
+/// Default preflight floor: when the volume holding the project (or the data
+/// directory) has less than this much free space, the room holds new work and
+/// warns once (STRM-1082).
+pub const DEFAULT_DISK_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Returns the bytes available to the current user on the volume holding
+/// `path`; `None` when it cannot be determined (treated as "do not block").
+pub type DiskFreeProbe = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+
+#[cfg(unix)]
+fn system_disk_free(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let bytes = st.f_bavail as u128 * st.f_frsize as u128;
+    Some(bytes.min(u64::MAX as u128) as u64)
+}
+
+#[cfg(not(unix))]
+fn system_disk_free(_path: &Path) -> Option<u64> {
+    None
+}
+
 pub struct HostConfig {
     /// SQLite file; `None` for an in-memory database.
     pub db: Option<PathBuf>,
@@ -113,6 +140,14 @@ pub struct HostConfig {
     /// keys use `protocol:harness` (for example `acp_v1:codex`);
     /// anything not listed fails closed and modes have no effect on it.
     pub mode_verified_providers: Vec<String>,
+    /// Preflight disk-space floor in bytes (0 disables the check; STRM-1082).
+    /// When the project/data volume has less free space than this, dispatch is
+    /// held (the queued batch stays pending), presence says so and one room
+    /// notice is posted per channel episode.
+    pub disk_floor_bytes: u64,
+    /// Free-space probe (tests/diagnostics). `None` uses the OS `statvfs` on
+    /// unix; unknown (`None`) never blocks.
+    pub disk_free_probe: Option<DiskFreeProbe>,
 }
 
 impl Default for HostConfig {
@@ -127,6 +162,8 @@ impl Default for HostConfig {
                 .iter()
                 .map(|p| p.to_string())
                 .collect(),
+            disk_floor_bytes: DEFAULT_DISK_FLOOR_BYTES,
+            disk_free_probe: None,
         }
     }
 }
@@ -3265,6 +3302,10 @@ impl Core {
         let mcp_url = mcp::serve(config.mcp_bind, tokens.clone(), caller)
             .await
             .map_err(|e| format!("start chat MCP server: {e}"))?;
+        let disk_floor_bytes = config.disk_floor_bytes;
+        let disk_free_probe: DiskFreeProbe = config
+            .disk_free_probe
+            .unwrap_or_else(|| Arc::new(|path: &Path| system_disk_free(path)));
         let actor = Actor {
             engine,
             clock,
@@ -3291,6 +3332,8 @@ impl Core {
             cleanup_handoffs: Vec::new(),
             shutdown_step: ShutdownStep::Idle,
             protected_paths: HashMap::new(),
+            disk_floor_bytes,
+            disk_free_probe,
         };
         tokio::spawn(actor.run(rx));
         Ok((
@@ -4899,6 +4942,50 @@ impl Core {
         })
     }
 
+    /// Stop the whole room at once (STRM-1082): hold all dispatch without
+    /// changing any agent's lifecycle state, then interrupt every live session
+    /// (with the same fallback-close reporting as [`Core::stop`]). Queued work
+    /// stays pending and resumes with [`Core::resume_all`].
+    pub async fn stop_all(&self) -> Result<Vec<(MemberId, ControlOutcome)>, String> {
+        let agents = self
+            .with_engine(|engine, now| engine.set_room_stopped(now, true))
+            .await?;
+        chaos_log::log(
+            chaos_log::Level::Info,
+            "chaos-core.host",
+            format_args!("room stop: agents={}", agents.len()),
+        );
+        let mut outcomes = Vec::new();
+        for agent in agents {
+            match self.stop(agent, LifecycleScope::Global).await {
+                Ok(outcome) => outcomes.push((agent, outcome)),
+                Err(error) => chaos_log::log(
+                    chaos_log::Level::Warn,
+                    "chaos-core.host",
+                    format_args!("room stop: could not interrupt agent {agent}: {error}"),
+                ),
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Resume dispatch after [`Core::stop_all`] and pump queued work.
+    pub async fn resume_all(&self) -> Result<(), String> {
+        self.with_engine(|engine, now| engine.resume_room(now))
+            .await?;
+        chaos_log::log(
+            chaos_log::Level::Info,
+            "chaos-core.host",
+            "room stop: resumed",
+        );
+        Ok(())
+    }
+
+    /// Whether the room-wide stop is currently in effect.
+    pub async fn room_stopped(&self) -> Result<bool, String> {
+        self.with_engine(|engine, _| engine.room_stopped()).await
+    }
+
     /// Force sleep: interrupt first, then persist Sleeping at the selected
     /// scope. A user-forced sleep beats the agent's wake preference and is not
     /// cleared by global activation.
@@ -5223,6 +5310,9 @@ struct Actor {
     /// Shared protected-path policies per project. Open sessions hold a clone
     /// of the handle, so user additions take effect on their next operation.
     protected_paths: HashMap<ProjectId, ProtectedPathsHandle>,
+    /// Disk-space preflight floor and probe (STRM-1082).
+    disk_floor_bytes: u64,
+    disk_free_probe: DiskFreeProbe,
 }
 
 /// Shutdown step machine (#207): the Shutdown command re-enters itself after
@@ -6686,7 +6776,52 @@ impl Actor {
         self.schedule_revalidation(attempt + 1, revalidation_delay(attempt));
     }
 
+    /// Free bytes on the volume holding the channel's project (or the
+    /// default cwd when it has no folder / the probe cannot tell).
+    fn disk_free_for_channel(&self, channel: ChannelId) -> Option<u64> {
+        let root = self
+            .engine
+            .store()
+            .project_for_channel(channel)
+            .and_then(|project| self.engine.store().project(&project).ok().flatten())
+            .and_then(|project| project.root_path);
+        if let Some(root) = root.as_deref() {
+            let root = Path::new(root);
+            if root.exists()
+                && let Some(free) = (self.disk_free_probe)(root)
+            {
+                return Some(free);
+            }
+        }
+        (self.disk_free_probe)(&self.default_cwd)
+    }
+
+    fn disk_blocked(&self, channel: ChannelId) -> Option<(u64, u64)> {
+        if self.disk_floor_bytes == 0 {
+            return None;
+        }
+        let free = self.disk_free_for_channel(channel)?;
+        (free < self.disk_floor_bytes).then_some((free, self.disk_floor_bytes))
+    }
+
     fn dispatch(&mut self, d: Dispatch) {
+        // STRM-1082: preflight disk-space floor before starting a turn.
+        if let Some((free, floor)) = self.disk_blocked(d.channel) {
+            let now = self.clock.now();
+            if let Err(error) = self
+                .engine
+                .disk_floor_hold(now, d.agent, d.channel, d.batch, free, floor)
+            {
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "chaos-core.host",
+                    format!("disk floor hold failed: {error}"),
+                    chaos_log::Context::new().agent(d.agent).channel(d.channel),
+                );
+            }
+            return;
+        }
+        self.engine.disk_floor_cleared(self.clock.now(), d.channel);
         let key = (d.agent, d.channel);
         // A session on a replaced adapter is between turns now: close it and
         // open this turn on the agent's current adapter (STRM-857).
