@@ -4466,6 +4466,43 @@ impl Engine {
         self.publish_status(agent, channel);
     }
 
+    /// The host removed a session that reported `Exited`: settle any batch
+    /// still in flight on it so nothing is left with no consumer (STRM-927).
+    /// A zero-backoff retry can be dispatched by the `TurnFailed` that
+    /// precedes `Exited`, before the host removes the slot, and its
+    /// `DeliverFailed` is then dropped by epoch. A batch still `Dispatched`
+    /// was never accepted, so it fails delivery and retries on a fresh
+    /// session; a batch `Accepted` without a terminal event fails after
+    /// acceptance like any other stopped turn. Call after removing the slot
+    /// so a retry opened by the failure does not reuse the exiting session.
+    pub fn session_exited(
+        &mut self,
+        now: Millis,
+        agent: MemberId,
+        channel: ChannelId,
+        error: Option<&str>,
+    ) {
+        let Ok(Some(batch)) = self.store.in_flight_batch(agent, channel) else {
+            return;
+        };
+        let message = error.unwrap_or("session exited before accepting the batch");
+        match batch.state {
+            BatchState::Dispatched => self.not_accepted(
+                now,
+                agent,
+                channel,
+                batch.id,
+                AgentErrorKind::Transport,
+                message,
+            ),
+            BatchState::Accepted => {
+                let err = AgentError::new(AgentErrorKind::Transport, message);
+                self.failed_after_accept(now, agent, channel, batch.id, &err);
+            }
+            _ => {}
+        }
+    }
+
     /// Holds (or releases) dispatch of queued work for `agent` x `channel`.
     /// Stop-and-check sets this across the interrupt-to-instruction window:
     /// the interrupt's late cancel result settles and pumps on its own, and
