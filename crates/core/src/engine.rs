@@ -5124,6 +5124,7 @@ impl Engine {
             .flatten()
             .is_some();
         let phase = self.rt.entry((agent, channel)).or_default().phase;
+        let deadline_ms = self.policy.turn_deadline_ms;
         let mut reorient_now = false;
         {
             let rt = self.rt.entry((agent, channel)).or_default();
@@ -5139,6 +5140,13 @@ impl Engine {
                 } else {
                     rt.reorienting = true;
                     rt.reorient_pending = false;
+                    // The synthetic turn is bounded by the same turn deadline
+                    // as ordinary work, and its activity keeps that deadline
+                    // fresh; clearing idle_since keeps the idle-close timer
+                    // from closing the session mid-turn (STRM-1075/1077).
+                    rt.idle_since = None;
+                    rt.turn_started = Some(now);
+                    rt.turn_deadline = Some(now.saturating_add(deadline_ms));
                     reorient_now = true;
                 }
             } else {
@@ -5172,6 +5180,7 @@ impl Engine {
 
     /// Sends the deferred re-orientation once the in-flight turn is over.
     fn start_deferred_reorient(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
+        let deadline_ms = self.policy.turn_deadline_ms;
         let start = {
             let rt = self.rt.entry((agent, channel)).or_default();
             if !rt.reorient_pending || rt.reorienting || rt.phase != Phase::Open {
@@ -5179,6 +5188,9 @@ impl Engine {
             } else {
                 rt.reorient_pending = false;
                 rt.reorienting = true;
+                rt.idle_since = None;
+                rt.turn_started = Some(now);
+                rt.turn_deadline = Some(now.saturating_add(deadline_ms));
                 true
             }
         };
@@ -5191,19 +5203,22 @@ impl Engine {
             channel,
             prompt,
         });
-        let _ = now;
         self.publish_status(agent, channel);
     }
 
     /// The synthetic re-orientation turn ended; resume queued work.
     fn reorient_finished(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
         let was = match self.rt.get_mut(&(agent, channel)) {
-            Some(rt) => {
-                let was = rt.reorienting;
+            Some(rt) if rt.reorienting => {
                 rt.reorienting = false;
-                was
+                rt.turn_started = None;
+                rt.turn_deadline = None;
+                rt.activity = None;
+                rt.status = None;
+                rt.idle_since = Some(now);
+                true
             }
-            None => false,
+            _ => false,
         };
         if was {
             self.publish_status(agent, channel);
@@ -5215,6 +5230,13 @@ impl Engine {
     /// stop holding dispatch so queued work is not stranded.
     pub fn reorient_failed(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
         if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+            if rt.reorienting {
+                rt.turn_started = None;
+                rt.turn_deadline = None;
+                rt.activity = None;
+                rt.status = None;
+                rt.idle_since = Some(now);
+            }
             rt.reorienting = false;
             rt.reorient_pending = false;
         }
@@ -5344,7 +5366,27 @@ impl Engine {
     /// clears the red state and tries again.
     fn turn_timed_out(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
         let Ok(Some(batch)) = self.store.in_flight_batch(agent, channel) else {
-            if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+            // A synthetic re-orientation turn (STRM-1077) has no batch of its
+            // own. Stop holding dispatch and interrupt the silent session;
+            // its terminal event resumes queued work.
+            let reorienting = self
+                .rt
+                .get(&(agent, channel))
+                .is_some_and(|rt| rt.reorienting);
+            if reorienting {
+                if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+                    rt.reorienting = false;
+                    rt.reorient_pending = false;
+                    rt.turn_started = None;
+                    rt.turn_deadline = None;
+                    rt.activity = None;
+                    rt.status = None;
+                    rt.idle_since = Some(now);
+                }
+                log_event(LogLevel::Warn, agent, channel, "re-orientation timed out");
+                self.publish_status(agent, channel);
+                self.effects.push(Effect::Interrupt { agent, channel });
+            } else if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
                 rt.turn_deadline = None;
             }
             return;

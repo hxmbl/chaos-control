@@ -892,7 +892,10 @@ cannot overwrite it.
   declared paths and messages since its read cursor; without a claim the
   shorter cursor + knowledge form). The re-orientation is a synthetic turn
   delivered after any in-flight turn ends — never a chat message, batch,
-  obligation or wake — and duplicate signals within a minute coalesce.
+  obligation or wake — and duplicate signals within a minute coalesce. Like
+  ordinary work it is bounded by the turn deadline (harness activity resets
+  it) and clears the idle clock while it runs; a silent re-orientation is
+  interrupted at the deadline so queued work is not stranded.
   Tests: `tests/compaction.rs`.
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).

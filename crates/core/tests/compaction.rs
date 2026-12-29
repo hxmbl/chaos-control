@@ -10,10 +10,14 @@ use std::time::Duration;
 use chaos_core::{
     engine::CoreEvent,
     mcp::Scope,
-    types::{MemberId, Origin},
+    types::{MemberId, Millis, Origin},
 };
 use common::*;
 use serde_json::json;
+
+/// The default idle-close and turn-deadline policy values.
+const IDLE_CLOSE: Millis = 10 * 60 * 1000;
+const TURN_DEADLINE: Millis = 20 * 60 * 1000;
 
 fn scope(h: &Harness, agent: MemberId) -> Scope {
     Scope {
@@ -187,4 +191,101 @@ async fn collapsing_context_usage_triggers_the_fallback_reorientation() {
         .collect();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].body.contains("context was compacted"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reorientation_gets_a_turn_deadline_and_clears_the_idle_clock() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                {"steps": [
+                    {"text": "working"},
+                    {"compaction": {"id": "c1", "status": "completed"}},
+                    {"text": "done"}
+                ]},
+                {"steps": [{"gate": "never"}]},
+                {"steps": [send_reply("resumed")]}
+            ]})),
+        )
+        .await;
+    h.say("@bot report").await;
+    wait_prompts(&h, "bot", 2).await;
+    h.quiesce().await;
+
+    // The re-orientation is a turn in flight: the idle clock must not close
+    // its session ten minutes in.
+    h.advance(IDLE_CLOSE).await;
+    {
+        let observed = h.fake("bot").observed.lock().unwrap();
+        assert!(
+            observed.closed.is_empty(),
+            "idle close killed the re-orientation: {observed:?}"
+        );
+        assert_eq!(observed.cancels, 0);
+    }
+
+    // Queued chat work waits for the re-orientation to settle.
+    let ping = h.say("@bot still there?").await;
+    h.quiesce().await;
+    assert_eq!(
+        h.prompts("bot").len(),
+        2,
+        "dispatch waits for the re-orientation"
+    );
+
+    // Nothing times out before the full turn deadline from the re-orientation
+    // start; at the deadline the silent turn is interrupted and its terminal
+    // event lets the queued ping run.
+    h.advance(TURN_DEADLINE - IDLE_CLOSE - 1).await;
+    assert_eq!(h.fake("bot").observed.lock().unwrap().cancels, 0);
+    h.advance(1).await;
+    wait_prompts(&h, "bot", 3).await;
+    let reply = h
+        .wait_message("reply after re-orientation timeout", Some(bot.id))
+        .await;
+    assert_eq!(reply.reply_to, Some(ping.id));
+    assert_eq!(&*reply.body, "resumed");
+    assert_eq!(h.fake("bot").observed.lock().unwrap().cancels, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_during_reorientation_resets_its_deadline() {
+    let mut h = Harness::new().await;
+    let _bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                {"steps": [
+                    {"text": "working"},
+                    {"compaction": {"id": "c1", "status": "completed"}},
+                    {"text": "done"}
+                ]},
+                {"steps": [
+                    {"gate": "activity"},
+                    {"tool_call": "re-orienting"},
+                    {"gate": "never"}
+                ]}
+            ]})),
+        )
+        .await;
+    h.say("@bot report").await;
+    wait_prompts(&h, "bot", 2).await;
+
+    // Near the original deadline the re-orientation reports harness
+    // activity; that resets its deadline from the moment of the activity.
+    h.advance(TURN_DEADLINE - 60_000).await;
+    h.fake("bot").gates.open("activity");
+    h.quiesce().await;
+    h.advance(120_000).await;
+    assert_eq!(
+        h.fake("bot").observed.lock().unwrap().cancels,
+        0,
+        "activity during the re-orientation resets its deadline"
+    );
+    h.advance(TURN_DEADLINE - 120_000 - 1).await;
+    assert_eq!(h.fake("bot").observed.lock().unwrap().cancels, 0);
+    h.advance(1).await;
+    assert_eq!(h.fake("bot").observed.lock().unwrap().cancels, 1);
 }
