@@ -1191,6 +1191,13 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
     cargo test -p chaos-core --test replay live -- --ignored --nocapture
   ```
 
+- `tests/contract_probe.rs`: harness wire-contract probe (STRM-1003). Small
+  scrubbed fixtures per harness and transport (OpenCode native SSE, OpenCode
+  ACP, Vibe ACP) under `tests/fixtures/contracts/`; the test checks every
+  field path each mapper reads and fails with the fields actually present
+  when one disappears from a fixture. ACP fixtures also parse through the
+  shared v1 types, and the native OpenCode fixture is mapped through
+  `EventMapper` in `opencode_v2.rs`.
 - `tests/v2.rs`: the v2 draft client path (`acp_v2.rs`) against the fake in
   v2 mode: negotiation without fallback, replies through the chat tools,
   keyed message and tool-call upserts feeding the final text, permission

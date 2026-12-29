@@ -2408,6 +2408,109 @@ mod tests {
     }
 
     #[test]
+    fn contract_fixture_maps_through_the_event_mapper() {
+        use crate::adapter::ToolActivity;
+        let fixture = include_str!("../tests/fixtures/contracts/opencode-native-sse.ndjson");
+        let lines: Vec<&str> = fixture.lines().filter(|l| !l.trim().is_empty()).collect();
+        let frame_for = |event: &str| {
+            let needle = format!(r#""type":"{event}""#);
+            let line = lines
+                .iter()
+                .find(|line| line.contains(&needle))
+                .unwrap_or_else(|| panic!("fixture has no `{event}` frame"));
+            SseFrame {
+                event: None,
+                data: (*line).to_owned(),
+            }
+        };
+        let mut mapper = EventMapper {
+            session: Some("ses_contract".into()),
+            ..EventMapper::default()
+        };
+        mapper.begin(BatchId(1));
+
+        let reasoning = frame_for("session.reasoning.started");
+        mapper.observe(&reasoning);
+        assert!(matches!(
+            mapper.handle(&reasoning).as_slice(),
+            [AgentEvent::Activity { label }] if &**label == "thinking"
+        ));
+
+        let started = frame_for("session.tool.input.started");
+        mapper.observe(&started);
+        assert!(mapper.handle(&started).is_empty());
+        let called = frame_for("session.tool.called");
+        mapper.observe(&called);
+        assert!(
+            matches!(
+                mapper.handle(&called).as_slice(),
+                [
+                    AgentEvent::ToolActivity {
+                        kind: ToolActivity::Read,
+                        ..
+                    },
+                    AgentEvent::Activity { label },
+                ] if &**label == "reading a file"
+            ),
+            "the tool name must come from session.tool.input.started.name"
+        );
+        assert_eq!(
+            mapper.tool_arguments.get("call_contract"),
+            Some(&serde_json::json!({"path": "Cargo.toml"})),
+            "tool arguments must come from session.tool.called.input"
+        );
+
+        assert!(mapper.handle(&frame_for("session.text.delta")).is_empty());
+        assert!(mapper.handle(&frame_for("session.text.ended")).is_empty());
+        match mapper
+            .handle(&frame_for("session.execution.succeeded"))
+            .as_slice()
+        {
+            [
+                AgentEvent::TurnEnded {
+                    turn,
+                    outcome: TurnOutcome::Completed,
+                    final_text,
+                },
+            ] => {
+                assert_eq!(*turn, BatchId(1));
+                assert_eq!(&**final_text, "pong");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+
+        mapper.begin(BatchId(2));
+        match mapper
+            .handle(&frame_for("session.execution.failed"))
+            .as_slice()
+        {
+            [
+                AgentEvent::TurnFailed {
+                    turn,
+                    accepted: true,
+                    error,
+                },
+            ] => {
+                assert_eq!(*turn, BatchId(2));
+                assert!(error.message.contains("upstream failed"));
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+
+        mapper.begin(BatchId(3));
+        assert!(matches!(
+            mapper
+                .handle(&frame_for("session.execution.interrupted"))
+                .as_slice(),
+            [AgentEvent::TurnEnded {
+                turn,
+                outcome: TurnOutcome::Cancelled,
+                ..
+            }] if *turn == BatchId(3)
+        ));
+    }
+
+    #[test]
     fn parses_model_list_from_api_response() {
         let models = parse_model_list(serde_json::json!({
             "location": {"directory": "/tmp"},
