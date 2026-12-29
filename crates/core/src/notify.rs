@@ -247,6 +247,92 @@ pub fn compose(
     Ok(out)
 }
 
+/// Re-orientation prompt after a harness context compaction (STRM-1077).
+///
+/// The agent's earlier conversation was shortened by the harness; this is a
+/// runtime instruction (never a chat message, batch, obligation or wake) that
+/// rebuilds enough of the thread from the record: with an open claim it
+/// carries the claim, its message, worktree/branch/PR and messages since the
+/// agent's read cursor; without one it uses the shorter cursor + knowledge
+/// form. The knowledge hint names no topics (peer-supplied text).
+pub fn reorientation(
+    store: &Store,
+    agent: MemberId,
+    channel: ChannelId,
+) -> rusqlite::Result<String> {
+    let ch = store.channel(channel)?.map(|c| c.name).unwrap_or_default();
+    let cursor = store.cursor(agent, channel)?;
+    let head = store.head_seq(channel)?;
+    let claim = store
+        .open_claims(channel)?
+        .into_iter()
+        .find(|c| c.agent == agent);
+    let knowledge_hint = (|| -> Option<String> {
+        let project = store.channel(channel).ok().flatten()?.project;
+        let root = store.project(&project).ok().flatten()?.root_path?;
+        let root = std::path::absolute(root.as_ref()).ok()?;
+        crate::knowledge::hint(&root)
+    })();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "[chaos-control] #{ch} · context compacted — your earlier conversation was shortened by the harness, so some of your thread may be lost."
+    );
+    if let Some(claim) = claim {
+        let msg = store.message(claim.message)?;
+        let seq = msg.as_ref().map(|m| m.seq).unwrap_or(0);
+        let _ = writeln!(out, "Re-orient from the record before continuing:");
+        let _ = writeln!(
+            out,
+            "- Your open claim: #{} id:{} (claim {}).",
+            seq, claim.message, claim.id
+        );
+        if let Some(m) = &msg {
+            let (body, _) = clip(&m.body, MAX_BODY_CHARS);
+            let _ = writeln!(out, "  Message: {body}");
+        }
+        if let Some(worktree) = &claim.worktree_path {
+            let _ = writeln!(out, "  Worktree: {worktree}");
+        }
+        if let Some(branch) = &claim.branch {
+            let _ = writeln!(out, "  Branch: {branch}");
+        }
+        if let Some(pr) = &claim.pr {
+            let _ = writeln!(out, "  PR: {pr}");
+        }
+        if !claim.paths.is_empty() {
+            let paths: Vec<&str> = claim.paths.iter().map(|p| p.as_ref()).collect();
+            let _ = writeln!(out, "  Declared paths: {}", paths.join(", "));
+        }
+        let since = store.messages_between(channel, cursor.read_through, head, 10)?;
+        if !since.is_empty() {
+            let _ = writeln!(
+                out,
+                "Messages since your read cursor (after seq {}):",
+                cursor.read_through
+            );
+            for m in &since {
+                let _ = writeln!(out, "{}", line(store, m, 600));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "Your read cursor is seq {}; the channel head is seq {}. Use chat_read or chat_context for more before acting, and check whether anything already settled.",
+            cursor.read_through, head
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "You have no open claim. Your read cursor is seq {} (channel head is seq {}). Use chat_read (after_seq={}) to catch up on what you missed, and chat_context for the room roster.",
+            cursor.read_through, head, cursor.read_through
+        );
+    }
+    if let Some(hint) = knowledge_hint {
+        let _ = writeln!(out, "- {hint}");
+    }
+    Ok(out)
+}
+
 /// Room norms, sent once at the start of a session. `policy` supplies
 /// the limits line (STRM-1009), so the numbers agents are told are the
 /// numbers the engine enforces.

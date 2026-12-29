@@ -114,6 +114,14 @@ pub enum Effect {
     /// Interrupt the turn in flight for agent x channel (turn deadline,
     /// STRM-1075). An opening session is cancelled instead.
     Interrupt { agent: MemberId, channel: ChannelId },
+    /// Deliver a re-orientation instruction after a context compaction
+    /// (STRM-1077): sent straight to the agent's live session as a synthetic
+    /// turn, never as a chat message, batch or obligation.
+    Reorient {
+        agent: MemberId,
+        channel: ChannelId,
+        prompt: Arc<str>,
+    },
     /// Tell the UI.
     Event(Box<CoreEvent>),
 }
@@ -480,6 +488,16 @@ struct Rt {
     /// its floor (STRM-1082); retried at `disk_retry_at`.
     disk_held: bool,
     disk_retry_at: Option<Millis>,
+    /// The harness compacted this session's context (STRM-1077); shown as
+    /// "context compacted" until the next session opens.
+    compacted: bool,
+    /// A re-orientation prompt is waiting for the in-flight turn to finish.
+    reorient_pending: bool,
+    /// A re-orientation prompt is in flight; dispatch waits for it (STRM-1077).
+    reorienting: bool,
+    /// When the last compaction was handled, so an explicit harness event
+    /// and the usage-drop fallback count as one compaction (STRM-1077).
+    last_compact_at: Option<Millis>,
 }
 
 pub struct Engine {
@@ -1165,6 +1183,7 @@ impl Engine {
         let disk_note: Option<Arc<str>> =
             rt.disk_held.then(|| Arc::from("disk floor: room paused"));
         let room_note: Option<Arc<str>> = self.room_stopped.then(|| Arc::from("room stopped"));
+        let compacted_note: Option<Arc<str>> = rt.compacted.then(|| Arc::from("context compacted"));
         let presence = if let Some(red) = &rt.red {
             Some(with_suppressed(red.clone()))
         } else if busy {
@@ -1181,7 +1200,10 @@ impl Engine {
             // STRM-766: after restart the in-memory note is gone, but the
             // persisted ignored-obligation outcome is not. Keep showing it
             // during a busy turn too (error/red precedence stays above).
-            let note = note.clone().or_else(ignored_note);
+            let note = note
+                .clone()
+                .or_else(|| compacted_note.clone())
+                .or_else(ignored_note);
             Some(match (working, &note) {
                 // A bare "working" status takes the `working:` form, the one
                 // the app still reads as a turn in flight.
@@ -1213,6 +1235,7 @@ impl Engine {
                 .clone()
                 .or(disk_note)
                 .or(room_note)
+                .or(compacted_note)
                 .or(note)
                 .or_else(|| rt.status.clone())
                 .or_else(ignored_note)
@@ -4177,7 +4200,7 @@ impl Engine {
             return Ok(());
         }
         let rt = self.rt.entry((agent, channel)).or_default();
-        if rt.hold_dispatch {
+        if rt.hold_dispatch || rt.reorienting {
             return Ok(());
         }
         if rt.red.is_some() || rt.failures >= self.policy.max_failures {
@@ -4372,6 +4395,10 @@ impl Engine {
         );
         let rt = self.rt.entry((agent, channel)).or_default();
         rt.phase = Phase::Open;
+        rt.compacted = false;
+        rt.reorient_pending = false;
+        rt.reorienting = false;
+        rt.last_compact_at = None;
         rt.idle_since = Some(now);
         rt.runtime = info.agent_name.clone();
         if let Some(note) = &info.model_note {
@@ -4432,6 +4459,10 @@ impl Engine {
         rt.idle_since = None;
         rt.turn_started = None;
         rt.turn_deadline = None;
+        rt.compacted = false;
+        rt.reorient_pending = false;
+        rt.reorienting = false;
+        rt.last_compact_at = None;
         self.publish_status(agent, channel);
     }
 
@@ -4521,6 +4552,12 @@ impl Engine {
                 );
             }
             AgentEvent::SessionUsage(update) => {
+                let prev_used = self
+                    .store
+                    .session_usage(agent, channel)
+                    .ok()
+                    .flatten()
+                    .and_then(|u| u.used_tokens);
                 match self
                     .store
                     .record_session_usage(agent, channel, &update, now)
@@ -4554,6 +4591,15 @@ impl Engine {
                                     "usage session model={model} context_used={used} context_size={size} cost={cost} cumulative_tokens={cumulative}"
                                 ),
                             );
+                            // STRM-1077 fallback: a harness that reports no
+                            // compaction event still shows its context window
+                            // collapsing to under half its previous fill.
+                            if let (Some(prev), Some(next)) = (prev_used, usage.used_tokens)
+                                && prev >= 1_000
+                                && next.saturating_mul(2) <= prev
+                            {
+                                self.on_context_compacted(now, agent, channel);
+                            }
                         }
                     }
                     Err(e) => log_event(
@@ -4598,11 +4644,17 @@ impl Engine {
                     ),
                 }
             }
+            AgentEvent::ContextCompacted => self.on_context_compacted(now, agent, channel),
             AgentEvent::TurnEnded {
                 turn,
                 outcome,
                 final_text: _,
             } => {
+                if turn.0 < 0 {
+                    // A synthetic re-orientation turn (STRM-1077) ended.
+                    self.reorient_finished(now, agent, channel);
+                    return;
+                }
                 self.accepted(now, agent, channel, turn);
                 if let Err(e) = self.settle(now, agent, channel, turn, &outcome, false) {
                     self.rt.entry((agent, channel)).or_default().note =
@@ -4614,12 +4666,24 @@ impl Engine {
                 turn,
                 accepted: false,
                 error,
-            } => self.not_accepted(now, agent, channel, turn, error.kind, &error.message),
+            } => {
+                if turn.0 < 0 {
+                    self.reorient_finished(now, agent, channel);
+                    return;
+                }
+                self.not_accepted(now, agent, channel, turn, error.kind, &error.message)
+            }
             AgentEvent::TurnFailed {
                 turn,
                 accepted: true,
                 error,
-            } => self.failed_after_accept(now, agent, channel, turn, &error),
+            } => {
+                if turn.0 < 0 {
+                    self.reorient_finished(now, agent, channel);
+                    return;
+                }
+                self.failed_after_accept(now, agent, channel, turn, &error)
+            }
             AgentEvent::Exited { error } => {
                 if error.is_some() {
                     log_event(LogLevel::Warn, agent, channel, "agent exited unexpectedly");
@@ -5034,8 +5098,160 @@ impl Engine {
             ),
             log_ctx(agent, channel).turn(turn),
         );
+        self.start_deferred_reorient(now, agent, channel);
         self.publish_status(agent, channel);
         Ok(())
+    }
+
+    // ---------- context compaction (STRM-1077) ----------
+
+    /// The harness compacted `agent`'s context: mark presence, tell the room
+    /// once and re-orient the agent from the record. Explicit harness events
+    /// and the collapsing-context fallback within a minute count as one.
+    fn on_context_compacted(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
+        const COMPACT_COALESCE_MS: Millis = 60_000;
+        if let Some(rt) = self.rt.get(&(agent, channel))
+            && rt
+                .last_compact_at
+                .is_some_and(|t| now.saturating_sub(t) < COMPACT_COALESCE_MS)
+        {
+            return;
+        }
+        let busy = self
+            .store
+            .in_flight_batch(agent, channel)
+            .ok()
+            .flatten()
+            .is_some();
+        let phase = self.rt.entry((agent, channel)).or_default().phase;
+        let deadline_ms = self.policy.turn_deadline_ms;
+        let mut reorient_now = false;
+        {
+            let rt = self.rt.entry((agent, channel)).or_default();
+            rt.compacted = true;
+            rt.last_compact_at = Some(now);
+            if busy {
+                // A turn is running: deliver the re-orientation right after
+                // it settles, before dispatching anything queued.
+                rt.reorient_pending = true;
+            } else if phase == Phase::Open {
+                if rt.reorienting {
+                    rt.reorient_pending = true;
+                } else {
+                    rt.reorienting = true;
+                    rt.reorient_pending = false;
+                    // The synthetic turn is bounded by the same turn deadline
+                    // as ordinary work, and its activity keeps that deadline
+                    // fresh; clearing idle_since keeps the idle-close timer
+                    // from closing the session mid-turn (STRM-1075/1077).
+                    rt.idle_since = None;
+                    rt.turn_started = Some(now);
+                    rt.turn_deadline = Some(now.saturating_add(deadline_ms));
+                    reorient_now = true;
+                }
+            } else {
+                // No live session: the next fresh session gets a full
+                // orientation anyway.
+                rt.reorient_pending = false;
+            }
+        }
+        self.publish_status(agent, channel);
+        if reorient_now {
+            let prompt = self.reorient_prompt(agent, channel);
+            self.effects.push(Effect::Reorient {
+                agent,
+                channel,
+                prompt,
+            });
+        }
+        let handle = self
+            .store
+            .member(agent)
+            .ok()
+            .flatten()
+            .map(|m| m.handle)
+            .unwrap_or_else(|| Arc::from("agent"));
+        let notice = format!(
+            "@{handle}'s context was compacted; it may have lost its thread of the work and is being re-oriented from the room record."
+        );
+        let _ = self.system_note(now, channel, &notice);
+        log_event(LogLevel::Info, agent, channel, "context compacted");
+    }
+
+    /// Sends the deferred re-orientation once the in-flight turn is over.
+    fn start_deferred_reorient(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
+        let deadline_ms = self.policy.turn_deadline_ms;
+        let start = {
+            let rt = self.rt.entry((agent, channel)).or_default();
+            if !rt.reorient_pending || rt.reorienting || rt.phase != Phase::Open {
+                false
+            } else {
+                rt.reorient_pending = false;
+                rt.reorienting = true;
+                rt.idle_since = None;
+                rt.turn_started = Some(now);
+                rt.turn_deadline = Some(now.saturating_add(deadline_ms));
+                true
+            }
+        };
+        if !start {
+            return;
+        }
+        let prompt = self.reorient_prompt(agent, channel);
+        self.effects.push(Effect::Reorient {
+            agent,
+            channel,
+            prompt,
+        });
+        self.publish_status(agent, channel);
+    }
+
+    /// The synthetic re-orientation turn ended; resume queued work.
+    fn reorient_finished(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
+        let was = match self.rt.get_mut(&(agent, channel)) {
+            Some(rt) if rt.reorienting => {
+                rt.reorienting = false;
+                rt.turn_started = None;
+                rt.turn_deadline = None;
+                rt.activity = None;
+                rt.status = None;
+                rt.idle_since = Some(now);
+                true
+            }
+            _ => false,
+        };
+        if was {
+            self.publish_status(agent, channel);
+        }
+        self.pump(now, agent, channel);
+    }
+
+    /// The host could not deliver the re-orientation (no live session);
+    /// stop holding dispatch so queued work is not stranded.
+    pub fn reorient_failed(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
+        if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+            if rt.reorienting {
+                rt.turn_started = None;
+                rt.turn_deadline = None;
+                rt.activity = None;
+                rt.status = None;
+                rt.idle_since = Some(now);
+            }
+            rt.reorienting = false;
+            rt.reorient_pending = false;
+        }
+        self.publish_status(agent, channel);
+        self.pump(now, agent, channel);
+    }
+
+    fn reorient_prompt(&self, agent: MemberId, channel: ChannelId) -> Arc<str> {
+        notify::reorientation(&self.store, agent, channel)
+            .map(Arc::from)
+            .unwrap_or_else(|_| {
+                Arc::from(
+                    "[chaos-control] context compacted — re-orient from chat_context and chat_read before continuing.",
+                )
+            })
     }
 
     // ---------- time ----------
@@ -5150,7 +5366,27 @@ impl Engine {
     /// clears the red state and tries again.
     fn turn_timed_out(&mut self, now: Millis, agent: MemberId, channel: ChannelId) {
         let Ok(Some(batch)) = self.store.in_flight_batch(agent, channel) else {
-            if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+            // A synthetic re-orientation turn (STRM-1077) has no batch of its
+            // own. Stop holding dispatch and interrupt the silent session;
+            // its terminal event resumes queued work.
+            let reorienting = self
+                .rt
+                .get(&(agent, channel))
+                .is_some_and(|rt| rt.reorienting);
+            if reorienting {
+                if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+                    rt.reorienting = false;
+                    rt.reorient_pending = false;
+                    rt.turn_started = None;
+                    rt.turn_deadline = None;
+                    rt.activity = None;
+                    rt.status = None;
+                    rt.idle_since = Some(now);
+                }
+                log_event(LogLevel::Warn, agent, channel, "re-orientation timed out");
+                self.publish_status(agent, channel);
+                self.effects.push(Effect::Interrupt { agent, channel });
+            } else if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
                 rt.turn_deadline = None;
             }
             return;

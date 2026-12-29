@@ -585,6 +585,9 @@ pub(crate) struct Tracker {
     /// Tool call fields seen this turn, keyed by tool call id, so a
     /// permission ask that is a patch can still resolve the target path.
     pub tool_calls: std::collections::HashMap<String, TrackedToolCall>,
+    /// Compaction ids already reported complete this session (STRM-1077), so
+    /// in-progress/completed upserts emit `ContextCompacted` exactly once.
+    pub compactions: std::collections::HashSet<String>,
 }
 
 /// Protocol-neutral tool-call details used to classify a permission request's
@@ -1643,6 +1646,12 @@ async fn run_v1(
                                 session_model.as_ref(),
                             )));
                         }
+                        v1::SessionUpdate::CompactionUpdate(update)
+                            if update.status == v1::CompactionStatus::Completed
+                                && t.compactions.insert(update.compaction_id.0.to_string()) =>
+                        {
+                            out.push(AgentEvent::ContextCompacted);
+                        }
                         _ => {}
                     }
                 }
@@ -1694,7 +1703,9 @@ async fn run_v1(
                 }
             };
             let client_capabilities = v1::ClientCapabilities::new().session(
-                v1::ClientSessionCapabilities::new().token_usage(v1::TokenUsageCapabilities::new()),
+                v1::ClientSessionCapabilities::new()
+                    .token_usage(v1::TokenUsageCapabilities::new())
+                    .compaction(v1::CompactionCapabilities::new()),
             );
             let init = match conn
                 .send_request(
@@ -1810,8 +1821,10 @@ async fn run_v1(
                     Cmd::Prompt { turn, text, done } => {
                         {
                             let mut t = t_main.lock().expect("lock");
+                            let compactions = std::mem::take(&mut t.compactions);
                             *t = Tracker {
                                 turn: Some(turn),
+                                compactions,
                                 ..Tracker::default()
                             };
                         }

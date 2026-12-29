@@ -133,6 +133,14 @@ pub enum Step {
         #[serde(default)]
         cumulative_total_tokens: Option<u64>,
     },
+    /// A context-compaction update (`compaction_update`); default id
+    /// `compact-1`, default status `completed`.
+    Compaction {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+    },
     /// A per-model-call `token_usage` update.
     TokenUsage {
         total_tokens: u64,
@@ -694,6 +702,10 @@ impl FakeAgent {
                     cost_currency,
                     cumulative_total_tokens,
                 ),
+                Step::Compaction { id, status } => wire.compaction(
+                    id.unwrap_or_else(|| "compact-1".to_string()),
+                    status.unwrap_or_else(|| "completed".to_string()),
+                ),
                 Step::TokenUsage {
                     total_tokens,
                     input_tokens,
@@ -830,6 +842,37 @@ impl Wire {
                         update.cumulative_usage(v2::CumulativeUsage::new(v2::Usage::new(total)));
                 }
                 Self::v2_update(cx, session, v2::SessionUpdate::UsageUpdate(update));
+            }
+        }
+    }
+
+    /// Emits a context-compaction update.
+    fn compaction(&mut self, id: String, status: String) {
+        match self {
+            Wire::V1 { cx, session, .. } => {
+                let status = match status.as_str() {
+                    "completed" => v1::CompactionStatus::Completed,
+                    "failed" => v1::CompactionStatus::Failed,
+                    "cancelled" => v1::CompactionStatus::Cancelled,
+                    "in_progress" => v1::CompactionStatus::InProgress,
+                    other => v1::CompactionStatus::Other(other.to_string()),
+                };
+                let update = v1::CompactionUpdate::new(v1::CompactionId::new(id), status);
+                let _ = cx.send_notification(v1::SessionNotification::new(
+                    session.clone(),
+                    v1::SessionUpdate::CompactionUpdate(update),
+                ));
+            }
+            Wire::V2 { cx, session, .. } => {
+                let status = match status.as_str() {
+                    "completed" => v2::CompactionStatus::Completed,
+                    "failed" => v2::CompactionStatus::Failed,
+                    "cancelled" => v2::CompactionStatus::Cancelled,
+                    "in_progress" => v2::CompactionStatus::InProgress,
+                    other => v2::CompactionStatus::Other(other.to_string()),
+                };
+                let update = v2::CompactionUpdate::new(v2::CompactionId::new(id)).status(status);
+                Self::v2_update(cx, session, v2::SessionUpdate::CompactionUpdate(update));
             }
         }
     }
