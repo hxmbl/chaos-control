@@ -109,8 +109,11 @@ loading), `editing.rs` (grapheme/word navigation), `glass.rs`, `pill.rs`,
   `replay.rs`, `invariants.rs`, `v2.rs`, `opencode_v2_approval.rs`,
   `opencode_v2_mcp_live.rs`, `mcp.rs`, `mentions.rs`, `reactions.rs`,
   `nicknames.rs`, `stances.rs`, `claims.rs`, `worktrees.rs`, `knowledge.rs`, `reviews.rs`, `cancel.rs`, `models.rs`,
-  `turn_deadline.rs`, `quota.rs`, `approval_real_orchestrator.rs`.
+  `turn_deadline.rs`, `quota.rs`, `approval_real_orchestrator.rs`,
+  `contract_probe.rs`.
 - Recorded harness transcripts: `crates/core/tests/fixtures/*.ndjson`;
+  mapper field contracts: `crates/core/tests/fixtures/contracts/*.ndjson`
+  (probed by `contract_probe.rs`);
   shared test setup: `crates/core/tests/common/mod.rs`.
 - Sample data for the app: `crates/model/src/sample.rs` (see
   `CHAOS_DEMO_MESSAGES` / `CHAOS_DEMO_CHANNELS` in `README.md`).

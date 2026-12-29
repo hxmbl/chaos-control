@@ -1,0 +1,10 @@
+{"type":"session.reasoning.started","data":{"sessionID":"ses_contract","assistantMessageID":"msg_contract","ordinal":0}}
+{"type":"session.tool.input.started","data":{"sessionID":"ses_contract","assistantMessageID":"msg_contract","id":"call_contract","name":"read"}}
+{"type":"session.tool.called","data":{"sessionID":"ses_contract","assistantMessageID":"msg_contract","id":"call_contract","input":{"path":"Cargo.toml"},"executed":false}}
+{"type":"session.text.delta","data":{"sessionID":"ses_contract","assistantMessageID":"msg_contract","ordinal":0,"delta":"pong"}}
+{"type":"session.text.ended","data":{"sessionID":"ses_contract","assistantMessageID":"msg_contract","ordinal":0,"text":"pong"}}
+{"type":"session.execution.succeeded","data":{"sessionID":"ses_contract"}}
+{"type":"session.execution.failed","data":{"sessionID":"ses_contract","error":{"type":"provider_error","message":"upstream failed"}}}
+{"type":"session.execution.interrupted","data":{"sessionID":"ses_contract","reason":"user"}}
+{"type":"permission.asked","data":{"id":"perm_contract","sessionID":"ses_contract","action":"read","resources":["Cargo.toml"],"source":{"type":"tool","messageID":"msg_contract","id":"call_contract"}}}
+{"type":"form.created","data":{"form":{"id":"form_contract","sessionID":"ses_contract","title":"Question","fields":[]}}}
