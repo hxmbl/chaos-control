@@ -5977,14 +5977,24 @@ impl Actor {
                 if self.slots.get(&(agent, channel)).map(|s| s.epoch) != Some(epoch) {
                     return; // from a session that is already gone
                 }
-                let exited = matches!(event, AgentEvent::Exited { .. });
+                let (exited, exit_error) = match &event {
+                    AgentEvent::Exited { error } => (true, error.clone()),
+                    _ => (false, None),
+                };
                 let terminal = matches!(
                     &event,
                     AgentEvent::TurnEnded { .. } | AgentEvent::TurnFailed { .. }
                 );
                 self.engine.agent_event(now, agent, channel, event);
-                if exited && let Some(slot) = self.slots.remove(&(agent, channel)) {
-                    self.revoke_session_token(agent, channel, &slot);
+                if exited {
+                    if let Some(slot) = self.slots.remove(&(agent, channel)) {
+                        self.revoke_session_token(agent, channel, &slot);
+                    }
+                    // The session is gone; fail any batch dispatched to it
+                    // (e.g. a zero-backoff retry queued by `TurnFailed` just
+                    // before `Exited`) so its retry opens a fresh session.
+                    self.engine
+                        .session_exited(now, agent, channel, exit_error.as_deref());
                 } else if terminal {
                     self.close_retired_session_if_idle(agent, channel);
                 }

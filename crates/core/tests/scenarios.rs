@@ -1013,6 +1013,75 @@ async fn agent_crash_and_restart_goes_red_after_three_failures() {
     );
 }
 
+/// STRM-927: with a zero retry backoff, handling `TurnFailed` dispatches the
+/// next queued batch onto the same session before `Exited` removes it. The
+/// exiting session must settle that undelivered batch so its retry opens a
+/// fresh session instead of leaving it in flight with no consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_backoff_retry_after_exit_gets_a_fresh_session() {
+    let policy = chaos_core::policy::Policy {
+        retry_backoff_ms: vec![0],
+        ..chaos_core::policy::Policy::default()
+    };
+    let mut h = Harness::new_with_config(chaos_core::host::HostConfig {
+        policy,
+        ..chaos_core::host::HostConfig::default()
+    })
+    .await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                // Accepted, held, then the session exits without finishing.
+                {"steps": [{"text": "working"}, {"gate": "hold"}, {"exit": null}]},
+                // The fresh session's retry answers by ending the turn quietly.
+                {"steps": []}
+            ]})),
+        )
+        .await;
+    let first = h.say("@bot first").await;
+    h.until("first batch accepted", |c| {
+        c.query_row("SELECT state FROM batches", [], |r| r.get::<_, String>(0))
+            .unwrap()
+            == "accepted"
+    })
+    .await;
+    let second = h.say("@bot second").await;
+    h.until("second batch queued", |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM batches WHERE state = 'pending'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    })
+    .await;
+    h.fake("bot").gates.open("hold");
+
+    // Both pings must resolve; without the fix the second batch stays
+    // `dispatched` forever and its obligation stays open.
+    obligation_settles(&h, bot.id, first.id).await;
+    obligation_settles(&h, bot.id, second.id).await;
+    h.until("no batch left in flight", |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM batches WHERE state IN ('dispatched', 'accepted')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 0
+    })
+    .await;
+    h.quiesce().await;
+    assert_eq!(
+        h.prompts("bot").len(),
+        2,
+        "the queued batch retried on a fresh session: {:?}",
+        h.prompts("bot")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configuration_error_goes_red_immediately_without_retrying() {
     let mut h = Harness::new().await;
