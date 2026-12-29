@@ -783,6 +783,19 @@ pub fn call_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, ToolError> {
+    call_tool_with_claim_verdict(engine, now, scope, name, args, None)
+}
+
+/// [`call_tool`] plus the host's precomputed local-git merged verdict for a
+/// `chat_claim` completion (STRM-1079), so the engine never shells out.
+pub fn call_tool_with_claim_verdict(
+    engine: &mut Engine,
+    now: Millis,
+    scope: Scope,
+    name: &str,
+    args: &Value,
+    claim_merged: Option<bool>,
+) -> Result<Value, ToolError> {
     match name {
         "chat_context" => {
             if !engine.store().is_member(scope.channel, scope.agent)? {
@@ -1096,9 +1109,17 @@ pub fn call_tool(
             };
             let branch = meta_string("branch", 256)?;
             let pr = meta_string("pr", 512)?;
-            let meta = crate::engine::ClaimMeta { paths, branch, pr };
-            let has_meta = meta.paths.is_some() || meta.branch.is_some() || meta.pr.is_some();
             let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+            let meta = crate::engine::ClaimMeta {
+                paths,
+                branch,
+                pr,
+                merged: if done { claim_merged } else { None },
+            };
+            let has_meta = meta.paths.is_some()
+                || meta.branch.is_some()
+                || meta.pr.is_some()
+                || meta.merged.is_some();
             let outcome = engine.claim_episode_with_meta(
                 now,
                 scope.agent,

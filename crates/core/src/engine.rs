@@ -474,6 +474,9 @@ pub struct ClaimMeta {
     pub paths: Option<Vec<Arc<str>>>,
     pub branch: Option<Arc<str>>,
     pub pr: Option<Arc<str>>,
+    /// Precomputed local-git verdict for completion (STRM-1079): the host
+    /// computes it off the actor and passes it in; the engine never runs git.
+    pub merged: Option<bool>,
 }
 
 /// What [`Engine::claim`] did.
@@ -2317,21 +2320,10 @@ impl Engine {
                     }
                     let reason = if gate.passes() { "done" } else { "override" };
                     let snapshot = gate.snapshot();
-                    // STRM-1079: only local git may say merged; if there is
-                    // no branch/PR or no repository knowledge, it stays None.
+                    // STRM-1079: the merged verdict is computed by the host
+                    // off the actor and passed in; the engine stays pure.
                     let merged = if open.branch.is_some() || open.pr.is_some() {
-                        let root = self
-                            .store
-                            .channel(m.channel)?
-                            .and_then(|ch| self.store.project(&ch.project).ok().flatten())
-                            .and_then(|p| p.root_path);
-                        Some(root.is_some_and(|root| {
-                            crate::worktree::merged_on_default(
-                                std::path::Path::new(root.as_ref()),
-                                open.branch.as_deref(),
-                                open.pr.as_deref(),
-                            )
-                        }))
+                        meta.and_then(|m| m.merged)
                     } else {
                         None
                     };
