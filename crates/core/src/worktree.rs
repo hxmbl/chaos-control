@@ -264,6 +264,81 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     git_input(dir, args, None)
 }
 
+/// Whether local git can see the claim's `branch` (or a squash/merge commit
+/// naming the PR number in `pr`) on the repository's default branch
+/// (STRM-1079). Offline only: never asks a provider or network; false when
+/// local git cannot tell, so a merge is never invented.
+pub fn merged_on_default(root: &Path, branch: Option<&str>, pr: Option<&str>) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    let default = git(
+        root,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .ok()
+    .and_then(|s| s.trim().strip_prefix("origin/").map(str::to_string))
+    .or_else(|| {
+        ["main", "master"]
+            .into_iter()
+            .find(|b| {
+                git(
+                    root,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{b}^{{commit}}"),
+                    ],
+                )
+                .is_ok()
+            })
+            .map(str::to_string)
+    });
+    let Some(default) = default else {
+        return false;
+    };
+    if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        let branch = branch.strip_prefix("origin/").unwrap_or(branch);
+        if git(root, &["merge-base", "--is-ancestor", branch, &default]).is_ok() {
+            return true;
+        }
+    }
+    if let Some(number) = pr.and_then(pr_number) {
+        let grep = format!("(#{number})");
+        if let Ok(out) = git(
+            root,
+            &[
+                "log",
+                "--format=%H",
+                "--fixed-strings",
+                "--grep",
+                &grep,
+                &default,
+                "-1",
+            ],
+        ) && !out.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The trailing number of a PR reference ("#241", "PR 241", a GitHub PR URL).
+fn pr_number(pr: &str) -> Option<String> {
+    let trimmed = pr.trim().trim_end_matches('/');
+    let digits: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
 /// [`git`] returning raw stdout bytes, for listings that carry
 /// filenames (#167 review, STRM-914).
 fn git_bytes<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
@@ -1603,6 +1678,55 @@ mod tests {
         run(&["worktree", "unlock", wt.path.to_str().unwrap()]);
         remove(&root, &wt.path, true).unwrap();
         assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merged_on_default_sees_merged_branch_and_pr_commit_only_when_local_git_proves_it() {
+        let root = repo("merged");
+        let run = |args: &[&str]| {
+            let out = git_command(&root).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // An unmerged branch is not on main; a PR number no commit names is
+        // not merged either (never invented).
+        run(&["checkout", "-qb", "feature/x"]);
+        std::fs::write(root.join("x.txt"), "x\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "feature work"]);
+        assert!(!merged_on_default(&root, Some("feature/x"), None));
+        assert!(!merged_on_default(&root, None, Some("#999")));
+        assert!(!merged_on_default(&root, None, None));
+
+        // Fast-forward/merge the branch onto main: now the branch commit is
+        // on the default branch.
+        run(&["checkout", "-q", "main"]);
+        run(&[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge feature/x",
+            "feature/x",
+        ]);
+        assert!(merged_on_default(&root, Some("feature/x"), None));
+        assert!(!merged_on_default(
+            &root,
+            None,
+            Some("https://github.com/o/r/pull/999")
+        ));
+
+        // A squash/merge commit naming "(#241)" lets a PR reference count
+        // without a branch.
+        std::fs::write(root.join("y.txt"), "y\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "fix: thing (#241)"]);
+        assert!(merged_on_default(&root, None, Some("#241")));
+        assert!(!merged_on_default(&root, Some("missing-branch"), None));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

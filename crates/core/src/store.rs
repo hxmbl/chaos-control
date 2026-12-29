@@ -2765,6 +2765,37 @@ impl Store {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         insert_claim(self.project_workspace(&project)?, claim)
     }
+    /// Updates metadata on an open claim episode (STRM-1079). False when
+    /// no matching open claim exists.
+    pub fn set_claim_metadata(
+        &self,
+        channel: ChannelId,
+        claim_id: i64,
+        paths: &[Arc<str>],
+        branch: Option<&str>,
+        pr: Option<&str>,
+        merged: Option<bool>,
+    ) -> Result<bool> {
+        let project = self
+            .project_for_channel(channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        set_claim_metadata(
+            self.project_workspace(&project)?,
+            channel,
+            claim_id,
+            paths,
+            branch,
+            pr,
+            merged,
+        )
+    }
+    /// The newest claim row on `message`, open or closed (STRM-1079).
+    pub fn latest_claim(&self, channel: ChannelId, message: MessageId) -> Result<Option<Claim>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(None);
+        };
+        latest_claim(self.project_workspace(&project)?, channel, message)
+    }
     /// Closes the open claim on `message` with `reason`, whoever holds
     /// it, persisting `gate` (the review-gate snapshot) when given.
     /// Returns whether a claim was open (STRM-340).
@@ -3635,6 +3666,16 @@ CREATE INDEX fanout_messages_by_channel ON fanout_messages (channel_id, message_
     // changes or falls back.
     r#"
 ALTER TABLE claims ADD COLUMN model TEXT;
+"#,
+    // STRM-1079: what a claim says about the work itself — declared paths,
+    // the branch and PR when reported, and whether local git could prove
+    // the PR's commit landed on the default branch at completion. All local;
+    // no network call.
+    r#"
+ALTER TABLE claims ADD COLUMN paths TEXT;
+ALTER TABLE claims ADD COLUMN branch TEXT;
+ALTER TABLE claims ADD COLUMN pr TEXT;
+ALTER TABLE claims ADD COLUMN merged INTEGER;
 "#,
 ];
 
@@ -5983,9 +6024,17 @@ pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
 
 // ---------- claims (STRM-340) ----------
 
-const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at, worktree_path, model";
+const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at, worktree_path, model, paths, branch, pr, merged";
 
 fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
+    let paths: Vec<Arc<str>> = r
+        .get::<_, Option<String>>(7)?
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let merged = r.get::<_, Option<i64>>(10)?.map(|v| v != 0);
     Ok(Claim {
         id: r.get(0)?,
         channel: ChannelId(r.get(1)?),
@@ -5994,6 +6043,10 @@ fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
         claimed_at: r.get::<_, i64>(4)? as Millis,
         worktree_path: r.get::<_, Option<String>>(5)?.map(Arc::from),
         model: r.get::<_, Option<String>>(6)?.map(Arc::from),
+        paths,
+        branch: r.get::<_, Option<String>>(8)?.map(Arc::from),
+        pr: r.get::<_, Option<String>>(9)?.map(Arc::from),
+        merged,
     })
 }
 
@@ -6046,9 +6099,17 @@ pub fn member_last_message_at(c: &Connection, member: MemberId) -> Result<Option
 /// or one already claimed, inserts nothing. Returns the new row id, or
 /// `0` when nothing was inserted.
 pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
+    let paths = if claim.paths.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(&claim.paths.iter().map(|p| p.as_ref()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        )
+    };
     let changed = c.execute(
-        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state, worktree_path, model)
-         SELECT channel_id, id, ?3, ?4, 'open', ?5, ?6 FROM messages
+        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state, worktree_path, model, paths, branch, pr)
+         SELECT channel_id, id, ?3, ?4, 'open', ?5, ?6, ?7, ?8, ?9 FROM messages
          WHERE id = ?1 AND channel_id = ?2
            AND NOT EXISTS (SELECT 1 FROM claims WHERE message_id = ?1 AND state = 'open')",
         params![
@@ -6058,6 +6119,9 @@ pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
             claim.claimed_at as i64,
             claim.worktree_path.as_ref().map(|p| p.as_ref()),
             claim.model.as_ref().map(|m| m.as_ref()),
+            paths,
+            claim.branch.as_ref().map(|b| b.as_ref()),
+            claim.pr.as_ref().map(|p| p.as_ref()),
         ],
     )?;
     Ok(if changed == 1 {
@@ -6065,6 +6129,59 @@ pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
     } else {
         0
     })
+}
+
+/// Updates the metadata on an open claim episode (STRM-1079): declared
+/// paths, branch, PR, and the merged verdict. Returns whether anything
+/// changed. Only the given fields are replaced.
+pub fn set_claim_metadata(
+    c: &Connection,
+    channel: ChannelId,
+    claim_id: i64,
+    paths: &[Arc<str>],
+    branch: Option<&str>,
+    pr: Option<&str>,
+    merged: Option<bool>,
+) -> Result<bool> {
+    let paths = if paths.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(&paths.iter().map(|p| p.as_ref()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        )
+    };
+    Ok(c.execute(
+        "UPDATE claims SET paths = ?3, branch = ?4, pr = ?5, merged = ?6
+         WHERE channel_id = ?1 AND id = ?2 AND state = 'open'",
+        params![
+            channel.0,
+            claim_id,
+            paths,
+            branch,
+            pr,
+            merged.map(|m| m as i64),
+        ],
+    )? == 1)
+}
+
+/// The newest claim row on a message, open or closed (STRM-1079: reads
+/// back the PR/merged metadata on a completed claim).
+pub fn latest_claim(
+    c: &Connection,
+    channel: ChannelId,
+    message: MessageId,
+) -> Result<Option<Claim>> {
+    c.query_row(
+        &format!(
+            "SELECT {CLAIM_COLS} FROM claims
+             WHERE channel_id = ?1 AND message_id = ?2
+             ORDER BY id DESC LIMIT 1"
+        ),
+        params![channel.0, message.0],
+        claim_from_row,
+    )
+    .optional()
 }
 
 /// Closes whoever's open claim is on the message, recording why and

@@ -415,6 +415,21 @@ pub struct Claim {
     /// harness default), so the review gate knows the author model is
     /// unknown rather than guessing the configured model.
     pub model: Option<Arc<str>>,
+    /// Files or directories the claimant says the work will touch
+    /// (STRM-1079), recorded at claim time (optional). Two live claims
+    /// in the same channel with overlapping declarations get one room
+    /// notice naming both and the path.
+    pub paths: Vec<Arc<str>>,
+    /// The branch the work lives on, when the claimant reported it
+    /// (STRM-1079).
+    pub branch: Option<Arc<str>>,
+    /// The PR the work landed in, when the claimant reported it
+    /// (STRM-1079), e.g. a URL or "#241".
+    pub pr: Option<Arc<str>>,
+    /// Whether local git could prove the PR's commit is on the default
+    /// branch when the claim completed (STRM-1079). `None` for open
+    /// claims or when local git could not tell; never invented.
+    pub merged: Option<bool>,
 }
 
 /// How a review of claimed work stands (STRM-342).

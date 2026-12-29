@@ -270,12 +270,15 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_claim",
-            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim older than 2h times out on the next claim. Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Claiming is safe to repeat; on a release retry send the claim_id returned by the original claim so a lost response cannot release a newer episode. Releasing another agent's claim is refused (a human can force-release). With done: true (STRM-342) you complete the work instead of handing it back: completion needs a different-model approval and no outstanding objections, otherwise the answer reports the blocked gate; a human can complete past it (recorded as an override). An agent's claim also creates or reuses the agent's git worktree for the claimed message's channel and records its path on the claim (a project folder that is not a git repository or has no commits yet, or no folder at all, degrades to working there — noted in the result instead of failing); releasing or completing your last claim in the channel removes a clean worktree (the branch is kept; a removal under a live session is deferred until it closes) and keeps a dirty one, saying so in `worktree_removed`/`worktree_note`. Completion asks for user approval through the approval broker (STRM-923) and fails closed without it.",
+            "Claim a message as your task, or release your claim with remove: true (STRM-340). One owner at a time: claiming a message someone else holds changes nothing and answers already_claimed with who holds it and since when. A claim whose holder has no activity for 2h lapses (and an Unresponsive holder's claim is released at once). Claiming is quiet: it wakes and notifies nobody, and it does not answer a reply obligation — you still owe the report. Claiming is safe to repeat; on a release retry send the claim_id returned by the original claim so a lost response cannot release a newer episode. Releasing another agent's claim is refused (a human can force-release). Optional paths (files/directories you expect to touch), branch, and pr are recorded on the claim (STRM-1079); repeating your own claim with them updates the claim, overlapping declared paths with another live claim post one room notice, and completion shows the PR and says merged only when local git sees the commit on the default branch. With done: true (STRM-342) you complete the work instead of handing it back: completion needs a different-model approval and no outstanding objections, otherwise the answer reports the blocked gate; a human can complete past it (recorded as an override). An agent's claim also creates or reuses the agent's git worktree for the claimed message's channel and records its path on the claim (a project folder that is not a git repository or has no commits yet, or no folder at all, degrades to working there — noted in the result instead of failing); releasing or completing your last claim in the channel removes a clean worktree (the branch is kept; a removal under a live session is deferred until it closes) and keeps a dirty one, saying so in `worktree_removed`/`worktree_note`. Completion asks for user approval through the approval broker (STRM-923) and fails closed without it.",
             schema(
                 json!({"type": "object", "required": ["message_id"], "properties": {
                     "message_id": {"type": "integer", "description": "The message to claim or release (in this project)."},
                     "remove": {"type": "boolean", "description": "Release your claim instead of claiming."},
                     "claim_id": {"type": "integer", "description": "Optional claim episode id to require when releasing."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional files/directories you expect this work to touch (relative paths). Overlaps with another live claim's declared paths get one room notice."},
+                    "branch": {"type": "string", "description": "Optional branch the work is on."},
+                    "pr": {"type": "string", "description": "Optional PR reference (URL or #number) where the work landed."},
                     "done": {"type": "boolean", "description": "Complete the claimed work through the cross-model review gate (implies release; STRM-342)."}
                 }}),
             ),
@@ -681,6 +684,18 @@ fn claim_view(engine: &Engine, claim: &Claim) -> Value {
     if let Some(model) = &claim.model {
         view["model"] = json!(model);
     }
+    if !claim.paths.is_empty() {
+        view["paths"] = json!(claim.paths);
+    }
+    if let Some(branch) = &claim.branch {
+        view["branch"] = json!(branch);
+    }
+    if let Some(pr) = &claim.pr {
+        view["pr"] = json!(pr);
+    }
+    if let Some(merged) = claim.merged {
+        view["merged"] = json!(merged);
+    }
     view
 }
 
@@ -1035,14 +1050,63 @@ pub fn call_tool(
                 return Err(PostError::UnknownMessage.into());
             }
             let message = MessageId(id as i64);
+            let paths = match args.get("paths") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) => {
+                    let mut out: Vec<Arc<str>> = Vec::new();
+                    for item in items {
+                        let raw = item.as_str().ok_or_else(|| {
+                            ToolError("paths must be an array of non-empty strings".into())
+                        })?;
+                        let path = raw.trim();
+                        if path.is_empty() || path.chars().count() > 256 {
+                            return Err(ToolError(
+                                "paths must be an array of non-empty strings (max 256 chars)"
+                                    .into(),
+                            ));
+                        }
+                        if !out.iter().any(|p| p.as_ref() == path) {
+                            out.push(Arc::from(path));
+                        }
+                    }
+                    if out.len() > 50 {
+                        return Err(ToolError("paths accepts at most 50 entries".into()));
+                    }
+                    Some(out)
+                }
+                Some(_) => {
+                    return Err(ToolError("paths must be an array of strings".into()));
+                }
+            };
+            let meta_string = |name: &str, max: usize| -> Result<Option<Arc<str>>, ToolError> {
+                match args.get(name) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => {
+                        let s = s.trim();
+                        if s.is_empty() || s.chars().count() > max {
+                            Err(ToolError(format!(
+                                "{name} must be a non-empty string (max {max} chars)"
+                            )))
+                        } else {
+                            Ok(Some(Arc::from(s)))
+                        }
+                    }
+                    Some(_) => Err(ToolError(format!("{name} must be a string"))),
+                }
+            };
+            let branch = meta_string("branch", 256)?;
+            let pr = meta_string("pr", 512)?;
+            let meta = crate::engine::ClaimMeta { paths, branch, pr };
+            let has_meta = meta.paths.is_some() || meta.branch.is_some() || meta.pr.is_some();
             let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
-            let outcome = engine.claim_episode(
+            let outcome = engine.claim_episode_with_meta(
                 now,
                 scope.agent,
                 message,
                 !remove && !done,
                 claim_id,
                 done,
+                has_meta.then_some(&meta),
             )?;
             let mine = outcome
                 .claim
@@ -1052,7 +1116,7 @@ pub fn call_tool(
                 .claim
                 .as_ref()
                 .is_some_and(|c| c.agent != scope.agent);
-            Ok(json!({
+            let mut view = json!({
                 "ok": true,
                 "message_id": message.0,
                 "claimed": mine,
@@ -1063,7 +1127,28 @@ pub fn call_tool(
                 "timed_out_previous": outcome.timed_out_previous,
                 "completed": outcome.completed,
                 "gate": outcome.gate.as_ref().map(|g| gate_view(engine, g)),
-            }))
+            });
+            // STRM-1079: a completed claim shows its PR and whether local git
+            // could prove the commit is on the default branch.
+            if outcome.completed
+                && let Some(completed) =
+                    engine
+                        .store()
+                        .message(message)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| {
+                            engine
+                                .store()
+                                .latest_claim(m.channel, message)
+                                .ok()
+                                .flatten()
+                        })
+            {
+                view["pr"] = json!(completed.pr);
+                view["merged"] = json!(completed.merged.unwrap_or(false));
+            }
+            Ok(view)
         }
         "chat_review" => {
             let id = arg_u64(args, "message_id")

@@ -466,6 +466,16 @@ pub struct Engine {
 /// stale episode it sees.
 pub const CLAIM_TTL_MS: Millis = 2 * 60 * 60 * 1000;
 
+/// Optional metadata an agent reports with a claim (STRM-1079): the paths
+/// the work will touch, the branch, and the PR. Any field left `None` is
+/// unchanged on an existing claim of the same holder.
+#[derive(Clone, Debug, Default)]
+pub struct ClaimMeta {
+    pub paths: Option<Vec<Arc<str>>>,
+    pub branch: Option<Arc<str>>,
+    pub pr: Option<Arc<str>>,
+}
+
 /// What [`Engine::claim`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimOutcome {
@@ -2074,7 +2084,7 @@ impl Engine {
         claim: bool,
         done: bool,
     ) -> Result<ClaimOutcome, PostError> {
-        self.claim_episode(now, member, message, claim, None, done)
+        self.claim_episode_with_meta(now, member, message, claim, None, done, None)
     }
 
     /// Like [`Engine::claim`], optionally requiring a release to match
@@ -2088,6 +2098,23 @@ impl Engine {
         claim: bool,
         expected_claim: Option<i64>,
         done: bool,
+    ) -> Result<ClaimOutcome, PostError> {
+        self.claim_episode_with_meta(now, member, message, claim, expected_claim, done, None)
+    }
+
+    /// Claim/release with optional metadata reported by the agent
+    /// (paths, branch, PR — STRM-1079). Repeating an own claim with metadata
+    /// updates it quietly (no wake, no new claim event).
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_episode_with_meta(
+        &mut self,
+        now: Millis,
+        member: MemberId,
+        message: MessageId,
+        claim: bool,
+        expected_claim: Option<i64>,
+        done: bool,
+        meta: Option<&ClaimMeta>,
     ) -> Result<ClaimOutcome, PostError> {
         let m = self
             .store
@@ -2103,13 +2130,37 @@ impl Engine {
                     // A repeat claim reports the current snapshot: a
                     // worktree chosen or created after this episode was
                     // placed (STRM-1078) belongs on the answer too.
-                    let mut open = open.clone();
-                    if open.worktree_path.is_none() {
-                        open.worktree_path = self.claim_worktree_snapshot(member, m.channel)?;
+                    let mut updated = open.clone();
+                    if updated.worktree_path.is_none() {
+                        updated.worktree_path = self.claim_worktree_snapshot(member, m.channel)?;
+                    }
+                    if let Some(meta) = meta {
+                        if let Some(paths) = &meta.paths {
+                            updated.paths = paths.clone();
+                        }
+                        if let Some(branch) = &meta.branch {
+                            updated.branch = Some(branch.clone());
+                        }
+                        if let Some(pr) = &meta.pr {
+                            updated.pr = Some(pr.clone());
+                        }
+                    }
+                    let changed = updated.paths != open.paths
+                        || updated.branch != open.branch
+                        || updated.pr != open.pr;
+                    if changed {
+                        self.store.set_claim_metadata(
+                            m.channel,
+                            open.id,
+                            &updated.paths,
+                            updated.branch.as_deref(),
+                            updated.pr.as_deref(),
+                            open.merged,
+                        )?;
                     }
                     return Ok(ClaimOutcome {
-                        changed: false,
-                        claim: Some(open),
+                        changed,
+                        claim: Some(updated),
                         timed_out_previous: false,
                         accepted: true,
                         completed: false,
@@ -2181,6 +2232,10 @@ impl Engine {
                 claimed_at: now,
                 worktree_path,
                 model,
+                paths: meta.and_then(|m| m.paths.clone()).unwrap_or_default(),
+                branch: meta.and_then(|m| m.branch.clone()),
+                pr: meta.and_then(|m| m.pr.clone()),
+                merged: None,
             };
             let inserted_id = self.store.insert_claim(&mine)?;
             if inserted_id != 0 {
@@ -2196,6 +2251,7 @@ impl Engine {
                     m.channel,
                     format!("{} claimed #{}", self.display_name(member), m.seq),
                 );
+                self.notice_path_overlaps(now, &mine, m.seq);
                 Ok(ClaimOutcome {
                     changed: true,
                     accepted: true,
@@ -2261,6 +2317,34 @@ impl Engine {
                     }
                     let reason = if gate.passes() { "done" } else { "override" };
                     let snapshot = gate.snapshot();
+                    // STRM-1079: only local git may say merged; if there is
+                    // no branch/PR or no repository knowledge, it stays None.
+                    let merged = if open.branch.is_some() || open.pr.is_some() {
+                        let root = self
+                            .store
+                            .channel(m.channel)?
+                            .and_then(|ch| self.store.project(&ch.project).ok().flatten())
+                            .and_then(|p| p.root_path);
+                        Some(root.is_some_and(|root| {
+                            crate::worktree::merged_on_default(
+                                std::path::Path::new(root.as_ref()),
+                                open.branch.as_deref(),
+                                open.pr.as_deref(),
+                            )
+                        }))
+                    } else {
+                        None
+                    };
+                    if merged.is_some() {
+                        self.store.set_claim_metadata(
+                            m.channel,
+                            open.id,
+                            &open.paths,
+                            open.branch.as_deref(),
+                            open.pr.as_deref(),
+                            merged,
+                        )?;
+                    }
                     let changed = self.store.close_open_claim(
                         m.channel,
                         message,
@@ -2271,10 +2355,21 @@ impl Engine {
                     if changed {
                         self.push_claim_event(m.channel, message, member, false);
                         let label = self.display_name(member);
+                        let pr_suffix = open
+                            .pr
+                            .as_deref()
+                            .map(|pr| {
+                                if merged == Some(true) {
+                                    format!(" (PR {pr}, merged)")
+                                } else {
+                                    format!(" (PR {pr})")
+                                }
+                            })
+                            .unwrap_or_default();
                         let body = if gate.passes() {
-                            format!("{label} completed #{}", m.seq)
+                            format!("{label} completed #{}{pr_suffix}", m.seq)
                         } else {
-                            format!("{label} completed #{} (override)", m.seq)
+                            format!("{label} completed #{} (override){pr_suffix}", m.seq)
                         };
                         self.note_claim_event(now, m.channel, body);
                     }
@@ -2459,6 +2554,56 @@ impl Engine {
                 let why = format!("nothing since {}", Self::clock_hhmm(last));
                 self.lapse_claim(now, &claim, "timeout", &why);
             }
+        }
+    }
+
+    /// Posts one quiet system notice when a new claim's declared paths
+    /// overlap another live claim's in the channel (STRM-1079), naming both
+    /// claims and the path before any code is written.
+    fn notice_path_overlaps(&mut self, now: Millis, mine: &Claim, my_seq: Seq) {
+        if mine.paths.is_empty() {
+            return;
+        }
+        let Ok(others) = self.store.open_claims(mine.channel) else {
+            return;
+        };
+        let mut overlaps = Vec::new();
+        for other in others {
+            if other.id == mine.id || other.agent == mine.agent || other.paths.is_empty() {
+                continue;
+            }
+            for a in &mine.paths {
+                for b in &other.paths {
+                    if let Some(path) = declared_paths_overlap(a, b) {
+                        let other_seq = self
+                            .store
+                            .message(other.message)
+                            .ok()
+                            .flatten()
+                            .map(|m| m.seq)
+                            .unwrap_or(0);
+                        overlaps.push(format!(
+                            "{}'s claim #{} on #{} and {}'s claim #{} on #{} both declare {}",
+                            self.display_name(mine.agent),
+                            mine.id,
+                            my_seq,
+                            self.display_name(other.agent),
+                            other.id,
+                            other_seq,
+                            path
+                        ));
+                    }
+                }
+            }
+        }
+        overlaps.sort();
+        overlaps.dedup();
+        if !overlaps.is_empty() {
+            self.note_claim_event(
+                now,
+                mine.channel,
+                format!("Overlapping claimed paths: {}", overlaps.join("; ")),
+            );
         }
     }
 
@@ -4498,4 +4643,42 @@ impl Engine {
                 }))));
         }
     }
+}
+
+/// Normalises a declared claim path for overlap comparison: slashes, no
+/// leading `./`, no repeated or trailing `/`.
+fn normalize_declared_path(raw: &str) -> String {
+    let mut out = raw.trim().replace('\\', "/");
+    while let Some(rest) = out.strip_prefix("./") {
+        out = rest.to_string();
+    }
+    while out.contains("//") {
+        out = out.replace("//", "/");
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// The overlapping path (the shared one, or the ancestor directory) when two
+/// declared claim paths overlap (STRM-1079), else `None`.
+fn declared_paths_overlap(a: &str, b: &str) -> Option<String> {
+    let a = normalize_declared_path(a);
+    let b = normalize_declared_path(b);
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    if a == b {
+        return Some(a);
+    }
+    let a_prefix = a.strip_prefix(&b).is_some_and(|rest| rest.starts_with('/'));
+    let b_prefix = b.strip_prefix(&a).is_some_and(|rest| rest.starts_with('/'));
+    if a_prefix {
+        return Some(b);
+    }
+    if b_prefix {
+        return Some(a);
+    }
+    None
 }
