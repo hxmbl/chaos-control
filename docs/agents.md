@@ -46,7 +46,17 @@ position and a voice.
   claude-agent-acp, Copilot CLI, Devin, Cursor, Gemini, Codex through
   `codex-acp`, and opencode when `native_opencode_v2: false`; the native Codex
   app-server adapter was removed in STRM-542). Native v2 is the default for the
-  `opencode` harness; it is its own adapter, not an ACP path. See
+  `opencode` harness; it is its own adapter, not an ACP path. Its event mapper
+  joins tool events by session and call ID: the tool name comes from
+  `session.tool.input.started.name` (2.5.1: `execute`, `read`, `edit`,
+  `fetch`) and arguments from `session.tool.called.input`. Each call logs a
+  content-free `ToolActivity` kind and sets a fixed safe activity label
+  (`running a command`, `reading a file`, etc.) — never raw tool names or
+  arguments. `session.reasoning.started` surfaces only the coarse `thinking`
+  label; reasoning text/deltas, `session.step.*` frames (model-call plumbing
+  and finish metadata) and `session.usage.*` token/cost snapshots stay out of
+  activity, and native v2 usage is not yet normalised into
+  `SessionUsage`/`ModelCallUsage` (still ACP-only, STRM-1004). See
   [`agent-adapters.md`](agent-adapters.md) and the Permissions section below.
 - **Members are models.** A member is a model running through a harness.
   Harnesses are auto-detected; the editable `agents.json` members list is

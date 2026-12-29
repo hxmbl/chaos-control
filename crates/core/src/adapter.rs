@@ -273,6 +273,7 @@ pub enum ToolActivity {
     Edit,
     Search,
     Execute,
+    Fetch,
     Other,
 }
 
@@ -283,7 +284,21 @@ impl ToolActivity {
             Self::Edit => "edit",
             Self::Search => "search",
             Self::Execute => "execute",
+            Self::Fetch => "fetch",
             Self::Other => "other",
+        }
+    }
+
+    /// Content-free presence label for [`AgentEvent::Activity`]. Never
+    /// includes provider tool names, titles or arguments.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Read => "reading a file",
+            Self::Edit => "editing files",
+            Self::Search => "searching",
+            Self::Execute => "running a command",
+            Self::Fetch => "fetching data",
+            Self::Other => "using a tool",
         }
     }
 }

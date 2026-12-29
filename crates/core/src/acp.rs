@@ -1602,6 +1602,7 @@ async fn run_v1(
                                     v1::ToolKind::Edit => ToolActivity::Edit,
                                     v1::ToolKind::Search => ToolActivity::Search,
                                     v1::ToolKind::Execute => ToolActivity::Execute,
+                                    v1::ToolKind::Fetch => ToolActivity::Fetch,
                                     _ => ToolActivity::Other,
                                 };
                                 out.push(AgentEvent::ToolActivity { turn, kind });
