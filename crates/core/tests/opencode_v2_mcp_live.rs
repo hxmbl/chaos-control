@@ -4,7 +4,7 @@
 //!   cargo test -p chaos-core --test opencode_v2_mcp_live -- --ignored --nocapture
 
 use chaos_core::adapter::{
-    AgentAdapter, AgentEvent, ChatToolsEndpoint, EventSink, OpenSession, TurnOutcome,
+    AgentAdapter, AgentEvent, ChatToolsEndpoint, EventSink, OpenSession, ToolActivity, TurnOutcome,
 };
 use chaos_core::opencode_v2::{OpenCodeV2Adapter, OpenCodeV2Config};
 use chaos_core::types::{BatchId, ChannelId, MemberId};
@@ -178,9 +178,13 @@ async fn injected_mcp_tool_reaches_the_model() {
 
     let mut final_text = None;
     let mut failure = None;
+    let mut tool_kinds = Vec::new();
+    let mut activity_labels = Vec::new();
     while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(120), rx.recv()).await {
         eprintln!("event: {event:?}");
         match event {
+            AgentEvent::ToolActivity { kind, .. } => tool_kinds.push(kind),
+            AgentEvent::Activity { label } => activity_labels.push(label.to_string()),
             AgentEvent::TurnEnded {
                 turn: BatchId(1),
                 outcome: TurnOutcome::Completed,
@@ -210,6 +214,18 @@ async fn injected_mcp_tool_reaches_the_model() {
         "model did not use the injected tool; final_text = {text:?}"
     );
     assert!(calls.load(Ordering::SeqCst) > 0, "echo tool was not called");
+    // STRM-1002: the 2.5.1+/2.6.7 tool name arrives on `session.tool.input.started`
+    // (`execute` here) and must resolve to a named kind, not `Other`.
+    assert!(
+        tool_kinds.contains(&ToolActivity::Execute),
+        "expected a named Execute tool kind, got {tool_kinds:?}"
+    );
+    assert!(
+        activity_labels
+            .iter()
+            .any(|label| label == "running a command"),
+        "expected the safe activity label, got {activity_labels:?}"
+    );
 
     session.close().await;
     mcp_task.abort();

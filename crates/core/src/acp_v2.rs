@@ -758,6 +758,9 @@ async fn run(
                                         MaybeUndefined::Value(v2::ToolKind::Execute) => {
                                             ToolActivity::Execute
                                         }
+                                        MaybeUndefined::Value(v2::ToolKind::Fetch) => {
+                                            ToolActivity::Fetch
+                                        }
                                         _ => ToolActivity::Other,
                                     };
                                     out.push(AgentEvent::ToolActivity { turn, kind });

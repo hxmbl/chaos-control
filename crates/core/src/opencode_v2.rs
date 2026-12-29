@@ -1514,11 +1514,14 @@ fn parse_block(block: &str) -> SseFrame {
 /// Turns v2 server events for the in-flight turn into [`AgentEvent`]s.
 ///
 /// Events are a `type` + `data` envelope on a server-wide stream, shaped by the
-/// v2 OpenAPI document (`/openapi.json`, v2.3.2). Only what the adapter needs is
-/// read: streamed assistant text and execution boundaries. Unknown event types
-/// are ignored, so a server that grows new events cannot break a turn. Events
-/// are accepted only when `data.sessionID` matches our session; a missing or
-/// foreign id is dropped, since a shared server streams every session's events.
+/// v2 OpenAPI document (`/openapi.json`; field names cross-checked live on
+/// OpenCode 2.6.7 and match the 2.5.1 report in STRM-1002). Only what the
+/// adapter needs is read: streamed assistant text, tool names/arguments and
+/// execution boundaries. Unknown event types are ignored, so a server that
+/// grows new events cannot break a turn. Events are accepted only when
+/// `data.sessionID` matches our session; a missing or foreign id is dropped,
+/// since a shared server streams every session's events. Because the mapper is
+/// per session, tool names and arguments can be joined by call ID within it.
 #[derive(Default)]
 struct EventMapper {
     turn: Option<BatchId>,
@@ -1526,6 +1529,41 @@ struct EventMapper {
     session: Option<String>,
     text: String,
     tool_arguments: HashMap<Arc<str>, serde_json::Value>,
+    /// Tool name by call ID, from `session.tool.input.started.name`.
+    /// OpenCode 2.5.1+ never puts a `tool` field on `session.tool.called`.
+    tool_names: HashMap<Arc<str>, Arc<str>>,
+}
+
+/// OpenCode's reasoning frames are private/encrypted; only a coarse presence
+/// label is surfaced while a reasoning block is open.
+const REASONING_ACTIVITY: &str = "thinking";
+
+fn tool_call_id(data: &serde_json::Value) -> Option<&str> {
+    data.get("id")
+        .or_else(|| data.get("toolCallId"))
+        .or_else(|| data.get("tool_call_id"))
+        .and_then(|id| id.as_str())
+}
+
+fn tool_arguments_from(data: &serde_json::Value) -> Option<&serde_json::Value> {
+    data.get("input")
+        .or_else(|| data.get("arguments"))
+        .or_else(|| data.get("tool_input"))
+}
+
+/// Maps an OpenCode tool name to the content-free [`ToolActivity`] kind.
+/// OpenCode 2.5.1+ names its tools `execute`, `read`, `edit` and `fetch`;
+/// older names are kept so pre-2.5 servers and fixtures still classify.
+fn tool_activity_for_name(name: Option<&str>) -> crate::adapter::ToolActivity {
+    use crate::adapter::ToolActivity;
+    match name.map(str::to_ascii_lowercase).as_deref() {
+        Some("read") => ToolActivity::Read,
+        Some("edit" | "write" | "apply_patch" | "patch") => ToolActivity::Edit,
+        Some("search" | "grep" | "glob" | "websearch") => ToolActivity::Search,
+        Some("execute" | "exec" | "bash" | "shell" | "command") => ToolActivity::Execute,
+        Some("fetch" | "webfetch") => ToolActivity::Fetch,
+        _ => ToolActivity::Other,
+    }
 }
 
 impl EventMapper {
@@ -1543,25 +1581,43 @@ impl EventMapper {
             .and_then(|k| k.as_str())
             .or(frame.event.as_deref())
             .unwrap_or_default();
-        if kind != "session.tool.input.ended" && kind != "session.tool.called" {
+        if !matches!(
+            kind,
+            "session.tool.input.started" | "session.tool.called" | "session.tool.input.ended"
+        ) {
             return;
         }
         let data = event_data(&value);
         if !self.is_ours(data) {
             return;
         }
-        let id = data
-            .get("id")
-            .or_else(|| data.get("toolCallId"))
-            .or_else(|| data.get("tool_call_id"))
-            .and_then(|id| id.as_str());
-        let arguments = data
-            .get("input")
-            .or_else(|| data.get("arguments"))
-            .or_else(|| data.get("tool_input"))
-            .cloned();
-        if let (Some(id), Some(arguments)) = (id, arguments) {
-            self.tool_arguments.insert(Arc::from(id), arguments);
+        let Some(id) = tool_call_id(data) else {
+            return;
+        };
+        match kind {
+            "session.tool.input.started" => {
+                if let Some(name) = data
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .filter(|name| !name.is_empty())
+                {
+                    self.tool_names.insert(Arc::from(id), Arc::from(name));
+                }
+            }
+            // OpenCode 2.5.1+ sends arguments on `session.tool.called.input`.
+            "session.tool.called" => {
+                if let Some(arguments) = tool_arguments_from(data).cloned() {
+                    self.tool_arguments.insert(Arc::from(id), arguments);
+                }
+            }
+            // Pre-2.5 servers and fixtures carried arguments here; keep reading
+            // them when present so approval path classification still sees them.
+            "session.tool.input.ended" => {
+                if let Some(arguments) = tool_arguments_from(data).cloned() {
+                    self.tool_arguments.insert(Arc::from(id), arguments);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1598,17 +1654,21 @@ impl EventMapper {
                     self.text = text.to_owned();
                 }
             }
+            "session.reasoning.started" => {
+                out.push(AgentEvent::Activity {
+                    label: Arc::from(REASONING_ACTIVITY),
+                });
+            }
             "session.tool.called" => {
                 if let Some(turn) = self.turn {
-                    use crate::adapter::ToolActivity;
-                    let kind = match data.get("tool").and_then(|v| v.as_str()) {
-                        Some("read") => ToolActivity::Read,
-                        Some("edit" | "write" | "apply_patch") => ToolActivity::Edit,
-                        Some("grep" | "glob" | "websearch") => ToolActivity::Search,
-                        Some("bash") => ToolActivity::Execute,
-                        _ => ToolActivity::Other,
-                    };
+                    let name = tool_call_id(data)
+                        .and_then(|id| self.tool_names.get(id).map(|name| name.as_ref()))
+                        .or_else(|| data.get("tool").and_then(|v| v.as_str()));
+                    let kind = tool_activity_for_name(name);
                     out.push(AgentEvent::ToolActivity { turn, kind });
+                    out.push(AgentEvent::Activity {
+                        label: Arc::from(kind.label()),
+                    });
                 }
             }
             "session.execution.succeeded" => {
@@ -1647,6 +1707,21 @@ impl EventMapper {
                 }
             }
             _ => {
+                // STRM-1002 decision for frames that reach the mapper but are
+                // not published as ordinary core activity:
+                // - `session.reasoning.delta`/`ended` carry private provider
+                //   reasoning (often encrypted/empty); only `started` surfaces
+                //   the coarse "thinking" label above.
+                // - `session.step.*` are model-call boundaries and finish
+                //   metadata, not user-facing actions; `step.ended` token/cost
+                //   payloads stay unmapped because native v2 usage
+                //   normalisation into SessionUsage/ModelCallUsage is still
+                //   ACP-only (STRM-1004).
+                // - `session.usage.*` are token/cost snapshots, also not
+                //   activity and not mapped to usage events yet for the same
+                //   reason (recorded in docs/agents.md).
+                // - tool progress/success/failure/durable frames add no new
+                //   activity beyond the `called` event that already ran.
                 // STRM-798: dropped provider event, kind only (never payload).
                 if !kind.is_empty() {
                     chaos_log::log(
@@ -1880,6 +1955,176 @@ mod tests {
         assert_eq!(
             mapper.tool_arguments.get("tool-call-1"),
             Some(&serde_json::json!({"command": "echo OK"}))
+        );
+    }
+
+    #[test]
+    fn tool_arguments_come_from_called_input() {
+        let mut mapper = mapper_for("s1");
+        mapper.observe(&SseFrame {
+            event: None,
+            data: r#"{"type":"session.tool.called","data":{"sessionID":"s1","id":"call-2","input":{"path":"src/main.rs","old":"a","new":"b"}}}"#
+                .into(),
+        });
+        assert_eq!(
+            mapper.tool_arguments.get("call-2"),
+            Some(&serde_json::json!({"path": "src/main.rs", "old": "a", "new": "b"}))
+        );
+    }
+
+    #[test]
+    fn opencode_tool_names_map_to_content_free_kinds() {
+        use crate::adapter::ToolActivity;
+        for (name, expected) in [
+            ("execute", ToolActivity::Execute),
+            ("EXECUTE", ToolActivity::Execute),
+            ("read", ToolActivity::Read),
+            ("edit", ToolActivity::Edit),
+            ("fetch", ToolActivity::Fetch),
+            ("search", ToolActivity::Search),
+            ("some_mcp_tool", ToolActivity::Other),
+            ("", ToolActivity::Other),
+        ] {
+            assert_eq!(
+                tool_activity_for_name(Some(name)),
+                expected,
+                "name {name:?}"
+            );
+        }
+        assert_eq!(tool_activity_for_name(None), ToolActivity::Other);
+        // Labels stay fixed per kind; raw tool names never leak into presence.
+        assert_eq!(ToolActivity::Execute.label(), "running a command");
+        assert_eq!(ToolActivity::Other.label(), "using a tool");
+    }
+
+    #[test]
+    fn input_started_name_is_joined_with_called_by_session_and_call_id() {
+        use crate::adapter::ToolActivity;
+        let mut mapper = mapper_for("mine");
+        mapper.begin(BatchId(1));
+        let feed = |mapper: &mut EventMapper, data: &str| {
+            let frame = SseFrame {
+                event: None,
+                data: data.into(),
+            };
+            mapper.observe(&frame);
+            mapper.handle(&frame)
+        };
+
+        // Foreign session's name with the same call id must not be borrowed.
+        assert!(
+            feed(
+                &mut mapper,
+                r#"{"type":"session.tool.input.started","data":{"sessionID":"theirs","id":"call-1","name":"execute"}}"#
+            )
+            .is_empty()
+        );
+        // A foreign call's `called` frame is ignored entirely.
+        assert!(
+            feed(
+                &mut mapper,
+                r#"{"type":"session.tool.called","data":{"sessionID":"theirs","id":"call-1","input":{"code":"leak"}}}"#
+            )
+            .is_empty()
+        );
+        assert!(mapper.tool_arguments.is_empty());
+
+        // Our name arrives first, then the call: Execute + safe label.
+        assert!(
+            feed(
+                &mut mapper,
+                r#"{"type":"session.tool.input.started","data":{"sessionID":"mine","id":"call-1","name":"execute"}}"#
+            )
+            .is_empty()
+        );
+        let events = feed(
+            &mut mapper,
+            r#"{"type":"session.tool.called","data":{"sessionID":"mine","id":"call-1","input":{"code":"await tools.echo({text:\"MAGIC\"})"}}}"#,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [AgentEvent::ToolActivity { turn, kind: ToolActivity::Execute }, AgentEvent::Activity { label }]
+                    if *turn == BatchId(1) && &**label == "running a command"
+            ),
+            "unexpected events: {events:?}"
+        );
+        assert_eq!(
+            mapper.tool_arguments.get("call-1"),
+            Some(&serde_json::json!({"code": "await tools.echo({text:\"MAGIC\"})"}))
+        );
+
+        // A call id with no matching `input.started` stays Other; another
+        // call's name is never used.
+        let events = feed(
+            &mut mapper,
+            r#"{"type":"session.tool.called","data":{"sessionID":"mine","id":"call-2","input":{}}}"#,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [AgentEvent::ToolActivity { kind: ToolActivity::Other, .. }, AgentEvent::Activity { label }]
+                    if &**label == "using a tool"
+            ),
+            "unexpected events: {events:?}"
+        );
+
+        // Legacy `tool` field still classifies when no `started` was seen.
+        let events = feed(
+            &mut mapper,
+            r#"{"type":"session.tool.called","data":{"sessionID":"mine","id":"call-3","tool":"read","input":{}}}"#,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AgentEvent::ToolActivity {
+                        kind: ToolActivity::Read,
+                        ..
+                    },
+                    ..
+                ]
+            ),
+            "unexpected events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn reasoning_surfaces_only_a_coarse_thinking_label() {
+        let mut mapper = mapper_for("mine");
+        mapper.begin(BatchId(2));
+        let frame = |data: &str| SseFrame {
+            event: None,
+            data: data.into(),
+        };
+        assert!(matches!(
+            mapper
+                .handle(&frame(
+                    r#"{"type":"session.reasoning.started","data":{"sessionID":"mine","ordinal":0}}"#
+                ))
+                .as_slice(),
+            [AgentEvent::Activity { label }] if &**label == "thinking"
+        ));
+        for data in [
+            r#"{"type":"session.reasoning.delta","data":{"sessionID":"mine","delta":"secret"}}"#,
+            r#"{"type":"session.reasoning.ended","data":{"sessionID":"mine","text":"secret"}}"#,
+            r#"{"type":"session.step.started","data":{"sessionID":"mine","agent":"build"}}"#,
+            r#"{"type":"session.step.ended","data":{"sessionID":"mine","finish":"stop"}}"#,
+            r#"{"type":"session.usage.updated","data":{"sessionID":"mine","cost":0,"tokens":{"input":1,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}}"#,
+        ] {
+            let events = mapper.handle(&frame(data));
+            assert!(
+                events.is_empty(),
+                "unexpected activity for {data}: {events:?}"
+            );
+        }
+        let done = frame(r#"{"type":"session.execution.succeeded","data":{"sessionID":"mine"}}"#);
+        assert!(
+            matches!(
+                mapper.handle(&done).as_slice(),
+                [AgentEvent::TurnEnded { turn, .. }] if *turn == BatchId(2)
+            ),
+            "usage/reasoning text must not pollute the turn"
         );
     }
 
