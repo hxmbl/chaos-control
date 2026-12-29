@@ -6,7 +6,7 @@
 //! updates arrive as [`CoreEvent`]s.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
@@ -4220,6 +4220,45 @@ impl Core {
             })
             .map_err(|_| GONE.to_string())?;
         wait.await.map_err(|_| GONE.to_string())?.map(|p| p.view())
+    }
+
+    /// The project's per-agent daily token ceilings (`member -> tokens`).
+    pub async fn usage_ceilings(
+        &self,
+        project: ProjectId,
+    ) -> Result<BTreeMap<MemberId, u64>, String> {
+        self.with_engine(move |e, _| {
+            e.usage_ceilings(&project)
+                .map(|m| m.into_iter().map(|(k, v)| (k, v.tokens)).collect())
+                .map_err(|e| e.to_string())
+        })
+        .await?
+    }
+
+    /// Sets (`Some(tokens)`) or clears (`None`) an agent's daily token ceiling
+    /// in the project (STRM-1083). A released agent's pending work is pumped
+    /// at once.
+    pub async fn set_usage_ceiling(
+        &self,
+        project: ProjectId,
+        member: MemberId,
+        tokens: Option<u64>,
+    ) -> Result<Option<u64>, String> {
+        self.with_engine(move |e, now| {
+            e.set_usage_ceiling(now, &project, member, tokens)
+                .map_err(|e| e.to_string())
+        })
+        .await?
+    }
+
+    /// Current recorded usage snapshot for a channel (tokens, cost, context,
+    /// trend and any ceiling hold). Local store rows only.
+    pub async fn usage_snapshot(
+        &self,
+        channel: ChannelId,
+    ) -> Result<crate::usage::ChannelUsageSnapshot, String> {
+        self.with_engine(move |e, now| e.usage_snapshot(channel, now).map_err(|e| e.to_string()))
+            .await?
     }
 
     /// Appends one user entry to the project's protected path list and
