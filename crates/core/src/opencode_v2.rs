@@ -281,13 +281,14 @@ fn http_failure(method: &str, path: &str, status: reqwest::StatusCode) -> AgentE
 /// Maps an HTTP status to a failure kind without reading provider prose.
 ///
 /// A rejected model/request is a configuration problem: retrying the same
-/// request cannot succeed. Auth and quota/overload/transport statuses keep
-/// the existing auth and bounded-backoff paths.
+/// request cannot succeed. 402/429 is out of usage/quota (STRM-1076), its own
+/// state; auth and overload/transport statuses keep their existing paths.
 fn http_error_kind(status: reqwest::StatusCode) -> AgentErrorKind {
     match status.as_u16() {
         401 | 403 => AgentErrorKind::Auth,
         400 | 422 => AgentErrorKind::Configuration,
-        408 | 425 | 429 => AgentErrorKind::Transport,
+        402 | 429 => AgentErrorKind::Quota,
+        408 | 425 => AgentErrorKind::Transport,
         code if code >= 500 => AgentErrorKind::Transport,
         _ => AgentErrorKind::Protocol,
     }
@@ -1699,10 +1700,15 @@ impl EventMapper {
                         .get("error")
                         .map(|e| e.to_string())
                         .unwrap_or_else(|| "session error".to_owned());
+                    let kind = if crate::adapter::quota_like(&detail) {
+                        AgentErrorKind::Quota
+                    } else {
+                        AgentErrorKind::Protocol
+                    };
                     out.push(AgentEvent::TurnFailed {
                         turn,
                         accepted: true,
-                        error: AgentError::new(AgentErrorKind::Protocol, detail),
+                        error: AgentError::new(kind, detail),
                     });
                 }
             }
@@ -1935,8 +1941,12 @@ mod tests {
         );
         assert_eq!(
             http_error_kind(StatusCode::TOO_MANY_REQUESTS),
-            AgentErrorKind::Transport,
-            "quota/rate limits stay on the bounded-backoff path"
+            AgentErrorKind::Quota,
+            "429 is out of usage/quota (STRM-1076), not a generic transport failure"
+        );
+        assert_eq!(
+            http_error_kind(StatusCode::PAYMENT_REQUIRED),
+            AgentErrorKind::Quota
         );
         assert_eq!(
             http_error_kind(StatusCode::SERVICE_UNAVAILABLE),

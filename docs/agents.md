@@ -223,11 +223,20 @@ Batch lifecycle: `pending -> dispatched -> accepted -> settled` (or `failed`).
   is refused before acceptance goes back to pending and is retried with backoff
   (1 s, 5 s, 30 s). After 3 consecutive failures the agent goes red until the
   next human message in the channel. An auth failure goes red at once and is
-  never retried.
+  never retried; a quota failure goes red at once as out of usage instead of
+  using the retry path (below).
 - **Never re-sent after acceptance.** If an accepted turn fails or the process
   dies, the batch is `failed`, its open obligations become `unmet`, and one
   system note says so. The next wake gets a fresh notification built from the
   cursor, not a replay.
+- **Out of usage (STRM-1076).** A harness quota error (`AgentErrorKind::Quota`,
+  from HTTP 402/429 where the adapter sees it, or harness wording such as
+  usage limit, quota, credits or plan) is its own state, not a crash or a
+  missing sign-in. Presence reads `out of usage`, plus the reset time when the
+  harness gives one (for example `out of usage · resets 2027-01-01 00:00 UTC`).
+  The agent is red/unresponsive, ordinary dispatch is skipped, one system
+  notice is posted per episode, and the failure does not consume the
+  `max_failures` budget. An ordinary ping clears the state and retries.
 - **Turn deadline (STRM-1075).** Every turn has a silence deadline
   (`Policy::turn_deadline_ms`, 20 minutes by default), armed at dispatch and
   reset by acceptance and by any activity or usage event the harness reports.
@@ -881,7 +890,7 @@ HTTP is used if offered, else no tools).
 | --- | --- |
 | green (`Active`) | a session is open, a turn is in flight, or a retry is scheduled |
 | blue (`Sleeping`) | no session; it needs a ping |
-| red (`Unresponsive`) | command or harness missing, signed out, or 3 failed deliveries |
+| red (`Unresponsive`) | command or harness missing, signed out, out of usage, or 3 failed deliveries |
 
 ## Lifecycle (who may be woken)
 

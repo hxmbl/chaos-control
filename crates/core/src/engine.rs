@@ -54,7 +54,21 @@ fn error_summary(kind: AgentErrorKind) -> &'static str {
         AgentErrorKind::Protocol => "unexpected provider response",
         AgentErrorKind::Transport => "provider connection failed",
         AgentErrorKind::Configuration => "agent configuration rejected",
+        AgentErrorKind::Quota => "agent out of usage",
     }
+}
+
+/// Presence for an agent that has run out of usage (STRM-1076): "out of
+/// usage", plus the reset hint when the harness gave one.
+fn quota_presence(error: &str) -> String {
+    match crate::adapter::quota_reset_hint(error) {
+        Some(reset) => format!("out of usage · resets {reset}"),
+        None => "out of usage".to_string(),
+    }
+}
+
+fn quota_notice(handle: &str, presence: &str, error: &str) -> String {
+    format!("@{handle} is {presence} ({error}). Mention it again to retry.")
 }
 
 fn outcome_label(outcome: &TurnOutcome) -> &'static str {
@@ -3817,14 +3831,35 @@ impl Engine {
         }
         let _ = self.store.requeue_batch(turn);
         let max = self.policy.max_failures;
-        let (failures, dispatch_ms, retry_at, red_reason) = {
+        let quota = kind == AgentErrorKind::Quota;
+        let presence = quota.then(|| quota_presence(error));
+        let quota_note = presence.as_deref().map(|p| {
+            let handle = self
+                .store
+                .member(agent)
+                .ok()
+                .flatten()
+                .map(|m| m.handle)
+                .unwrap_or_else(|| Arc::from("agent"));
+            quota_notice(&handle, p, error)
+        });
+        let (failures, dispatch_ms, retry_at, red_reason, note_to_post) = {
             let rt = self.rt.entry((agent, channel)).or_default();
             let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
             rt.turn_started = None;
             rt.turn_deadline = None;
-            rt.failures += 1;
+            if !quota {
+                rt.failures += 1;
+            }
             let failures = rt.failures;
-            let (retry_at, red_reason) = if kind == AgentErrorKind::Auth {
+            let (retry_at, red_reason) = if quota {
+                let red = presence
+                    .clone()
+                    .unwrap_or_else(|| "out of usage".to_string());
+                rt.red = Some(Arc::from(red.clone()));
+                rt.retry_at = None;
+                (None, Some(red))
+            } else if kind == AgentErrorKind::Auth {
                 let red = format!("needs sign-in: {error}");
                 rt.red = Some(Arc::from(red.clone()));
                 rt.retry_at = None;
@@ -3849,8 +3884,19 @@ impl Engine {
                 rt.note = Some(Arc::from(format!("delivery failed: {error}")));
                 (Some(at), None)
             };
-            (failures, dispatch_ms, retry_at, red_reason)
+            let note_to_post = quota_note.filter(|note| {
+                if rt.notified_failure.as_deref() == Some(note.as_str()) {
+                    false
+                } else {
+                    rt.notified_failure = Some(Arc::from(note.clone()));
+                    true
+                }
+            });
+            (failures, dispatch_ms, retry_at, red_reason, note_to_post)
         };
+        if let Some(note) = note_to_post {
+            let _ = self.system_note(now, channel, &note);
+        }
         self.publish_status(agent, channel);
         let level = if red_reason.is_some() {
             LogLevel::Error
@@ -3909,7 +3955,15 @@ impl Engine {
             .unwrap_or_else(|| Arc::from("agent"));
         let auth = err.kind == AgentErrorKind::Auth;
         let configuration = err.kind == AgentErrorKind::Configuration;
-        let note = if auth {
+        let quota = err.kind == AgentErrorKind::Quota;
+        let quota_state = quota.then(|| quota_presence(error));
+        let note = if quota {
+            quota_notice(
+                &handle,
+                quota_state.as_deref().unwrap_or("out of usage"),
+                error,
+            )
+        } else if auth {
             format!("@{handle} needs to be signed in on this machine ({error}).")
         } else if configuration {
             format!(
@@ -3938,10 +3992,19 @@ impl Engine {
             let dispatch_ms = rt.turn_started.map(|s| now.saturating_sub(s));
             rt.turn_started = None;
             rt.turn_deadline = None;
-            rt.failures += 1;
+            if !quota {
+                rt.failures += 1;
+            }
             rt.sent_in_turn.clear();
             let failures = rt.failures;
-            let (retry_at, red_reason) = if auth {
+            let (retry_at, red_reason) = if quota {
+                let red = quota_state
+                    .clone()
+                    .unwrap_or_else(|| "out of usage".to_string());
+                rt.red = Some(Arc::from(red.clone()));
+                rt.retry_at = None;
+                (None, Some(red))
+            } else if auth {
                 let red = format!("needs sign-in: {error}");
                 rt.red = Some(Arc::from(red.clone()));
                 (None, Some(red))

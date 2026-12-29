@@ -230,6 +230,11 @@ pub enum AgentErrorKind {
     /// unavailable). Retrying the same request will not help, so surface it
     /// immediately instead of waiting for the failure threshold.
     Configuration,
+    /// The agent has run out of usage/quota (usage limit, credits, 429).
+    /// It is a named state of its own (STRM-1076): the roster says "out of
+    /// usage" (with a reset hint when the harness gives one), one notice is
+    /// posted, and an ordinary ping retries it.
+    Quota,
 }
 
 #[derive(Clone, Debug)]
@@ -367,6 +372,81 @@ pub trait AgentAdapter: Send + Sync {
     }
 }
 
+/// Harness wording that means the agent has run out of usage/quota, rather
+/// than a crash or a transient transport failure (STRM-1076).
+pub(crate) fn quota_like(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "usage limit",
+        "usage_limit",
+        "out of usage",
+        "quota",
+        "credit",
+        "free-limit",
+        "free limit",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "used up",
+        "run out of",
+        "out of tokens",
+        "subscribe",
+        "pay-as-you-go",
+    ];
+    if PHRASES.iter().any(|p| m.contains(p)) {
+        return true;
+    }
+    // "plan" is common enough in ordinary prose ("explanation") that it has
+    // to be a whole word; harnesses say "plan limit", "your plan's usage",
+    // "upgrade your plan", etc.
+    m.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "plan" || word == "plans")
+}
+
+/// The reset time a quota error mentions ("resets 2027-01-01 00:00 UTC",
+/// "reset at 14:00", "reset time: ..."), clipped for the presence line.
+/// `None` when the harness gives no reset hint.
+pub(crate) fn quota_reset_hint(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("reset") {
+        let at = search_from + rel;
+        search_from = at + "reset".len();
+        if at > 0
+            && lower[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let mut rest = &message[search_from..];
+        if rest.starts_with('s') || rest.starts_with('S') {
+            rest = &rest[1..];
+        }
+        if let Some(stripped) = rest.strip_prefix(" time") {
+            rest = stripped;
+        }
+        rest = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '=' | '-' | '—' | '·' | ',' | '"')
+        });
+        for prefix in ["at ", "on ", "At ", "On "] {
+            if let Some(stripped) = rest.strip_prefix(prefix) {
+                rest = stripped;
+                break;
+            }
+        }
+        let end = rest
+            .find(['.', ';', '\n', ')', ',', '|', '"'])
+            .unwrap_or(rest.len());
+        let hint: String = rest[..end].trim().chars().take(60).collect();
+        if !hint.is_empty() {
+            return Some(hint);
+        }
+    }
+    None
+}
+
 /// Where a member's model choice ended up, for `SessionInfo`.
 pub(crate) fn model_outcome(
     wanted: Option<&str>,
@@ -389,7 +469,7 @@ pub(crate) fn model_outcome(
 
 #[cfg(test)]
 mod tests {
-    use super::{OptionKind::*, auto_allow};
+    use super::{OptionKind::*, auto_allow, quota_like, quota_reset_hint};
 
     #[test]
     fn auto_allow_prefers_allow_once_then_allow_always_then_the_first() {
@@ -397,5 +477,40 @@ mod tests {
         assert_eq!(auto_allow(&[Other, AllowAlways]), Some(1));
         assert_eq!(auto_allow(&[Other, Other]), Some(0));
         assert_eq!(auto_allow(&[]), None);
+    }
+
+    #[test]
+    fn quota_wording_is_recognised_without_matching_ordinary_prose() {
+        assert!(quota_like("usage limit reached"));
+        assert!(quota_like("Free usage limit reached."));
+        assert!(quota_like("quota exhausted"));
+        assert!(quota_like("out of credits"));
+        assert!(quota_like(
+            "Your plan's monthly included Vibe usage is used up"
+        ));
+        assert!(quota_like("HTTP 429: too many requests"));
+        assert!(!quota_like("model overloaded"));
+        assert!(!quota_like("this explanation is harmless"));
+        assert!(!quota_like("Authentication required"));
+    }
+
+    #[test]
+    fn quota_reset_hint_extracts_the_harness_reset_time() {
+        assert_eq!(
+            quota_reset_hint(
+                "Your plan's monthly included Vibe usage is used up · resets 2027-01-01 00:00 UTC. Enable pay-as-you-go."
+            )
+            .as_deref(),
+            Some("2027-01-01 00:00 UTC")
+        );
+        assert_eq!(
+            quota_reset_hint("usage limit reached; reset at 14:00").as_deref(),
+            Some("14:00")
+        );
+        assert_eq!(
+            quota_reset_hint("quota exceeded, reset time: tomorrow").as_deref(),
+            Some("tomorrow")
+        );
+        assert_eq!(quota_reset_hint("usage limit reached"), None);
     }
 }
