@@ -184,7 +184,26 @@ async fn accepted_quota_error_is_one_episode_and_recovers_on_ping() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_429_code_is_quota_even_without_quota_wording() {
+async fn http_429_with_quota_wording_is_quota() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                {"steps": [{"error_code": {"code": 429, "message": "usage limit reached"}}]},
+                {"steps": [send_reply("back")]}
+            ]})),
+        )
+        .await;
+    h.say("@bot hello").await;
+    global_event_wait(&mut h, bot.id).await;
+    let st = h.core.status(bot.id, h.main).await.unwrap();
+    assert_eq!(st.glow, Glow::Unresponsive);
+    assert_eq!(st.presence.as_deref(), Some("out of usage"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_429_without_quota_wording_stays_on_the_transport_backoff_path() {
     let mut h = Harness::new().await;
     let bot = h
         .agent(
@@ -196,10 +215,28 @@ async fn http_429_code_is_quota_even_without_quota_wording() {
         )
         .await;
     h.say("@bot hello").await;
-    global_event_wait(&mut h, bot.id).await;
+    h.until("first failure pending", batches_in("pending", 1))
+        .await;
     let st = h.core.status(bot.id, h.main).await.unwrap();
-    assert_eq!(st.glow, Glow::Unresponsive);
-    assert_eq!(st.presence.as_deref(), Some("out of usage"));
+    assert_ne!(st.glow, Glow::Unresponsive, "{st:?}");
+    let presence = st.presence.as_deref().unwrap_or("");
+    assert!(
+        presence.starts_with("retrying delivery"),
+        "expected bounded backoff, got {presence:?}"
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM messages WHERE origin = 'system'")
+            .await,
+        0,
+        "a transient 429 is not announced as out of usage"
+    );
+
+    // Past the first backoff it retries on its own and completes.
+    h.advance(2_000).await;
+    let reply = h.wait_message("reply after backoff", Some(bot.id)).await;
+    assert_eq!(&*reply.body, "back");
+    h.until("turn settled", batches_in("settled", 1)).await;
+    assert_eq!(h.prompts("bot").len(), 2);
 }
 
 async fn global_event_wait(h: &mut Harness, bot: MemberId) {

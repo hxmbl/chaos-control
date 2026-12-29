@@ -373,34 +373,35 @@ pub trait AgentAdapter: Send + Sync {
 }
 
 /// Harness wording that means the agent has run out of usage/quota, rather
-/// than a crash or a transient transport failure (STRM-1076).
+/// than a crash or a transient transport failure (STRM-1076). Generic rate
+/// limit wording is deliberately excluded: a 429 that does not name a quota
+/// condition stays on the bounded-backoff transport path.
 pub(crate) fn quota_like(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     const PHRASES: &[&str] = &[
         "usage limit",
         "usage_limit",
+        "usagelimit",
         "out of usage",
-        "quota",
-        "credit",
         "free-limit",
         "free limit",
-        "rate limit",
-        "rate_limit",
-        "too many requests",
         "used up",
         "run out of",
         "out of tokens",
-        "subscribe",
         "pay-as-you-go",
     ];
     if PHRASES.iter().any(|p| m.contains(p)) {
         return true;
     }
-    // "plan" is common enough in ordinary prose ("explanation") that it has
-    // to be a whole word; harnesses say "plan limit", "your plan's usage",
-    // "upgrade your plan", etc.
-    m.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word == "plan" || word == "plans")
+    // Single words are matched as whole tokens: "quotation" contains "quota"
+    // and "accreditation" contains "credit"; harnesses say "quota exceeded",
+    // "out of credits", "your plan's usage", "upgrade your plan", etc.
+    m.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "quota" | "quotas" | "credit" | "credits" | "plan" | "plans"
+        )
+    })
 }
 
 /// The reset time a quota error mentions ("resets 2027-01-01 00:00 UTC",
@@ -488,10 +489,13 @@ mod tests {
         assert!(quota_like(
             "Your plan's monthly included Vibe usage is used up"
         ));
-        assert!(quota_like("HTTP 429: too many requests"));
+        assert!(quota_like("upgrade your plan"));
         assert!(!quota_like("model overloaded"));
         assert!(!quota_like("this explanation is harmless"));
         assert!(!quota_like("Authentication required"));
+        assert!(!quota_like("quotation is not an error"));
+        assert!(!quota_like("rate limit exceeded"));
+        assert!(!quota_like("HTTP 429: too many requests"));
     }
 
     #[test]

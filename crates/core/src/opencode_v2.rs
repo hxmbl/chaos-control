@@ -204,7 +204,8 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(http_failure("DELETE", path, status));
+            let body = resp.text().await.unwrap_or_default();
+            return Err(http_failure("DELETE", path, status, &body));
         }
         Ok(())
     }
@@ -217,7 +218,8 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(http_failure("GET", path, status));
+            let body = resp.text().await.unwrap_or_default();
+            return Err(http_failure("GET", path, status, &body));
         }
         let body = resp.text().await.unwrap_or_default();
         if body.trim().is_empty() {
@@ -246,7 +248,8 @@ impl Http {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(http_failure(method.as_str(), path, status));
+            let body = resp.text().await.unwrap_or_default();
+            return Err(http_failure(method.as_str(), path, status, &body));
         }
         let body = resp.text().await.unwrap_or_default();
         if body.trim().is_empty() {
@@ -269,26 +272,31 @@ fn transport_error(e: reqwest::Error) -> AgentError {
 
 /// A non-success HTTP response as an error naming only the operation and
 /// status. Provider response bodies can carry private text (and the logger
-/// only redacts known secret patterns), so they must not reach warnings or
+/// only redacts known secret patterns), so they are inspected only to
+/// classify a 429 quota condition and must not reach the error, warnings or
 /// turn failures (STRM-847).
-fn http_failure(method: &str, path: &str, status: reqwest::StatusCode) -> AgentError {
-    AgentError::new(
-        http_error_kind(status),
-        format!("{method} {path} failed ({status})"),
-    )
+fn http_failure(method: &str, path: &str, status: reqwest::StatusCode, body: &str) -> AgentError {
+    let kind = if matches!(status.as_u16(), 402 | 429) && crate::adapter::quota_like(body) {
+        AgentErrorKind::Quota
+    } else {
+        http_error_kind(status)
+    };
+    AgentError::new(kind, format!("{method} {path} failed ({status})"))
 }
 
-/// Maps an HTTP status to a failure kind without reading provider prose.
+/// Maps an HTTP status to a failure kind without provider prose.
 ///
 /// A rejected model/request is a configuration problem: retrying the same
-/// request cannot succeed. 402/429 is out of usage/quota (STRM-1076), its own
-/// state; auth and overload/transport statuses keep their existing paths.
+/// request cannot succeed. 402 is payment-required (out of usage/quota); a
+/// bare 429 stays Transport with bounded backoff unless its body names a
+/// quota condition (see [`http_failure`]). Auth and overload/transport
+/// statuses keep their existing paths.
 fn http_error_kind(status: reqwest::StatusCode) -> AgentErrorKind {
     match status.as_u16() {
         401 | 403 => AgentErrorKind::Auth,
         400 | 422 => AgentErrorKind::Configuration,
-        402 | 429 => AgentErrorKind::Quota,
-        408 | 425 => AgentErrorKind::Transport,
+        402 => AgentErrorKind::Quota,
+        408 | 425 | 429 => AgentErrorKind::Transport,
         code if code >= 500 => AgentErrorKind::Transport,
         _ => AgentErrorKind::Protocol,
     }
@@ -1941,8 +1949,8 @@ mod tests {
         );
         assert_eq!(
             http_error_kind(StatusCode::TOO_MANY_REQUESTS),
-            AgentErrorKind::Quota,
-            "429 is out of usage/quota (STRM-1076), not a generic transport failure"
+            AgentErrorKind::Transport,
+            "a bare 429 stays on the bounded-backoff transport path"
         );
         assert_eq!(
             http_error_kind(StatusCode::PAYMENT_REQUIRED),
@@ -1952,6 +1960,23 @@ mod tests {
             http_error_kind(StatusCode::SERVICE_UNAVAILABLE),
             AgentErrorKind::Transport
         );
+        // A 429 whose body names a quota condition is out of usage; the
+        // provider's prose still stays out of the error message.
+        let quota = http_failure(
+            "POST",
+            "/api/session",
+            StatusCode::TOO_MANY_REQUESTS,
+            "Free usage limit reached; subscribe to continue",
+        );
+        assert_eq!(quota.kind, AgentErrorKind::Quota);
+        assert!(!quota.message.contains("Free usage"), "{}", quota.message);
+        let transient = http_failure(
+            "POST",
+            "/api/session",
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests",
+        );
+        assert_eq!(transient.kind, AgentErrorKind::Transport);
     }
 
     #[test]

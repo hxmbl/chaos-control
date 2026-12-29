@@ -230,9 +230,11 @@ Batch lifecycle: `pending -> dispatched -> accepted -> settled` (or `failed`).
   system note says so. The next wake gets a fresh notification built from the
   cursor, not a replay.
 - **Out of usage (STRM-1076).** A harness quota error (`AgentErrorKind::Quota`,
-  from HTTP 402/429 where the adapter sees it, or harness wording such as
-  usage limit, quota, credits or plan) is its own state, not a crash or a
-  missing sign-in. Presence reads `out of usage`, plus the reset time when the
+  from HTTP 402, a 429 whose body names a quota condition, or harness wording
+  such as usage limit, quota, credits or plan) is its own state, not a crash
+  or a missing sign-in. A bare 429 or generic rate-limit wording stays on the
+  bounded-backoff transport path, so transient rate limits still recover
+  automatically. Presence reads `out of usage`, plus the reset time when the
   harness gives one (for example `out of usage · resets 2027-01-01 00:00 UTC`).
   The agent is red/unresponsive, ordinary dispatch is skipped, one system
   notice is posted per episode, and the failure does not consume the
