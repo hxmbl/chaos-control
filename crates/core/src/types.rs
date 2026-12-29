@@ -409,6 +409,12 @@ pub struct Claim {
     /// on the claim so context and recovery can find it even after the
     /// worktree choice later changes.
     pub worktree_path: Option<Arc<str>>,
+    /// The canonical model key the claimant's session had resolved to
+    /// when the claim was placed (STRM-1081), if known. `None` when the
+    /// claimant had no identified model (including a fallback to the
+    /// harness default), so the review gate knows the author model is
+    /// unknown rather than guessing the configured model.
+    pub model: Option<Arc<str>>,
 }
 
 /// How a review of claimed work stands (STRM-342).
@@ -456,8 +462,11 @@ pub struct Review {
     /// The claimant whose work was reviewed.
     pub author: MemberId,
     pub reviewer: MemberId,
-    /// Model keys (model id, else model name, lowercased) when known
-    /// from `model_members`; `None` for members with no model row.
+    /// Model keys (model id, else model name, lowercased) the reviewer and
+    /// the claimant actually resolved to when the review was recorded
+    /// (STRM-1081); `None` when that member had no identified model, e.g. a
+    /// harness fallback to its default. The gate counts only when both are
+    /// known and different.
     pub reviewer_model: Option<Arc<str>>,
     pub author_model: Option<Arc<str>>,
     pub outcome: ReviewOutcome,

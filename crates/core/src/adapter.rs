@@ -121,6 +121,20 @@ pub struct SessionInfo {
     pub model_note: Option<Arc<str>>,
 }
 
+impl SessionInfo {
+    /// True when the session fell back to the harness default without naming
+    /// the model it runs, because the requested model could not be applied
+    /// (STRM-1081). The member then has no identified model for review
+    /// gating: the configured model is not what answered.
+    pub fn fell_back_to_default(&self) -> bool {
+        self.model.as_deref().is_none_or(|m| m.trim().is_empty())
+            && self
+                .model_note
+                .as_deref()
+                .is_some_and(|note| note.to_ascii_lowercase().contains("default"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatToolsTransport {
     Http,

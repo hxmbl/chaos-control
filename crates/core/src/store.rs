@@ -617,6 +617,12 @@ CREATE INDEX message_revisions_by_message ON message_revisions (message_id, id);
     r#"
 ALTER TABLE model_members ADD COLUMN reported_model TEXT;
 "#,
+    // 22: whether the latest session fell back to the harness default without
+    // naming a model (STRM-1081). The gate must not treat the configured
+    // model as the one that answered when this is set.
+    r#"
+ALTER TABLE model_members ADD COLUMN resolved_default INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// Per-project open databases (workspace + agents). A broken project must not
@@ -3420,6 +3426,12 @@ CREATE TABLE execution_mode_changes (
     changed_at INTEGER NOT NULL
 );
 "#,
+    // STRM-1081: whether the latest session fell back to the harness default
+    // without naming a model, so the review gate does not treat the configured
+    // model as the one that answered.
+    r#"
+ALTER TABLE model_members ADD COLUMN resolved_default INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 const WORKSPACE_MIGRATIONS: &[&str] = &[
@@ -3593,6 +3605,13 @@ CREATE TABLE fanout_messages (
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX fanout_messages_by_channel ON fanout_messages (channel_id, message_id);
+"#,
+    // STRM-1081: the model the claimant's session actually resolved to when
+    // the claim was placed. Reviews also record both models; recording it on
+    // the claim keeps what the work was taken on even if the session later
+    // changes or falls back.
+    r#"
+ALTER TABLE claims ADD COLUMN model TEXT;
 "#,
 ];
 
@@ -5941,7 +5960,7 @@ pub fn pins(c: &Connection, channel: ChannelId) -> Result<Vec<MessageId>> {
 
 // ---------- claims (STRM-340) ----------
 
-const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at, worktree_path";
+const CLAIM_COLS: &str = "id, channel_id, message_id, agent_id, claimed_at, worktree_path, model";
 
 fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
     Ok(Claim {
@@ -5951,6 +5970,7 @@ fn claim_from_row(r: &Row<'_>) -> rusqlite::Result<Claim> {
         agent: MemberId(r.get(3)?),
         claimed_at: r.get::<_, i64>(4)? as Millis,
         worktree_path: r.get::<_, Option<String>>(5)?.map(Arc::from),
+        model: r.get::<_, Option<String>>(6)?.map(Arc::from),
     })
 }
 
@@ -5983,8 +6003,8 @@ pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
 /// `0` when nothing was inserted.
 pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
     let changed = c.execute(
-        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state, worktree_path)
-         SELECT channel_id, id, ?3, ?4, 'open', ?5 FROM messages
+        "INSERT INTO claims (channel_id, message_id, agent_id, claimed_at, state, worktree_path, model)
+         SELECT channel_id, id, ?3, ?4, 'open', ?5, ?6 FROM messages
          WHERE id = ?1 AND channel_id = ?2
            AND NOT EXISTS (SELECT 1 FROM claims WHERE message_id = ?1 AND state = 'open')",
         params![
@@ -5993,6 +6013,7 @@ pub fn insert_claim(c: &Connection, claim: &Claim) -> Result<i64> {
             claim.agent.0,
             claim.claimed_at as i64,
             claim.worktree_path.as_ref().map(|p| p.as_ref()),
+            claim.model.as_ref().map(|m| m.as_ref()),
         ],
     )?;
     Ok(if changed == 1 {

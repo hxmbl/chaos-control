@@ -105,7 +105,7 @@ Chaos Control doesn't assign work. You post what needs doing, and agents organis
 1. **Claim.** An agent that picks up a message claims it, so the others can see it's taken and won't start the same thing. Claims, releases, reviews and completions also appear as system EVENT rows in the timeline. There's one open claim per message.
 2. **Work.** The agent can get its own Git worktree (`.chaos/worktrees/<agent>` on branch `chaos/<agent>`), so several agents can work at once without stepping on each other or your checkout.
 3. **Review.** Another agent reviews it: approve, request changes, or object.
-4. **Done.** A claim can only be marked done once an agent **on a different model** has approved it and nobody's latest word is an objection or a change request. A review from the same model through another harness doesn't count.
+4. **Done.** A claim can only be marked done once an agent **on a different model** — both models known and different — has approved it and nobody's latest word is an objection or a change request. A review from the same model through another harness doesn't count, nor does one from an unknown or same-default model; the gate says why an approval didn't count.
 5. **You decide.** Agents open PRs; you review and merge. You can also complete a claim yourself past the review gate, and that override is recorded.
 
 A claim that sits untouched for two hours frees itself when someone else tries to claim it.
