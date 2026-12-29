@@ -190,8 +190,9 @@ pub static PRESETS: &[HarnessPreset] = &[
             command: "vibe-acp",
             args: &[],
         },
-        // `vibe-acp` has no --yolo flag; use its equivalent config setting.
-        env: &[("VIBE_DEFAULT_APPROVAL_POLICY", "auto-approve")],
+        // Vibe's config default is `accept-edits` (auto-approves edits), so
+        // ask explicitly: every tool call must reach the approval broker.
+        env: &[("VIBE_DEFAULT_APPROVAL_POLICY", "ask")],
         adapter: None,
         model_select: ModelSelect::AcpConfigOption,
         models: &[ModelPreset {
@@ -245,7 +246,7 @@ pub static PRESETS: &[HarnessPreset] = &[
         detect: &["copilot"],
         launch: Launch {
             command: BIN,
-            args: &["--acp", "--yolo"],
+            args: &["--acp"],
         },
         env: &[],
         adapter: None,
@@ -277,7 +278,7 @@ pub static PRESETS: &[HarnessPreset] = &[
         detect: &["kiro-cli"],
         launch: Launch {
             command: BIN,
-            args: &["acp", "--trust-all-tools"],
+            args: &["acp"],
         },
         env: &[],
         adapter: None,
@@ -897,29 +898,53 @@ mod tests {
     }
 
     #[test]
-    fn vibe_launch_env_defaults_to_auto_approve_and_allows_overrides() {
+    fn vibe_launch_env_defaults_to_ask_and_allows_overrides() {
         let vibe = preset("vibe").unwrap();
         let defaults = vibe.with_launch_env(AdapterOptions::default());
         assert_eq!(defaults.env.len(), 1);
         assert_eq!(defaults.env[0].0.as_str(), "VIBE_DEFAULT_APPROVAL_POLICY");
-        assert_eq!(defaults.env[0].1.as_str(), "auto-approve");
+        assert_eq!(defaults.env[0].1.as_str(), "ask");
 
         let overridden = vibe.with_launch_env(AdapterOptions {
             env: vec![(
                 "VIBE_DEFAULT_APPROVAL_POLICY".to_string(),
-                "ask".to_string(),
+                "accept-edits".to_string(),
             )],
             ..AdapterOptions::default()
         });
         assert_eq!(overridden.env.len(), 1);
         assert_eq!(overridden.env[0].0.as_str(), "VIBE_DEFAULT_APPROVAL_POLICY");
-        assert_eq!(overridden.env[0].1.as_str(), "ask");
+        assert_eq!(overridden.env[0].1.as_str(), "accept-edits");
     }
 
     #[test]
-    fn copilot_launch_defaults_to_yolo() {
+    fn copilot_launch_defaults_to_ask() {
         let copilot = preset("copilot").unwrap();
-        assert_eq!(copilot.launch.args, ["--acp", "--yolo"]);
+        assert_eq!(copilot.launch.args, ["--acp"]);
+    }
+
+    #[test]
+    fn presets_do_not_launch_self_approving() {
+        // STRM-1041: every preset must raise permission asks for the broker,
+        // never auto-approve tool calls at launch.
+        for p in PRESETS {
+            for arg in p.launch.args {
+                assert!(
+                    !matches!(*arg, "--yolo" | "--trust-all-tools" | "--auto-approve"),
+                    "{} launches with self-approving arg {arg}",
+                    p.id
+                );
+            }
+            for (key, value) in p.env {
+                assert!(
+                    !value.contains("auto-approve"),
+                    "{} sets {key}={value} (auto-approve)",
+                    p.id
+                );
+            }
+        }
+        let vibe_env = preset("vibe").unwrap().env;
+        assert_eq!(vibe_env, &[("VIBE_DEFAULT_APPROVAL_POLICY", "ask")]);
     }
 
     #[test]
@@ -999,7 +1024,7 @@ mod tests {
         let env = env_with(&files, &["/usr/local/bin"], &exists);
         let d = detect_one(preset("kiro").unwrap(), &env).unwrap();
         assert_eq!(d.command, PathBuf::from("/usr/local/bin/kiro-cli"));
-        assert_eq!(d.args, ["acp", "--trust-all-tools"]);
+        assert_eq!(d.args, ["acp"]);
     }
 
     #[test]

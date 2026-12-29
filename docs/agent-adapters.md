@@ -43,11 +43,11 @@ setup (see below). Launch commands come from the official ACP agent registry.
 |---|---|---|---|---|---|
 | 1 | `codex` | Codex | `codex-acp` | `codex-acp` | ACP model config option |
 | 2 | `fx` | fx | `fx` | `<bin> acp` | ACP model config option |
-| 3 | `vibe` | Mistral Vibe | `vibe-acp`, `vibe` | `vibe-acp` (sibling of `vibe`; auto-approve env) | ACP model config option |
+| 3 | `vibe` | Mistral Vibe | `vibe-acp`, `vibe` | `vibe-acp` (sibling of `vibe`; ask-policy env) | ACP model config option |
 | 4 | `claude-code` | Claude Code | `claude`, `claude-agent-acp` | `claude-agent-acp`, else `npx -y @agentclientprotocol/claude-agent-acp@0.99.1` | ACP model config option |
-| 5 | `copilot` | Copilot CLI | `copilot` | `<bin> --acp --yolo` | ACP model config option |
+| 5 | `copilot` | Copilot CLI | `copilot` | `<bin> --acp` | ACP model config option |
 | 6 | `opencode` | opencode | `opencode` | `<bin> acp` | ACP model config option |
-| 7 | `kiro` | Kiro CLI | `kiro-cli` | `<bin> acp --trust-all-tools` | ACP model config option |
+| 7 | `kiro` | Kiro CLI | `kiro-cli` | `<bin> acp` | ACP model config option |
 | 8 | `devin` | Devin | `devin` | `<bin> acp` | ACP model config option |
 | 9 | `cursor` | Cursor Agent | `cursor-agent` | `<bin> acp` | ACP model config option |
 | 10 | `gemini` | Gemini CLI | `gemini` | `<bin> --acp` | ACP model config option |
@@ -59,14 +59,18 @@ Code counts as not installed. A harness given an explicit `command` in
 `agents.json` counts as installed even when detection didn't find it.
 
 Mistral Vibe's `vibe-acp` binary does not accept `--yolo`; its preset instead
-sets `VIBE_DEFAULT_APPROVAL_POLICY=auto-approve`. An explicit `env` override
-in `agents.json` replaces that default.
-Copilot CLI's ACP preset enables `--yolo`, so Copilot starts with all
-permissions allowed. An explicit `args` override in `agents.json` replaces
-the preset arguments.
-Kiro CLI's ACP preset passes `--trust-all-tools`, which auto-approves all
-tool permission requests. An explicit `args` override in `agents.json`
+sets `VIBE_DEFAULT_APPROVAL_POLICY=ask` (Vibe's config default is `accept-edits`,
+which would auto-approve edits without a card). An explicit `env` override in
+`agents.json` replaces that default.
+Copilot CLI's ACP preset launches with `--acp` only, so tool permission
+requests reach the approval broker. An explicit `args` override in `agents.json`
 replaces the preset arguments.
+Kiro CLI's ACP preset launches with `acp` only (no `--trust-all-tools`), so
+tool permission requests reach the approval broker. An explicit `args` override
+in `agents.json` replaces the preset arguments.
+All three presets must launch with asks enabled (STRM-1041); an override in
+`agents.json` that turns auto-approval back on opts that member out of CC's
+approval card and protected-path gate.
 
 Chaos Control adds its chat MCP server when a session can take it (HTTP when
 the agent advertises `mcpCapabilities.http`, else the stdio bridge); a harness
