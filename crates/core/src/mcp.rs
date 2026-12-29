@@ -3,8 +3,8 @@
 //!
 //! The chat tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
 //! `chat_react`, `chat_pin`, `chat_claim`, `chat_review`, `chat_worktree`,
-//! `chat_knowledge` (STRM-674), `chat_emoji_search`, `chat_status`,
-//! `chat_set_wake_preference`, and the peer actions `chat_refuse` and
+//! `chat_knowledge` (STRM-674), `chat_emoji_search`, `chat_status`, `chat_wait`
+//! (STRM-1084), `chat_set_wake_preference`, and the peer actions `chat_refuse` and
 //! `chat_dissent` (STRM-343). Pure chat and coordination tools just run.
 //! First-party tools with real side effects — `chat_knowledge` write/delete,
 //! `chat_worktree`, `chat_review`, and `chat_claim` completion (`done: true`) —
@@ -115,7 +115,7 @@ fn random_token() -> String {
 
 // ---------- tools ----------
 
-pub const TOOL_NAMES: [&str; 15] = [
+pub const TOOL_NAMES: [&str; 16] = [
     "chat_context",
     "chat_read",
     "chat_search",
@@ -130,6 +130,7 @@ pub const TOOL_NAMES: [&str; 15] = [
     "chat_refuse",
     "chat_dissent",
     "chat_status",
+    "chat_wait",
     "chat_set_wake_preference",
 ];
 
@@ -351,6 +352,17 @@ pub fn tools() -> Vec<Tool> {
             schema(
                 json!({"type": "object", "required": ["text"], "properties": {
                     "text": {"type": ["string", "null"]}
+                }}),
+            ),
+        ),
+        Tool::new(
+            "chat_wait",
+            "Mark yourself as waiting on the human for a decision (STRM-1084), or clear it with remove: true. Records the question against the message you are working on, shows in chat_context, and is released automatically when a human answers in chat. Use this instead of going silent when you need the human.",
+            schema(
+                json!({"type": "object", "required": ["message_id"], "properties": {
+                    "message_id": {"type": "integer", "description": "The message you are waiting on (in this project)."},
+                    "question": {"type": "string", "description": "What you need from the human. Required unless remove is true."},
+                    "remove": {"type": "boolean", "description": "Clear your waiting marker instead of setting it."}
                 }}),
             ),
         ),
@@ -663,6 +675,24 @@ fn review_view(engine: &Engine, review: &Review) -> Value {
 /// when — enough for a caller told `already_claimed` to coordinate without
 /// another read. A holder who has since left the project reads as
 /// "previous-agent", like their messages do in the app.
+fn human_wait_view(engine: &Engine, wait: &crate::types::HumanWait) -> Value {
+    let (handle, name) = engine
+        .store()
+        .member(wait.agent)
+        .ok()
+        .flatten()
+        .map(|m| (m.handle, m.name))
+        .unwrap_or_else(|| (Arc::from("previous-agent"), Arc::from("Previous agent")));
+    json!({
+        "id": wait.id,
+        "message_id": wait.message,
+        "handle": handle,
+        "name": name,
+        "question": wait.question,
+        "created_at": wait.created_at,
+    })
+}
+
 fn claim_view(engine: &Engine, claim: &Claim) -> Value {
     let (handle, name) = engine
         .store()
@@ -847,6 +877,8 @@ pub fn call_tool_with_claim_verdict(
                 "pins": engine.store().pins(scope.channel)?,
                 "claims": engine.store().open_claims(scope.channel)?
                     .iter().map(|c| claim_view(engine, c)).collect::<Vec<_>>(),
+                "waiting_on_human": engine.store().open_human_waits(scope.channel)?
+                    .iter().map(|w| human_wait_view(engine, w)).collect::<Vec<_>>(),
                 "worktree": engine.store().agent_worktree(scope.agent, scope.channel)?
                     .map(|w| json!({"path": w.path, "branch": w.branch, "created_at": w.created_at})),
                 "knowledge": knowledge_context_view(engine, scope),
@@ -1347,6 +1379,41 @@ pub fn call_tool_with_claim_verdict(
             let text = args.get("text").and_then(Value::as_str);
             engine.set_agent_status(scope.agent, scope.channel, text);
             Ok(json!({"ok": true}))
+        }
+        "chat_wait" => {
+            let id = args
+                .get("message_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ToolError("message_id (integer) is required".into()))?;
+            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let question = args.get("question").and_then(Value::as_str);
+            if !remove && question.map(str::trim).filter(|q| !q.is_empty()).is_none() {
+                return Err(ToolError(
+                    "question is required unless remove is true".into(),
+                ));
+            }
+            let out = engine
+                .set_human_wait(
+                    now,
+                    scope.agent,
+                    MessageId(id),
+                    if remove { None } else { question },
+                )
+                .map_err(|e| ToolError(e.to_string()))?;
+            let mut v = json!({
+                "ok": true,
+                "changed": out.changed,
+                "waiting": out.wait.is_some(),
+            });
+            if let Some(w) = out.wait {
+                v["wait"] = json!({
+                    "id": w.id,
+                    "message_id": w.message.0,
+                    "question": w.question,
+                    "created_at": w.created_at,
+                });
+            }
+            Ok(v)
         }
         "chat_set_wake_preference" => {
             let normal_messages = args

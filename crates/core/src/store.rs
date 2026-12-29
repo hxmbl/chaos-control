@@ -2733,6 +2733,78 @@ impl Store {
         };
         open_claims(self.project_workspace(&project)?, channel)
     }
+    /// Open "waiting on human" marker for `agent` in `channel` (STRM-1084).
+    pub fn open_human_wait(
+        &self,
+        channel: ChannelId,
+        agent: MemberId,
+    ) -> Result<Option<HumanWait>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(None);
+        };
+        open_human_wait(self.project_workspace(&project)?, channel, agent)
+    }
+
+    /// Every open "waiting on human" marker in `channel`, oldest first (STRM-1084).
+    pub fn open_human_waits(&self, channel: ChannelId) -> Result<Vec<HumanWait>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(Vec::new());
+        };
+        open_human_waits(self.project_workspace(&project)?, channel)
+    }
+
+    /// Records an open human-wait. Returns the row id, or 0 if a conflicting
+    /// open wait exists for the same agent+channel (caller should release first).
+    pub fn insert_human_wait(&self, wait: &HumanWait) -> Result<i64> {
+        let project = self
+            .project_for_channel(wait.channel)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        insert_human_wait(self.project_workspace(&project)?, wait)
+    }
+
+    /// Releases `agent`'s open human wait in `channel`, if any. Returns true if released.
+    pub fn release_human_wait(
+        &self,
+        channel: ChannelId,
+        agent: MemberId,
+        now: Millis,
+        released_by_message: Option<MessageId>,
+        reason: &str,
+    ) -> Result<bool> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(false);
+        };
+        release_human_wait(
+            self.project_workspace(&project)?,
+            channel,
+            agent,
+            now,
+            released_by_message,
+            reason,
+        )
+    }
+
+    /// Releases all open human waits in `channel` (used when a human answers in chat).
+    /// Returns the number released.
+    pub fn release_human_waits_for_channel(
+        &self,
+        channel: ChannelId,
+        now: Millis,
+        released_by_message: Option<MessageId>,
+        reason: &str,
+    ) -> Result<usize> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(0);
+        };
+        release_human_waits_for_channel(
+            self.project_workspace(&project)?,
+            channel,
+            now,
+            released_by_message,
+            reason,
+        )
+    }
+
     /// Every open claim across all loaded projects (STRM-1080), for the
     /// background lapse sweep.
     pub fn all_open_claims(&self) -> Result<Vec<Claim>> {
@@ -3676,6 +3748,27 @@ ALTER TABLE claims ADD COLUMN paths TEXT;
 ALTER TABLE claims ADD COLUMN branch TEXT;
 ALTER TABLE claims ADD COLUMN pr TEXT;
 ALTER TABLE claims ADD COLUMN merged INTEGER;
+"#,
+    // STRM-1084: an explicit, durable "waiting on the human" marker recorded
+    // against the message being worked. One open wait per agent x channel,
+    // released when a human answers in chat.
+    r#"
+CREATE TABLE human_waits (
+    id                   INTEGER PRIMARY KEY,
+    channel_id           INTEGER NOT NULL REFERENCES channels(id),
+    message_id           INTEGER NOT NULL REFERENCES messages(id),
+    agent_id             INTEGER NOT NULL,
+    question             TEXT NOT NULL,
+    created_at           INTEGER NOT NULL,
+    state                TEXT NOT NULL CHECK (state IN ('open', 'released')),
+    released_at          INTEGER,
+    released_by_message  INTEGER REFERENCES messages(id),
+    release_reason       TEXT
+);
+CREATE UNIQUE INDEX human_waits_one_open
+    ON human_waits (agent_id, channel_id) WHERE state = 'open';
+CREATE INDEX human_waits_by_channel
+    ON human_waits (channel_id, state, created_at);
 "#,
 ];
 
@@ -6071,6 +6164,112 @@ pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
          ORDER BY claimed_at, message_id"
     ))?;
     stmt.query_map([channel.0], claim_from_row)?.collect()
+}
+
+// ---------- human waits (STRM-1084) ----------
+
+const HUMAN_WAIT_COLS: &str = "id, channel_id, message_id, agent_id, question, created_at";
+
+fn human_wait_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HumanWait> {
+    Ok(HumanWait {
+        id: r.get(0)?,
+        channel: ChannelId(r.get(1)?),
+        message: MessageId(r.get(2)?),
+        agent: MemberId(r.get(3)?),
+        question: Arc::from(r.get::<_, String>(4)?),
+        created_at: r.get::<_, i64>(5)?.max(0) as Millis,
+    })
+}
+
+pub fn open_human_wait(
+    c: &Connection,
+    channel: ChannelId,
+    agent: MemberId,
+) -> Result<Option<HumanWait>> {
+    c.query_row(
+        &format!(
+            "SELECT {HUMAN_WAIT_COLS} FROM human_waits
+             WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'open'"
+        ),
+        params![channel.0, agent.0],
+        human_wait_from_row,
+    )
+    .optional()
+}
+
+pub fn open_human_waits(c: &Connection, channel: ChannelId) -> Result<Vec<HumanWait>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {HUMAN_WAIT_COLS} FROM human_waits
+         WHERE channel_id = ?1 AND state = 'open'
+         ORDER BY created_at, id"
+    ))?;
+    stmt.query_map([channel.0], human_wait_from_row)?.collect()
+}
+
+pub fn insert_human_wait(c: &Connection, wait: &HumanWait) -> Result<i64> {
+    let changed = c.execute(
+        "INSERT INTO human_waits (channel_id, message_id, agent_id, question, created_at, state)
+         SELECT channel_id, id, ?3, ?4, ?5, 'open' FROM messages
+         WHERE id = ?1 AND channel_id = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM human_waits
+               WHERE agent_id = ?3 AND channel_id = ?2 AND state = 'open'
+           )",
+        params![
+            wait.message.0,
+            wait.channel.0,
+            wait.agent.0,
+            wait.question.as_ref(),
+            wait.created_at as i64,
+        ],
+    )?;
+    Ok(if changed == 1 {
+        c.last_insert_rowid()
+    } else {
+        0
+    })
+}
+
+pub fn release_human_wait(
+    c: &Connection,
+    channel: ChannelId,
+    agent: MemberId,
+    now: Millis,
+    released_by_message: Option<MessageId>,
+    reason: &str,
+) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE human_waits
+         SET state = 'released', released_at = ?3, released_by_message = ?4, release_reason = ?5
+         WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'open'",
+        params![
+            channel.0,
+            agent.0,
+            now as i64,
+            released_by_message.map(|m| m.0),
+            reason
+        ],
+    )? == 1)
+}
+
+pub fn release_human_waits_for_channel(
+    c: &Connection,
+    channel: ChannelId,
+    now: Millis,
+    released_by_message: Option<MessageId>,
+    reason: &str,
+) -> Result<usize> {
+    c.execute(
+        "UPDATE human_waits
+         SET state = 'released', released_at = ?2, released_by_message = ?3, release_reason = ?4
+         WHERE channel_id = ?1 AND state = 'open'",
+        params![
+            channel.0,
+            now as i64,
+            released_by_message.map(|m| m.0),
+            reason
+        ],
+    )
 }
 
 /// Every open claim in the project workspace, oldest first (STRM-1080).
