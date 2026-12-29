@@ -66,8 +66,11 @@ rules and edge cases are in [docs/agents.md](docs/agents.md); the code map is in
    its only effect on delivery.
 
 5. **One open claim per message; completion is reviewed.** Claims are per
-   message, one holder at a time, with a lazy two-hour TTL. `accepted` is not
-   `completed`: `chat_claim done` requires a counting cross-model approval and
+   message, one holder at a time, with a two-hour TTL swept by a core timer
+   (holder activity anywhere in the project resets it; an unresponsive holder
+   lapses at once, and the next-claim path closes a stale episode it sees).
+   `accepted` is not `completed`: `chat_claim done` requires a counting
+   cross-model approval and
    no latest-word objection or change request. Refusals and dissents are
    first-class recorded stances.
 

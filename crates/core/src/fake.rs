@@ -59,6 +59,10 @@ pub struct Script {
     /// `capabilities.session.mcp.http` on v2; default true).
     #[serde(default = "yes")]
     pub mcp_http: bool,
+    /// The `mode` config option the fake reports at `session/new`
+    /// (default `"read-only"`). Codex must report `read-only` or fail closed.
+    #[serde(default)]
+    pub session_mode: Option<String>,
     /// The highest ACP version spoken: 1 (default, v1 only) or 2 (also the v2
     /// draft; a v1 `initialize` still gets v1). See the module docs.
     #[serde(default)]
@@ -271,10 +275,15 @@ impl FakeAgent {
 
     /// The scripted model selector, `current` (else the first) selected.
     fn model_options(&self, current: Option<&str>) -> Option<Vec<v1::SessionConfigOption>> {
+        let mode = self
+            .script
+            .session_mode
+            .clone()
+            .unwrap_or_else(|| "read-only".to_string());
         let mut options = vec![v1::SessionConfigOption::select(
             "mode",
             "Agent mode",
-            "read-only",
+            mode,
             vec![v1::SessionConfigSelectOption::new("read-only", "Read-only")],
         )];
         if let Some(models) = self.script.models.as_ref() {
@@ -486,7 +495,24 @@ impl FakeAgent {
                         match me2.record_session(json, http, &mcp) {
                             Ok(id) => {
                                 let session = v2::SessionId::new(id);
-                                responder.respond(v2::NewSessionResponse::new(session.clone()))?;
+                                let mode = me2
+                                    .script
+                                    .session_mode
+                                    .clone()
+                                    .unwrap_or_else(|| "read-only".to_string());
+                                let mode_option = v2::SessionConfigOption::select(
+                                    "mode",
+                                    "Agent mode",
+                                    mode,
+                                    vec![v2::SessionConfigSelectOption::new(
+                                        "read-only",
+                                        "Read-only",
+                                    )],
+                                );
+                                responder.respond(
+                                    v2::NewSessionResponse::new(session.clone())
+                                        .config_options(vec![mode_option]),
+                                )?;
                                 // A fresh session reports that it is ready.
                                 cx.send_notification(v2::UpdateSessionNotification::new(
                                     session,

@@ -396,6 +396,7 @@ async fn v2_broker_answer(
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
+    harness: &str,
     broker: Arc<dyn ApprovalBroker>,
     classification: &PathClassification,
     kind: OperationKind,
@@ -441,6 +442,7 @@ async fn v2_broker_answer(
             "path_policy": classification,
             "operation_kind": kind.as_str(),
             "project": project.as_ref().map(|p| p.as_str()),
+            "harness": harness,
         })),
         grantable: false,
     };
@@ -552,6 +554,7 @@ async fn answer(
     agent: MemberId,
     channel: ChannelId,
     turn: Option<BatchId>,
+    harness: &str,
     approval_broker: Option<Arc<dyn ApprovalBroker>>,
     policy: &ProtectedPathsHandle,
     cwd: &std::path::Path,
@@ -574,6 +577,7 @@ async fn answer(
                 agent,
                 channel,
                 turn,
+                harness,
                 broker,
                 &classification,
                 kind,
@@ -631,6 +635,7 @@ pub(crate) async fn open(
     req: &OpenSession,
     pref: ChatToolsPreference,
     model: Option<Arc<str>>,
+    harness: Arc<str>,
 ) -> Result<Arc<dyn AgentSession>, V2Open> {
     let (ready_tx, ready_rx) = oneshot::channel::<Ready>();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
@@ -656,6 +661,7 @@ pub(crate) async fn open(
         req.project.clone(),
         agent,
         channel,
+        harness,
     ));
     match ready_rx.await {
         Ok(Ready::Session(info)) => Ok(Arc::new(V2Session { info, cmd: cmd_tx })),
@@ -684,6 +690,7 @@ async fn run(
     project: Option<ProjectId>,
     agent: MemberId,
     channel: ChannelId,
+    harness: Arc<str>,
 ) {
     let ready = Arc::new(Mutex::new(Some(ready_tx)));
     let ready_main = ready.clone();
@@ -845,6 +852,7 @@ async fn run(
                 let session_cwd = session_cwd.clone();
                 let protected_paths = protected_paths.clone();
                 let project = project.clone();
+                let harness = harness.clone();
                 async move |r: v2::RequestPermissionRequest,
                             responder,
                             _cx: V2ConnectionTo<Agent>| {
@@ -860,6 +868,7 @@ async fn run(
                             agent,
                             channel,
                             turn,
+                            &harness,
                             approval_broker.clone(),
                             &protected_paths,
                             &session_cwd,
@@ -918,6 +927,22 @@ async fn run(
             let session_id = new.session_id.clone();
             *session_id_for_connect.lock().expect("lock") = Some(session_id.0.clone());
             let options = serde_json::to_value(&new.config_options).unwrap_or_default();
+            if harness.as_ref() == "codex" && !crate::acp::codex_reports_read_only(&options) {
+                // Codex must prove the read-only launch pin took effect; without
+                // it the harness may auto-run tools before any ask reaches the
+                // broker. Fail closed and close the session best-effort.
+                send_ready(Ready::Failed(AgentError::new(
+                    AgentErrorKind::Configuration,
+                    "Codex did not report read-only session mode",
+                )));
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    conn.send_request(v2::CloseSessionRequest::new(session_id.clone()))
+                        .block_task(),
+                )
+                .await;
+                return Ok(());
+            }
             let offered = crate::acp::model_option(&options);
             let (current, applied) = match crate::acp::plan_model(model.as_ref(), offered.as_ref())
             {

@@ -313,6 +313,7 @@ impl AgentAdapter for AcpAdapter {
                     &req,
                     self.chat_tools,
                     self.model.clone(),
+                    harness.clone(),
                 )
                 .await
                 {
@@ -463,12 +464,12 @@ pub(crate) fn plan_model(want: Option<&Arc<str>>, offered: Option<&ModelOption>)
     }
 }
 
-fn codex_reports_read_only(config_options: &serde_json::Value) -> bool {
+pub(crate) fn codex_reports_read_only(config_options: &serde_json::Value) -> bool {
     let Some(options) = config_options.as_array() else {
         return false;
     };
     options.iter().any(|option| {
-        let mode_like = ["id", "category", "name"].iter().any(|key| {
+        let mode_like = ["id", "configId", "category", "name"].iter().any(|key| {
             option
                 .get(*key)
                 .and_then(|v| v.as_str())
@@ -1918,8 +1919,18 @@ mod tests {
         assert!(codex_reports_read_only(&serde_json::json!([
             {"id":"mode","currentValue":"read-only"}
         ])));
+        // ACP v2 spells the option id `configId` and carries the mode category.
+        assert!(codex_reports_read_only(&serde_json::json!([
+            {"configId":"mode","category":"mode","currentValue":"read-only"}
+        ])));
+        assert!(codex_reports_read_only(&serde_json::json!([
+            {"configId":"mode","currentValue":"read-only"}
+        ])));
         assert!(!codex_reports_read_only(&serde_json::json!([
             {"id":"mode","currentValue":"full-access"}
+        ])));
+        assert!(!codex_reports_read_only(&serde_json::json!([
+            {"configId":"mode","category":"mode","currentValue":"agent"}
         ])));
         assert!(!codex_reports_read_only(&serde_json::json!([])));
     }

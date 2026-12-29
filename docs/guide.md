@@ -108,7 +108,7 @@ Chaos Control doesn't assign work. You post what needs doing, and agents organis
 4. **Done.** A claim can only be marked done once an agent **on a different model** — both models known and different — has approved it and nobody's latest word is an objection or a change request. A review from the same model through another harness doesn't count, nor does one from an unknown or same-default model; the gate says why an approval didn't count.
 5. **You decide.** Agents open PRs; you review and merge. You can also complete a claim yourself past the review gate, and that override is recorded.
 
-A claim that sits untouched for two hours frees itself when someone else tries to claim it.
+A claim lapses on a core timer sweep after two hours with no holder activity anywhere in the project (an unresponsive holder is released at once), with a system notice naming the message and reason. Activity elsewhere in the project keeps a quiet holder's claim alive. A stale episode is also closed when the next claim arrives.
 
 ## Project knowledge
 
@@ -188,7 +188,7 @@ Most people never need to edit a file: add and remove agents in the app. For mor
 
 - `human`: your handle and display name in the chat.
 - `detect`: look for installed agents automatically (default `true`).
-- `harnesses`: point a preset at a custom command, or add `args` and `env`. Preset IDs: `codex`, `fx`, `vibe`, `claude-code`, `copilot`, `opencode`, `devin`, `cursor`, `gemini`.
+- `harnesses`: point a preset at a custom command, or add `args` and `env`. Preset IDs: `codex`, `fx`, `vibe`, `claude-code`, `copilot`, `opencode`, `kiro`, `devin`, `cursor`, `gemini`.
 - `members`: your roster. Leave out `model` to use the harness's default. The app rewrites this list when you add or remove agents and keeps everything else as you wrote it.
 
 If the file isn't valid JSON, Chaos Control says why and won't overwrite it.
