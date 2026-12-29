@@ -332,10 +332,17 @@ message for now; a Linear source is a later step.
   (reassign/unclaim; the Core API `Core::claim` carries this, the app
   button is later). Refusing a message you claimed frees the claim with
   reason `refused` — the refusal is the logged decline.
-- **Stall timeout.** A claim older than `CLAIM_TTL_MS` (2h) is released
-  as `timeout` when the next claim on that message arrives. Expiry is
-  lazy, evaluated on claim: a stalled claim can never block a message
-  forever, but no timer runs in the background.
+- **Stall timeout (STRM-340, STRM-1080).** A claim with no holder
+  activity for `CLAIM_TTL_MS` (2h) lapses on a core timer sweep, and a
+  claim whose holder goes Unresponsive is released at once — neither
+  waits for the next claim. Each lapse closes the episode (`timeout`
+  or `unresponsive`), emits the claim event and posts one system
+  timeline notice naming the message and reason ("X's claim on #N
+  lapsed: nothing since 02:00", or `holder is unresponsive`). Holder
+  activity is the holder's latest message anywhere in the project, so a
+  claim that is quiet but whose holder is alive and answering elsewhere
+  is kept; the next-claim path also closes a stale episode it sees and
+  does not double-post the notice.
 - **Seen again.** Message views carry `claimed_by` {message_id, handle,
   name, claimed_at} while a claim is open; `chat_context` lists the
   channel's `claims`. The room norms in the orientation and
