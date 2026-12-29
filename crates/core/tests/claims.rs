@@ -5,7 +5,12 @@
 
 mod common;
 
-use chaos_core::{engine::CLAIM_TTL_MS, mcp::Scope, types::*};
+use chaos_core::{
+    engine::{CLAIM_TTL_MS, CoreEvent},
+    lifecycle::LifecycleState,
+    mcp::Scope,
+    types::*,
+};
 use common::*;
 use serde_json::json;
 
@@ -235,8 +240,15 @@ async fn chat_claim_exposes_claim_state_context_and_message_views() {
     );
 }
 
+fn lapsed_notes(history: &[Message]) -> Vec<&Message> {
+    history
+        .iter()
+        .filter(|m| m.origin == Origin::System && m.body.contains("lapsed:"))
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stalled_claim_times_out_on_the_next_claim() {
+async fn a_stalled_claim_lapses_with_one_notice_and_no_double_timeout() {
     let mut h = Harness::new().await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;
     let other = h.agent("other", script(json!({"turns": []}))).await;
@@ -250,11 +262,26 @@ async fn a_stalled_claim_times_out_on_the_next_claim() {
     assert!(!blocked.changed);
     assert_eq!(blocked.claim.as_ref().unwrap().agent, bot.id);
 
-    // Past the TTL, the next claim releases the stalled one as timed out.
+    // Past the TTL with no holder activity, the background sweep releases
+    // the stalled claim and says so, without waiting for another claim.
     h.advance(CLAIM_TTL_MS).await;
+    assert!(
+        h.core.open_claims(h.main).await.unwrap().is_empty(),
+        "the stalled claim lapsed on its own"
+    );
+    let history = h.history().await;
+    let lapsed = lapsed_notes(&history);
+    assert_eq!(lapsed.len(), 1, "one lapsed notice: {lapsed:?}");
+    assert!(lapsed[0].body.contains(&format!("#{}", task.seq)));
+    assert!(lapsed[0].body.contains("nothing since"));
+
+    // A later claim succeeds and does not double-post the timeout event.
     let taken = h.core.claim(other.id, task.id, true).await.unwrap();
     assert!(taken.changed);
-    assert!(taken.timed_out_previous);
+    assert!(
+        !taken.timed_out_previous,
+        "the claim already lapsed; no second timeout"
+    );
     assert_eq!(taken.claim.as_ref().unwrap().agent, other.id);
     assert_eq!(
         taken.claim.as_ref().unwrap().claimed_at,
@@ -263,6 +290,97 @@ async fn a_stalled_claim_times_out_on_the_next_claim() {
     let open = h.core.open_claims(h.main).await.unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].agent, other.id);
+    assert_eq!(
+        lapsed_notes(&h.history().await).len(),
+        1,
+        "later claim must not post another lapsed notice"
+    );
+}
+
+/// STRM-1080: a claim whose holder goes Unresponsive is released at once
+/// with a claim event and notice, not at the two-hour mark; a later claim
+/// does not double-post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unresponsive_holder_claim_is_released_at_once_with_event() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let other = h.agent("other", script(json!({"turns": []}))).await;
+    let task = h.say("task: held by someone who goes dark").await;
+    h.quiesce().await;
+    h.core.claim(bot.id, task.id, true).await.unwrap();
+
+    h.core
+        .set_agent_lifecycle(bot.id, LifecycleState::Unresponsive, false)
+        .await
+        .unwrap();
+    let released = h
+        .wait_for("claim release event", |e| {
+            matches!(e, CoreEvent::Claim { claimed: false, .. })
+        })
+        .await;
+    let CoreEvent::Claim {
+        message, member, ..
+    } = released
+    else {
+        unreachable!()
+    };
+    assert_eq!(message, task.id);
+    assert_eq!(member, bot.id);
+    assert!(
+        h.core.open_claims(h.main).await.unwrap().is_empty(),
+        "an Unresponsive holder's claim is released immediately"
+    );
+    let history = h.history().await;
+    let lapsed = lapsed_notes(&history);
+    assert_eq!(lapsed.len(), 1);
+    assert!(lapsed[0].body.contains(&format!("#{}", task.seq)));
+    assert!(lapsed[0].body.contains("unresponsive"));
+
+    // Someone else can take the now-free message; no second timeout event.
+    let taken = h.core.claim(other.id, task.id, true).await.unwrap();
+    assert!(taken.changed);
+    assert!(!taken.timed_out_previous);
+    assert_eq!(lapsed_notes(&h.history().await).len(), 1);
+}
+
+/// STRM-1080: a holder merely quiet on this claim but alive and answering
+/// elsewhere keeps the claim past the old claim-age TTL; it lapses only
+/// after a full TTL with no activity from the holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_but_alive_holder_keeps_their_claim() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let other = h.agent("other", script(json!({"turns": []}))).await;
+    let task = h.say("task: quiet holder still around").await;
+    h.quiesce().await;
+
+    h.core.claim(bot.id, task.id, true).await.unwrap();
+    h.advance(1000).await;
+    // The holder posts a message (answering elsewhere): activity after the
+    // claim moves their deadline forward by the same amount.
+    h.core
+        .post(bot.id, h.main, "still here, working on it", None)
+        .await
+        .unwrap();
+
+    // The old claim-age TTL passes, but the holder was active 1000ms after
+    // claiming, so the claim is still alive and still blocks another claimant.
+    h.advance(CLAIM_TTL_MS - 500).await;
+    assert_eq!(
+        h.core.open_claims(h.main).await.unwrap().len(),
+        1,
+        "a quiet but alive holder keeps the claim"
+    );
+    let blocked = h.core.claim(other.id, task.id, true).await.unwrap();
+    assert!(!blocked.changed);
+
+    // Once a full TTL passes with no further activity, it lapses.
+    h.advance(1000).await;
+    assert!(h.core.open_claims(h.main).await.unwrap().is_empty());
+    let history = h.history().await;
+    let lapsed = lapsed_notes(&history);
+    assert_eq!(lapsed.len(), 1);
+    assert!(lapsed[0].body.contains("nothing since"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -459,10 +459,11 @@ pub struct Engine {
     refresh: HashMap<(MemberId, ChannelId), ContextRefresh>,
 }
 
-/// How long a claim may sit untouched before the next claim request
-/// releases it as timed out (STRM-340). Expiry is lazy — evaluated when
-/// a claim is placed, not by a timer — so a stalled claim can never
-/// block the message forever, but nothing happens in the background.
+/// How long a claim may sit with no activity from its holder before it
+/// lapses (STRM-340, STRM-1080). The background sweep releases it with a
+/// room notice when this passes, and when the holder goes Unresponsive,
+/// without waiting for the next claim; the next-claim path still closes a
+/// stale episode it sees.
 pub const CLAIM_TTL_MS: Millis = 2 * 60 * 60 * 1000;
 
 /// What [`Engine::claim`] did.
@@ -2081,7 +2082,9 @@ impl Engine {
                         gate: None,
                     });
                 }
-                Some(open) if now.saturating_sub(open.claimed_at) <= CLAIM_TTL_MS => {
+                Some(open)
+                    if now.saturating_sub(self.claim_last_activity(open)) <= CLAIM_TTL_MS =>
+                {
                     return Ok(ClaimOutcome {
                         changed: false,
                         claim: Some(open.clone()),
@@ -2358,6 +2361,72 @@ impl Engine {
                 channel,
                 format!("could not record timeline event: {error}"),
             );
+        }
+    }
+
+    /// When a claim last saw activity from its holder (STRM-1080): the later
+    /// of when it was placed and the holder's latest message anywhere in the
+    /// project. A holder alive and answering elsewhere keeps the claim.
+    fn claim_last_activity(&self, claim: &Claim) -> Millis {
+        let posted = self
+            .store
+            .member_last_message_at(claim.agent, claim.channel)
+            .ok()
+            .flatten()
+            .unwrap_or(claim.claimed_at);
+        posted.max(claim.claimed_at)
+    }
+
+    /// Releases an open claim whose holder went Unresponsive or whose
+    /// activity deadline passed (STRM-1080): closes the episode, emits the
+    /// claim event and posts one system notice naming the message and why.
+    /// A notice, not a dispatch: nothing is assigned and nobody wakes.
+    fn lapse_claim(&mut self, now: Millis, claim: &Claim, release_reason: &str, why: &str) {
+        let Ok(closed) =
+            self.store
+                .close_open_claim_by_id(claim.channel, claim.id, now, release_reason)
+        else {
+            return;
+        };
+        if !closed {
+            return;
+        }
+        self.push_claim_event(claim.channel, claim.message, claim.agent, false);
+        let seq = self
+            .store
+            .message(claim.message)
+            .ok()
+            .flatten()
+            .map(|m| m.seq)
+            .unwrap_or(0);
+        self.note_claim_event(
+            now,
+            claim.channel,
+            format!(
+                "{}'s claim on #{seq} lapsed: {why}",
+                self.display_name(claim.agent)
+            ),
+        );
+    }
+
+    /// Sweeps open claims (STRM-1080): a holder that is Unresponsive loses
+    /// the claim at once; a claim with no holder activity for the TTL
+    /// lapses. Runs from the host timer (`next_deadline` picks the earliest
+    /// claim deadline and wakes at once for an Unresponsive holder).
+    fn sweep_claims(&mut self, now: Millis) {
+        let Ok(claims) = self.store.all_open_claims() else {
+            return;
+        };
+        for claim in claims {
+            if self.status(claim.agent, claim.channel).glow == Glow::Unresponsive {
+                self.lapse_claim(now, &claim, "unresponsive", "holder is unresponsive");
+                continue;
+            }
+            let last = self.claim_last_activity(&claim);
+            if now.saturating_sub(last) >= CLAIM_TTL_MS {
+                let why = format!("nothing since {}", Self::clock_hhmm(last));
+                self.lapse_claim(now, &claim, "timeout", &why);
+            }
         }
     }
 
@@ -4176,7 +4245,8 @@ impl Engine {
     // ---------- time ----------
 
     pub fn next_deadline(&self) -> Option<Millis> {
-        self.rt
+        let rt_deadline = self
+            .rt
             .values()
             .flat_map(|rt| {
                 let idle = rt
@@ -4186,7 +4256,27 @@ impl Engine {
                 [rt.retry_at, idle, rt.turn_deadline]
             })
             .flatten()
-            .min()
+            .min();
+        // STRM-1080: wake for open claims at their activity deadline, and
+        // at once (0) when a holder is Unresponsive so the sweep releases it
+        // without waiting for the next claim or the TTL.
+        let claim_deadline = self.store.all_open_claims().ok().and_then(|claims| {
+            claims
+                .into_iter()
+                .map(|claim| {
+                    if self.status(claim.agent, claim.channel).glow == Glow::Unresponsive {
+                        0
+                    } else {
+                        self.claim_last_activity(&claim)
+                            .saturating_add(CLAIM_TTL_MS)
+                    }
+                })
+                .min()
+        });
+        match (rt_deadline, claim_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn tick(&mut self, now: Millis) {
@@ -4224,6 +4314,14 @@ impl Engine {
                 }
             }
         }
+        self.sweep_claims(now);
+    }
+
+    /// A millisecond timestamp as an HH:MM clock label (UTC), for room
+    /// notices such as a claim lapsed at a time (STRM-1080).
+    fn clock_hhmm(ms: Millis) -> String {
+        let minutes = (ms / 60_000).rem_euclid(24 * 60);
+        format!("{:02}:{:02}", minutes / 60, minutes % 60)
     }
 
     /// A turn reported no harness activity for a whole deadline (STRM-1075):

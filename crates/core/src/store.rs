@@ -2727,6 +2727,29 @@ impl Store {
         };
         open_claims(self.project_workspace(&project)?, channel)
     }
+    /// Every open claim across all loaded projects (STRM-1080), for the
+    /// background lapse sweep.
+    pub fn all_open_claims(&self) -> Result<Vec<Claim>> {
+        let mut all = Vec::new();
+        for conn in self.projects.values() {
+            all.extend(all_open_claims(&conn.workspace)?);
+        }
+        all.sort_by_key(|c| (c.channel.0, c.claimed_at, c.id));
+        Ok(all)
+    }
+    /// When `member` last posted a message anywhere in `channel`'s project
+    /// workspace, if they ever did (STRM-1080: a holder quietly alive and
+    /// answering elsewhere keeps their claim).
+    pub fn member_last_message_at(
+        &self,
+        member: MemberId,
+        channel: ChannelId,
+    ) -> Result<Option<Millis>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Ok(None);
+        };
+        member_last_message_at(self.project_workspace(&project)?, member)
+    }
     /// Records `claim` as open, unless the message already has an open
     /// claim or is not in `claim.channel`. Returns the new claim
     /// episode's id, or 0 when nothing was inserted (STRM-340).
@@ -5975,6 +5998,27 @@ pub fn open_claims(c: &Connection, channel: ChannelId) -> Result<Vec<Claim>> {
          ORDER BY claimed_at, message_id"
     ))?;
     stmt.query_map([channel.0], claim_from_row)?.collect()
+}
+
+/// Every open claim in the project workspace, oldest first (STRM-1080).
+pub fn all_open_claims(c: &Connection) -> Result<Vec<Claim>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {CLAIM_COLS} FROM claims
+         WHERE state = 'open'
+         ORDER BY claimed_at, message_id"
+    ))?;
+    stmt.query_map([], claim_from_row)?.collect()
+}
+
+/// When `member` last posted a message in this project workspace
+/// (STRM-1080).
+pub fn member_last_message_at(c: &Connection, member: MemberId) -> Result<Option<Millis>> {
+    c.query_row(
+        "SELECT MAX(sent_at) FROM messages WHERE author_id = ?1",
+        [member.0],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .map(|t| t.map(|t| t as Millis))
 }
 
 /// Records a claim as open. The insert selects through `messages` and
