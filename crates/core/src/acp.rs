@@ -688,6 +688,20 @@ impl Tracker {
         );
     }
 
+    /// A refreshed room-activity label for a tool-call update (STRM-1001).
+    ///
+    /// Some harnesses send a generic title on the initial `tool_call` (e.g.
+    /// "shell") and the real command later in a `tool_call_update`. The title is
+    /// a harness-provided label, so emitting it keeps the existing safe-label
+    /// rule (no raw arguments are read here).
+    pub fn v1_tool_call_update_activity(update: &v1::ToolCallUpdate) -> Option<Arc<str>> {
+        let title = update.fields.title.as_deref()?.trim();
+        if title.is_empty() {
+            return None;
+        }
+        Some(Arc::from(title))
+    }
+
     pub fn tracked_call(&self, id: &v1::ToolCallId) -> Option<TrackedToolCall> {
         self.tool_calls.get(id.0.as_ref()).cloned()
     }
@@ -1598,6 +1612,9 @@ async fn run_v1(
                         }
                         v1::SessionUpdate::ToolCallUpdate(update) if t.turn.is_some() => {
                             t.observe_v1_tool_call_update(update);
+                            if let Some(label) = Tracker::v1_tool_call_update_activity(update) {
+                                out.push(AgentEvent::Activity { label });
+                            }
                         }
                         v1::SessionUpdate::UsageUpdate(update) => {
                             out.push(AgentEvent::SessionUsage(session_usage_v1(
@@ -1908,6 +1925,28 @@ mod tests {
             ]
         );
         assert_eq!(pinned_harness_env("claude-code", &env), env);
+    }
+
+    #[test]
+    fn v1_tool_call_update_title_refreshes_activity_label() {
+        // STRM-1001: first tool_call may carry a generic title ("shell") while
+        // the real command arrives later in a tool_call_update title.
+        let mut fields = v1::ToolCallUpdateFields::new().title("git status --short".to_string());
+        let update = v1::ToolCallUpdate::new(v1::ToolCallId::new("c1"), fields.clone());
+        assert_eq!(
+            Tracker::v1_tool_call_update_activity(&update).as_deref(),
+            Some("git status --short")
+        );
+
+        // An update with no title does not refresh the label.
+        let no_title =
+            v1::ToolCallUpdate::new(v1::ToolCallId::new("c1"), v1::ToolCallUpdateFields::new());
+        assert_eq!(Tracker::v1_tool_call_update_activity(&no_title), None);
+
+        // A blank title is ignored.
+        fields = v1::ToolCallUpdateFields::new().title("   ".to_string());
+        let blank = v1::ToolCallUpdate::new(v1::ToolCallId::new("c1"), fields);
+        assert_eq!(Tracker::v1_tool_call_update_activity(&blank), None);
     }
 
     fn v1_req(name: Option<&str>, kind: Option<v1::ToolKind>) -> v1::RequestPermissionRequest {
