@@ -21,7 +21,15 @@ use common::*;
 use serde_json::json;
 
 async fn add_model(h: &Harness, harness: &str, model: &str, name: &str) -> ModelMember {
-    let fake = FakeAgent::new(script(json!({"turns": []})));
+    // Advertise the configured model as the session's current model so a
+    // session that opens reports what actually answered (STRM-1081). With no
+    // model id the member runs its harness default, as before.
+    let fake_script = if model.is_empty() {
+        json!({"turns": []})
+    } else {
+        json!({"turns": [], "models": [[model, name]]})
+    };
+    let fake = FakeAgent::new(script(fake_script));
     let f = fake.clone();
     let added = h
         .core
@@ -239,6 +247,10 @@ async fn review_refusals_and_views() {
     assert_eq!(reviewed["review"]["outcome"], json!("approve"));
     assert_eq!(reviewed["review"]["reviewer_model"], json!("model-b"));
     assert_eq!(reviewed["review"]["author_model"], json!("model-a"));
+    assert_eq!(
+        reviewed["review"]["model_pair"],
+        json!("model-b vs model-a")
+    );
     assert_eq!(reviewed["review"]["note"], json!("lgtm"));
     assert_eq!(reviewed["review"]["target_seq"], json!(task.seq));
     assert!(
@@ -546,4 +558,222 @@ async fn review_and_completion_are_system_timeline_events() {
             format!("Alpha Model completed #{}", task.seq),
         ]
     );
+}
+
+/// STRM-1081: an approval on a claim whose author model is unknown is
+/// recorded (the audit trail keeps it) but never counts; the gate says
+/// "author model unknown" rather than guessing the configured model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_author_model_records_approval_but_gate_says_unknown() {
+    let mut h = Harness::new().await;
+    let author = add_model(&h, "fx", "", "Unknown Author").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: unknown author").await;
+    h.quiesce().await;
+
+    let claimed = h.core.claim(author.member.id, task.id, true).await.unwrap();
+    assert_eq!(
+        claimed.claim.as_ref().unwrap().model,
+        None,
+        "a member with no identified model records no claim model"
+    );
+    let reviewed = h
+        .core
+        .review(reviewer.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(
+        !reviewed.counts_toward_gate,
+        "an approval with unknown author model must not count"
+    );
+    assert_eq!(reviewed.review.reviewer_model.as_deref(), Some("model-b"));
+    assert_eq!(reviewed.review.author_model, None);
+
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    let gate = blocked.gate.as_ref().unwrap();
+    assert_eq!(gate.approvals, 0);
+    assert_eq!(gate.uncounted.len(), 1);
+    assert_eq!(gate.uncounted[0].reviewer, reviewer.member.id);
+    assert_eq!(gate.uncounted[0].reason.as_ref(), "author model unknown");
+
+    // The gate summary the room reads carries the same reason (MCP view).
+    let scope_author = scope(&h, author.member.id);
+    let tool = h
+        .tool_approved(
+            scope_author,
+            "chat_claim",
+            json!({"message_id": task.id.0, "done": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tool["completed"], json!(false));
+    assert_eq!(tool["gate"]["passes"], json!(false));
+    assert_eq!(tool["gate"]["approvals"], json!(0));
+    assert_eq!(
+        tool["gate"]["uncounted"][0]["reason"],
+        json!("author model unknown")
+    );
+    assert_eq!(
+        tool["gate"]["uncounted"][0]["reviewer"],
+        json!(reviewer.member.handle.as_ref())
+    );
+}
+
+/// STRM-1081: two members configured with different models that both fell
+/// back to the same harness default do not count for each other, even
+/// though their configured models differ. A genuinely different resolved
+/// model still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_fallen_back_to_the_same_default_do_not_count() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let other = add_model(&h, "fx", "model-c", "Gamma Model").await;
+    let task = h.say("task: same fallback default").await;
+    h.quiesce().await;
+
+    for member in [author.member.id, reviewer.member.id] {
+        let (channel, member) = (h.main, member);
+        h.core
+            .with_engine(move |e, now| {
+                e.session_opened(
+                    now,
+                    member,
+                    channel,
+                    &chaos_core::adapter::SessionInfo {
+                        caps: chaos_core::adapter::Caps::empty(),
+                        protocol: Arc::from("acp/v1"),
+                        native_ref: Arc::from("sess-default"),
+                        agent_name: Some(Arc::from("fx")),
+                        unused_extensions: Vec::new(),
+                        chat_tools: chaos_core::adapter::ChatToolsTransport::None,
+                        model: Some(Arc::from("harness-default")),
+                        models: Vec::new(),
+                        model_note: Some(Arc::from(
+                            "this harness doesn't offer the requested model now; running its default",
+                        )),
+                    },
+                );
+            })
+            .await
+            .unwrap();
+    }
+
+    let claimed = h.core.claim(author.member.id, task.id, true).await.unwrap();
+    assert_eq!(
+        claimed.claim.as_ref().unwrap().model.as_deref(),
+        Some("harness-default"),
+        "the claim records the resolved default, not the configured model"
+    );
+    let reviewed = h
+        .core
+        .review(reviewer.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(
+        !reviewed.counts_toward_gate,
+        "same resolved default must not count even with different configured models"
+    );
+    assert_eq!(
+        reviewed.review.reviewer_model.as_deref(),
+        Some("harness-default")
+    );
+    assert_eq!(
+        reviewed.review.author_model.as_deref(),
+        Some("harness-default")
+    );
+
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    let gate = blocked.gate.as_ref().unwrap();
+    assert_eq!(gate.approvals, 0);
+    assert_eq!(
+        gate.uncounted[0].reason.as_ref(),
+        "same model: harness-default"
+    );
+
+    // A genuinely different resolved model still counts.
+    let ok = h
+        .core
+        .review(other.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(ok.counts_toward_gate);
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
+    assert_eq!(done.gate.as_ref().unwrap().approvals, 1);
+}
+
+/// STRM-1081: a session that fell back to the harness default without naming
+/// a model has no identified model; the configured model is not substituted
+/// for it. With the author on that fallback, the gate says "author model
+/// unknown" instead of counting a different-model approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_default_without_model_id_is_unknown_not_configured() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: unnamed fallback").await;
+    h.quiesce().await;
+
+    let (channel, member) = (h.main, author.member.id);
+    h.core
+        .with_engine(move |e, now| {
+            e.session_opened(
+                now,
+                member,
+                channel,
+                &chaos_core::adapter::SessionInfo {
+                    caps: chaos_core::adapter::Caps::empty(),
+                    protocol: Arc::from("acp/v1"),
+                    native_ref: Arc::from("sess-fallback"),
+                    agent_name: Some(Arc::from("fx")),
+                    unused_extensions: Vec::new(),
+                    chat_tools: chaos_core::adapter::ChatToolsTransport::None,
+                    model: None,
+                    models: Vec::new(),
+                    model_note: Some(Arc::from(
+                        "this harness doesn't offer model-a now; running its default",
+                    )),
+                },
+            );
+        })
+        .await
+        .unwrap();
+
+    let claimed = h.core.claim(author.member.id, task.id, true).await.unwrap();
+    assert_eq!(
+        claimed.claim.as_ref().unwrap().model,
+        None,
+        "an unnamed default fallback has no model key to record"
+    );
+    let reviewed = h
+        .core
+        .review(reviewer.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(!reviewed.counts_toward_gate);
+    assert_eq!(reviewed.review.reviewer_model.as_deref(), Some("model-b"));
+    assert_eq!(reviewed.review.author_model, None);
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    let gate = blocked.gate.as_ref().unwrap();
+    assert_eq!(gate.approvals, 0);
+    assert_eq!(gate.uncounted[0].reason.as_ref(), "author model unknown");
 }

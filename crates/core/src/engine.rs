@@ -504,6 +504,18 @@ pub struct GateSummary {
     pub objected: Vec<MemberId>,
     /// Reviewers whose latest word is request-changes.
     pub changes_requested: Vec<MemberId>,
+    /// Latest-word approvals that were recorded but do not count, with the
+    /// reason ("author model unknown", "reviewer model unknown", "same
+    /// model: ..."), so the gate says why it is still blocked (STRM-1081).
+    pub uncounted: Vec<UncountedApproval>,
+}
+
+/// One recorded approval that does not satisfy the cross-model gate
+/// (STRM-1081): who approved, and why the model check could not count it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UncountedApproval {
+    pub reviewer: MemberId,
+    pub reason: Arc<str>,
 }
 
 impl GateSummary {
@@ -517,8 +529,8 @@ impl GateSummary {
     /// (STRM-342): the gate state the completion closed under.
     pub fn snapshot(&self) -> String {
         format!(
-            "approvals={} objected={:?} changes_requested={:?}",
-            self.approvals, self.objected, self.changes_requested
+            "approvals={} objected={:?} changes_requested={:?} uncounted={:?}",
+            self.approvals, self.objected, self.changes_requested, self.uncounted
         )
     }
 }
@@ -2139,6 +2151,7 @@ impl Engine {
                 .agent_worktree(member, m.channel)?
                 .filter(|w| crate::worktree::exists(std::path::Path::new(w.path.as_ref())))
                 .map(|w| w.path);
+            let model = self.model_key(member)?;
             let mut mine = Claim {
                 id: 0,
                 channel: m.channel,
@@ -2146,6 +2159,7 @@ impl Engine {
                 agent: member,
                 claimed_at: now,
                 worktree_path,
+                model,
             };
             let inserted_id = self.store.insert_claim(&mine)?;
             if inserted_id != 0 {
@@ -2636,28 +2650,56 @@ impl Engine {
     /// runs its harness's default model — a default names no model
     /// (the grouping key `default@<harness>` is not one), so it can
     /// never satisfy model diversity at the gate (STRM-342).
-    /// Prefers the session-reported model (STRM-940) when present,
-    /// since that is what the harness actually ran.
+    /// Prefers the model the session actually reported (STRM-940) when
+    /// present, since that is what the harness really ran. If the latest
+    /// session fell back to the harness default without naming a model
+    /// (STRM-1081), the member has no identified model: the configured
+    /// model is not what answered, so it is `None`. Only before any
+    /// session has resolved one does the configured model stand in.
     fn model_key(&self, member: MemberId) -> Result<Option<Arc<str>>, PostError> {
         let mm = crate::roster::model_member(self.conn(), member)
             .map_err(|e| PostError::Store(e.to_string()))?;
         Ok(mm.and_then(|mm| {
-            let id = mm.reported_model.as_deref().or(mm.model.as_deref())?;
+            let id = if let Some(reported) = mm.reported_model.as_deref() {
+                reported
+            } else if mm.resolved_default {
+                return None;
+            } else {
+                mm.model.as_deref()?
+            };
             let info = crate::harness::ModelInfo::new(Some(id), mm.model_name.as_ref());
             Some(Arc::from(crate::harness::model_key(&mm.harness, &info)))
         }))
     }
 
-    /// Whether a recorded approval counts toward the gate (STRM-342):
-    /// the reviewer is on a known model different from the claimant's
-    /// (recorded at review time). An approve with no reviewer model
-    /// never counts; with no author model it counts — there is no
-    /// known model for it to match.
+    /// Why a recorded approval does not count toward the gate (STRM-342,
+    /// STRM-1081), or `None` when it does: both models must be known and
+    /// different. An unknown author model is called out explicitly rather
+    /// than guessing the configured model; an unknown reviewer model or a
+    /// same-model pair never counts either.
+    fn uncounted_reason(
+        reviewer_model: &Option<Arc<str>>,
+        author_model: &Option<Arc<str>>,
+    ) -> Option<Arc<str>> {
+        match (reviewer_model, author_model) {
+            (None, _) => Some(Arc::from("reviewer model unknown")),
+            (Some(_), None) => Some(Arc::from("author model unknown")),
+            (Some(reviewer), Some(author)) if reviewer == author => {
+                Some(Arc::from(format!("same model: {reviewer}")))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a recorded approval counts toward the gate (STRM-342): the
+    /// reviewer is on a known model different from the claimant's known model
+    /// (both recorded at review time). An approve with either model unknown
+    /// never counts.
     fn counts_toward_gate(
         reviewer_model: &Option<Arc<str>>,
         author_model: &Option<Arc<str>>,
     ) -> bool {
-        reviewer_model.is_some() && reviewer_model != author_model
+        Self::uncounted_reason(reviewer_model, author_model).is_none()
     }
 
     /// Records `reviewer`'s review of the claimed work in `message`
@@ -2688,7 +2730,14 @@ impl Engine {
             return Err(PostError::OwnClaim);
         }
         let reviewer_model = self.model_key(reviewer)?;
-        let author_model = self.model_key(open.agent)?;
+        // Prefer the model recorded on the claim (what the claimant's session
+        // had resolved to when they took the work, STRM-1081); fall back to
+        // the current resolved model for claims placed before it was recorded
+        // or before the claimant's session had reported one.
+        let author_model = match open.model.clone() {
+            Some(model) => Some(model),
+            None => self.model_key(open.agent)?,
+        };
         let review = Review {
             channel: m.channel,
             target: message,
@@ -2749,8 +2798,9 @@ impl Engine {
         for (reviewer, r) in latest {
             match r.outcome {
                 ReviewOutcome::Approve => {
-                    if Self::counts_toward_gate(&r.reviewer_model, &r.author_model) {
-                        gate.approvals += 1;
+                    match Self::uncounted_reason(&r.reviewer_model, &r.author_model) {
+                        Some(reason) => gate.uncounted.push(UncountedApproval { reviewer, reason }),
+                        None => gate.approvals += 1,
                     }
                 }
                 ReviewOutcome::Object => gate.objected.push(reviewer),
@@ -2759,6 +2809,7 @@ impl Engine {
         }
         gate.objected.sort();
         gate.changes_requested.sort();
+        gate.uncounted.sort_by_key(|u| u.reviewer);
         Ok(gate)
     }
 
@@ -3527,10 +3578,12 @@ impl Engine {
                 })));
             }
         }
-        if let Some(model) = info.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        let reported = info.model.as_deref().filter(|s| !s.trim().is_empty());
+        let fell_back = info.fell_back_to_default();
+        if reported.is_some() || fell_back {
             let _ = self
                 .store
-                .tx(|c| crate::roster::set_reported_model(c, agent, Some(model)));
+                .tx(|c| crate::roster::set_session_model(c, agent, reported, fell_back));
         }
         self.publish_status(agent, channel);
     }

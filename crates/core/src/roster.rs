@@ -34,14 +34,21 @@ pub struct ModelMember {
     /// The model the session actually reported at open (STRM-940). Preferred
     /// for review gating when present; `None` when never reported.
     pub reported_model: Option<Arc<str>>,
+    /// The latest session resolved to the harness default without naming a
+    /// model, because the requested model could not be applied (STRM-1081).
+    /// When set (and `reported_model` is `None`), the member has no identified
+    /// model: the configured model is not what answered, so the gate must not
+    /// count it as the claimant's or reviewer's model.
+    pub resolved_default: bool,
 }
 
-const COLS: &str = "m.id, m.kind, m.handle, m.name, x.harness, x.model, x.model_name, x.wake_normal_messages, x.reported_model";
+const COLS: &str = "m.id, m.kind, m.handle, m.name, x.harness, x.model, x.model_name, x.wake_normal_messages, x.reported_model, x.resolved_default";
 
 fn from_row(r: &rusqlite::Row<'_>) -> Result<ModelMember> {
     let model: String = r.get(5)?;
     let wake_normal_messages: i64 = r.get(7)?;
     let reported: Option<String> = r.get(8)?;
+    let resolved_default: i64 = r.get(9)?;
     Ok(ModelMember {
         member: member_from_row(r)?,
         harness: Arc::from(r.get::<_, String>(4)?),
@@ -52,6 +59,7 @@ fn from_row(r: &rusqlite::Row<'_>) -> Result<ModelMember> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(Arc::from),
+        resolved_default: resolved_default != 0,
     })
 }
 
@@ -106,13 +114,21 @@ pub fn set_wake_normal_messages(c: &Connection, member: MemberId, enabled: bool)
     )? == 1)
 }
 
-/// Records the model a session actually reported at open (STRM-940). Empty/None
-/// clears it. False when `member` is not a model member.
-pub fn set_reported_model(c: &Connection, member: MemberId, model: Option<&str>) -> Result<bool> {
-    let value = model.map(str::trim).filter(|s| !s.is_empty());
+/// Records the model a session actually resolved to at open (STRM-940,
+/// STRM-1081): `reported` is the model id the harness named (if any), and
+/// `resolved_default` says it fell back to its default without naming a model.
+/// An empty/None `reported` with `resolved_default` false leaves the member
+/// with no new information. False when `member` is not a model member.
+pub fn set_session_model(
+    c: &Connection,
+    member: MemberId,
+    reported: Option<&str>,
+    resolved_default: bool,
+) -> Result<bool> {
+    let value = reported.map(str::trim).filter(|s| !s.is_empty());
     Ok(c.execute(
-        "UPDATE model_members SET reported_model = ?2 WHERE member_id = ?1",
-        params![member.0, value],
+        "UPDATE model_members SET reported_model = ?2, resolved_default = ?3 WHERE member_id = ?1",
+        params![member.0, value, resolved_default as i64],
     )? == 1)
 }
 

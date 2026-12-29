@@ -373,26 +373,38 @@ never wake anyone, like claims.
   channel member and not the claimant, and the message must currently
   be claimed; violations answer `own_claim` / `not_claimed` and record
   nothing. Model keys come from `model_members` (model id, else model
-  name, lowercased). History is kept; the gate reads each reviewer's
-  latest word since the current claim episode began. Reviewing and
-  claim completion ask for user approval through the approval broker
-  (STRM-923) and fail closed without it.
-- **Counting.** Only an approve from a reviewer on a known *different*
-  model than the claimant counts toward the gate (recorded either
-  way; the response says `counts_toward_gate`). A same-model approval
-  from another harness or persona does not count. With no author
-  model recorded (legacy agents), a known reviewer model counts.
+  name, lowercased) and record the model the session actually resolved
+  to (STRM-1081): the session-reported model (STRM-940) when present,
+  else the configured model only if no session has resolved one yet.
+  When the latest session fell back to the harness default without
+  naming a model, the member has no identified model — the configured
+  model is not substituted for it. The claim records the claimant's
+  resolved model when placed. History is kept; the gate reads each
+  reviewer's latest word since the current claim episode began.
+  Reviewing and claim completion ask for user approval through the
+  approval broker (STRM-923) and fail closed without it.
+- **Counting.** Only an approve where both the reviewer's and the
+  claimant's models are known and *different* counts toward the gate
+  (recorded either way; the response says `counts_toward_gate`). A
+  same-model approval from another harness or persona does not count,
+  two members that fell back to the same default do not count for
+  each other, and an approval with an unknown author model (including
+  legacy agents with no model) is recorded but does not count and the
+  gate says `author model unknown` rather than guessing.
 - **Completion.** `chat_claim {remove: true, done: true}` completes
   instead of handing the claim back. It closes as `done` only with at
   least one counting approval and no outstanding latest-word
   objection or change request; otherwise nothing changes and the
   answer carries the gate (`approvals`, `objected`,
-  `changes_requested`, `passes`). Plain release stays ungated. A
-  human may complete past the gate — recorded as an `override`
-  release with the failing gate state attached. Only the claimant or
-  a human can complete a claim at all.
-- **Seen again.** Message views carry `reviews`; `chat_context` lists
-  the channel's 10 newest with summaries ("Beta Model approved #12").
+  `changes_requested`, `uncounted`, `passes`), where `uncounted`
+  lists each non-counting approval with its reviewer and reason.
+  Plain release stays ungated. A human may complete past the gate —
+  recorded as an `override` release with the failing gate state
+  attached. Only the claimant or a human can complete a claim at all.
+- **Seen again.** Message views carry `reviews` with the model pair
+  (`reviewer_model`, `author_model`, `model_pair` and in the summary);
+  `chat_context` lists the channel's 10 newest with summaries
+  ("Beta Model approved #12 (model-b vs model-a)").
 - **Timeline.** Reviews are recorded as `system` timeline messages
   ("X approved #N: note", "X requested changes on #N", "X objected to
   #N") so they appear as distinct EVENT rows in the app.

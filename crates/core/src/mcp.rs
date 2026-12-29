@@ -282,7 +282,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_review",
-            "Review claimed work (STRM-342): approve, request changes, or object to the work in a claimed message, with an optional note. You must be a channel member and not the claimant. Reviews are recorded with your model and the claimant's; only an approve from a different model counts toward the completion gate. Quiet: wakes and notifies nobody. The claimant completes with chat_claim done:true once approved with no objections outstanding. Reviewing asks for user approval through the approval broker (STRM-923) and fails closed without it.",
+            "Review claimed work (STRM-342): approve, request changes, or object to the work in a claimed message, with an optional note. You must be a channel member and not the claimant. Reviews are recorded with the model your session actually resolved to and the claimant's, shown as the model pair on the review; only an approve where both models are known and different counts toward the completion gate, and the gate says why an approval did not count (STRM-1081). Quiet: wakes and notifies nobody. The claimant completes with chat_claim done:true once approved with no objections outstanding. Reviewing asks for user approval through the approval broker (STRM-923) and fails closed without it.",
             schema(
                 json!({"type": "object", "required": ["message_id", "outcome"], "properties": {
                     "message_id": {"type": "integer", "description": "The claimed message to review (in this project)."},
@@ -596,10 +596,21 @@ fn gate_view(engine: &Engine, gate: &crate::engine::GateSummary) -> Value {
             .map(|id| json!(member_handle(engine, *id).0))
             .collect()
     };
+    let uncounted: Vec<Value> = gate
+        .uncounted
+        .iter()
+        .map(|u| {
+            json!({
+                "reviewer": member_handle(engine, u.reviewer).0,
+                "reason": u.reason,
+            })
+        })
+        .collect();
     json!({
         "approvals": gate.approvals,
         "objected": handles(&gate.objected),
         "changes_requested": handles(&gate.changes_requested),
+        "uncounted": uncounted,
         "passes": gate.passes(),
     })
 }
@@ -619,6 +630,12 @@ fn review_view(engine: &Engine, review: &Review) -> Value {
         ReviewOutcome::RequestChanges => "requested changes on",
         ReviewOutcome::Object => "objected to",
     };
+    // Show the model pair on every review row (STRM-1081): what checked
+    // what. "unknown" means the session did not resolve to an identified
+    // model (e.g. it fell back to the harness default).
+    let reviewer_label = review.reviewer_model.as_deref().unwrap_or("unknown");
+    let author_label = review.author_model.as_deref().unwrap_or("unknown");
+    let model_pair = format!("{reviewer_label} vs {author_label}");
     let mut view = json!({
         "target": review.target,
         "target_seq": target_seq,
@@ -627,8 +644,11 @@ fn review_view(engine: &Engine, review: &Review) -> Value {
         "outcome": review.outcome.as_str(),
         "reviewer_model": review.reviewer_model,
         "author_model": review.author_model,
+        "model_pair": model_pair,
         "created_at": review.created_at,
-        "summary": target_seq.map(|seq| format!("{name} {verb} #{seq}")),
+        "summary": target_seq.map(|seq| format!(
+            "{name} {verb} #{seq} ({reviewer_label} vs {author_label})"
+        )),
     });
     if let Some(note) = &review.note {
         view["note"] = json!(note);
@@ -657,6 +677,9 @@ fn claim_view(engine: &Engine, claim: &Claim) -> Value {
     });
     if let Some(path) = &claim.worktree_path {
         view["worktree_path"] = json!(path);
+    }
+    if let Some(model) = &claim.model {
+        view["model"] = json!(model);
     }
     view
 }
