@@ -1,7 +1,7 @@
 //! The chat MCP server agents use to take part in the room, plus the stdio
 //! bridge for agents that drop HTTP MCP servers.
 //!
-//! The chat tools: `chat_context`, `chat_read`, `chat_search`, `chat_send`,
+//! The chat tools: `chat_context`, `chat_usage`, `chat_read`, `chat_search`, `chat_send`,
 //! `chat_react`, `chat_pin`, `chat_claim`, `chat_review`, `chat_worktree`,
 //! `chat_knowledge` (STRM-674), `chat_emoji_search`, `chat_status`,
 //! `chat_set_wake_preference`, and the peer actions `chat_refuse` and
@@ -51,6 +51,7 @@ use crate::{
     engine::{Engine, PostError, PostRequest, SettingError, StanceRequest},
     reaction,
     types::*,
+    usage::{RoomUsageSummary, UsageSummary},
 };
 
 /// What a token grants: one agent in one channel (its session's channel).
@@ -115,8 +116,9 @@ fn random_token() -> String {
 
 // ---------- tools ----------
 
-pub const TOOL_NAMES: [&str; 15] = [
+pub const TOOL_NAMES: [&str; 16] = [
     "chat_context",
+    "chat_usage",
     "chat_read",
     "chat_search",
     "chat_send",
@@ -211,7 +213,12 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "chat_context",
-            "Who you are, which channel this is, who's in it (with presence), your read position and how far everyone else has read (read_receipts). Also carries `knowledge`: the persistent project knowledge index (STRM-674) when the project has a folder. Cheap; call it first.",
+            "Who you are, which channel this is, who's in it (with presence), your read position and how far everyone else has read (read_receipts). Also carries `usage`: today's recorded tokens/cost/context for you, each agent and the room (local harness records only, never provider quota), including any daily ceiling and whether it is holding you. Also carries `knowledge`: the persistent project knowledge index (STRM-674) when the project has a folder. Cheap; call it first.",
+            schema(json!({"type": "object", "properties": {}})),
+        ),
+        Tool::new(
+            "chat_usage",
+            "Today's recorded harness usage in this channel (STRM-1083): tokens, cost, context window, session totals and burn trend for you, every agent and the room, plus any daily token ceiling and whether an agent is held. Read from local store rows only; never provider quota. Cheap.",
             schema(json!({"type": "object", "properties": {}})),
         ),
         Tool::new(
@@ -395,6 +402,66 @@ fn scope_project(engine: &Engine, scope: Scope) -> Result<ProjectId, ToolError> 
         .store()
         .project_for_channel(scope.channel)
         .ok_or_else(|| ToolError("not_found: no such channel".into()))
+}
+
+fn usage_summary_view(u: &UsageSummary) -> Value {
+    json!({
+        "model": u.model,
+        "session_tokens": u.session_tokens,
+        "session_cost": u.session_cost.as_ref().map(|c| c.amount),
+        "session_cost_currency": u.session_cost.as_ref().map(|c| c.currency.clone()),
+        "today_tokens": u.today_tokens,
+        "today_cost": u.today_cost,
+        "cost_currency": u.cost_currency,
+        "context_used": u.context_used,
+        "context_size": u.context_size,
+        "trend_tokens_per_hour": u.trend_tokens_per_hour,
+        "ceiling_tokens": u.ceiling_tokens,
+        "held_by_ceiling": u.held_by_ceiling,
+        "session_updated_at": u.session_updated_at,
+    })
+}
+
+fn room_usage_view(r: &RoomUsageSummary) -> Value {
+    json!({
+        "session_tokens": r.session_tokens,
+        "session_cost": r.session_cost,
+        "today_tokens": r.today_tokens,
+        "today_cost": r.today_cost,
+        "cost_currency": r.cost_currency,
+        "active_agents_today": r.active_agents_today,
+        "trend_tokens_per_hour": r.trend_tokens_per_hour,
+    })
+}
+
+/// The `usage` block shared by `chat_context` and `chat_usage` (STRM-1083):
+/// the caller's own summary, every agent's (with handles), and the room
+/// totals — all from local store rows.
+fn usage_snapshot_view(engine: &Engine, scope: Scope, now: Millis) -> Result<Value, ToolError> {
+    let snapshot = engine.usage_snapshot(scope.channel, now)?;
+    let you = snapshot
+        .agents
+        .iter()
+        .find(|a| a.agent == scope.agent)
+        .map(usage_summary_view);
+    let agents: Vec<Value> = snapshot
+        .agents
+        .iter()
+        .map(|a| {
+            let mut v = usage_summary_view(a);
+            if let Some(m) = engine.store().member(a.agent).ok().flatten() {
+                v["handle"] = json!(m.handle);
+                v["name"] = json!(m.name);
+            }
+            v["agent"] = json!(a.agent);
+            v
+        })
+        .collect();
+    Ok(json!({
+        "you": you,
+        "room": room_usage_view(&snapshot.room),
+        "agents": agents,
+    }))
 }
 
 fn channel_arg(engine: &Engine, scope: Scope, args: &Value) -> Result<ChannelId, ToolError> {
@@ -849,6 +916,7 @@ pub fn call_tool_with_claim_verdict(
                     .iter().map(|c| claim_view(engine, c)).collect::<Vec<_>>(),
                 "worktree": engine.store().agent_worktree(scope.agent, scope.channel)?
                     .map(|w| json!({"path": w.path, "branch": w.branch, "created_at": w.created_at})),
+                "usage": usage_snapshot_view(engine, scope, now)?,
                 "knowledge": knowledge_context_view(engine, scope),
                 "reviews": engine.store().recent_reviews(scope.channel, 10)?
                     .iter().map(|r| review_view(engine, r)).collect::<Vec<_>>(),
@@ -859,6 +927,12 @@ pub fn call_tool_with_claim_verdict(
                     .iter().map(|r| recent_reaction_view(engine, r)).collect::<Vec<_>>(),
                 "norms": "Speak with chat_send (reply_to the message you answer). React (chat_react) when no words are needed; reactions wake nobody. Claim work you pick up with chat_claim (one owner at a time; complete finished work with chat_claim done:true, hand it back with remove:true) — a claim does not answer a ping, so still report back, and claimed work completes only after a different-model review approves it (chat_review / chat_claim done). chat_claim puts you in your own git worktree by default — the claim returns its path and chat_worktree shows it again — so work there by that absolute path, not in the shared project folder (a folder that is not a git repository degrades to the folder itself, noted on the claim); releasing your last claim in the channel removes a clean worktree and keeps a dirty one, saying so. You may say no (chat_refuse) or disagree (chat_dissent) with your reason; both are fine and nobody overrules them. Mention people only when you need them; no @everyone/@all. Project knowledge (STRM-674) is in `knowledge` here and via chat_knowledge; check it after a refresh before re-asking.",
             }))
+        }
+        "chat_usage" => {
+            if !engine.store().is_member(scope.channel, scope.agent)? {
+                return Err(ToolError("not_found: no such channel".into()));
+            }
+            usage_snapshot_view(engine, scope, now)
         }
         "chat_read" => {
             let channel = channel_arg(engine, scope, args)?;

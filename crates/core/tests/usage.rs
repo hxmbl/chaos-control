@@ -8,6 +8,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use chaos_core::{
     acp::{AcpAdapter, SpawnTransport},
     host::AgentSpec,
+    mcp::Scope,
+    types::{MemberId, Origin},
     usage::{TokenUsage, UsageCost},
 };
 use common::*;
@@ -235,6 +237,200 @@ async fn harness_that_sends_no_usage_records_nothing() {
         .unwrap();
     assert!(session.unwrap().is_none(), "no session usage row");
     assert!(calls.unwrap().is_empty(), "no model-call usage rows");
+}
+
+fn scope(h: &Harness, agent: MemberId) -> Scope {
+    Scope {
+        agent,
+        channel: h.main,
+        epoch: 0,
+    }
+}
+
+fn batches_in(state: &'static str, n: i64) -> impl Fn(&rusqlite::Connection) -> bool + Clone {
+    move |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM batches WHERE state = ?1",
+            [state],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            == n
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_context_and_chat_usage_show_recorded_usage() {
+    let mut h = Harness::new().await;
+    let agent = h
+        .agent(
+            "usage",
+            script(json!({
+                "models": [["gpt-6-luna", "6 Luna"]],
+                "turns": [{"steps": [
+                    {"text": "working"},
+                    {"token_usage": {"total_tokens": 120}},
+                    {"token_usage": {"total_tokens": 50}},
+                    {"usage_update": {
+                        "used": 120,
+                        "size": 200000,
+                        "cost_amount": 0.045,
+                        "cost_currency": "USD",
+                        "cumulative_total_tokens": 170
+                    }},
+                    {"text": "done"}
+                ]}]
+            })),
+        )
+        .await;
+    h.say("@usage report your usage").await;
+    h.until("turn settled", batches_in("settled", 1)).await;
+
+    let ctx = h
+        .core
+        .tool(scope(&h, agent.id), "chat_context", json!({}))
+        .await
+        .unwrap();
+    let usage = &ctx["usage"];
+    assert_eq!(usage["you"]["model"], "gpt-6-luna");
+    assert_eq!(usage["you"]["session_tokens"], 170);
+    assert_eq!(usage["you"]["today_tokens"], 170);
+    assert_eq!(usage["you"]["context_used"], 120);
+    assert_eq!(usage["you"]["context_size"], 200_000);
+    assert_eq!(usage["you"]["today_cost"], 0.045);
+    assert_eq!(usage["you"]["cost_currency"], "USD");
+    assert_eq!(usage["you"]["ceiling_tokens"], serde_json::Value::Null);
+    assert_eq!(usage["you"]["held_by_ceiling"], false);
+    assert_eq!(usage["room"]["today_tokens"], 170);
+    assert_eq!(usage["room"]["active_agents_today"], 1);
+    assert_eq!(usage["agents"][0]["handle"], "usage");
+    assert!(
+        usage["you"]["trend_tokens_per_hour"].is_null()
+            || usage["you"]["trend_tokens_per_hour"].is_number()
+    );
+
+    let only_usage = h
+        .core
+        .tool(scope(&h, agent.id), "chat_usage", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(only_usage["you"]["today_tokens"], 170);
+    assert_eq!(only_usage["room"]["today_tokens"], 170);
+    assert_eq!(only_usage["agents"][0]["handle"], "usage");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_ceiling_holds_pending_work_and_raising_it_releases_it() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                {"steps": [
+                    {"token_usage": {"total_tokens": 170}},
+                    {"text": "done"}
+                ]},
+                {"steps": [send_reply("after raise")]}
+            ]})),
+        )
+        .await;
+    h.core
+        .set_usage_ceiling(project_id(), bot.id, Some(100))
+        .await
+        .unwrap();
+    h.say("@bot go").await;
+    h.until("first turn settled", batches_in("settled", 1))
+        .await;
+    assert_eq!(h.prompts("bot").len(), 1);
+
+    // Usage is now over the ceiling: the next ping stays pending and is held.
+    h.say("@bot again").await;
+    h.quiesce().await;
+    h.until("pending batch", batches_in("pending", 1)).await;
+    assert_eq!(h.prompts("bot").len(), 1, "held while over the ceiling");
+    let st = h.core.status(bot.id, h.main).await.unwrap();
+    assert!(
+        st.presence
+            .as_deref()
+            .is_some_and(|p| p.contains("daily usage ceiling reached")),
+        "presence explains the hold: {st:?}"
+    );
+    let notices: Vec<_> = h
+        .history()
+        .await
+        .into_iter()
+        .filter(|m| m.origin == Origin::System)
+        .collect();
+    assert_eq!(notices.len(), 1, "one ceiling notice: {notices:?}");
+    assert!(
+        notices[0].body.contains("usage ceiling"),
+        "{}",
+        notices[0].body
+    );
+
+    let ctx = h
+        .core
+        .tool(scope(&h, bot.id), "chat_usage", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ctx["you"]["ceiling_tokens"], 100);
+    assert_eq!(ctx["you"]["held_by_ceiling"], true);
+
+    // Raising the ceiling releases the pending batch now.
+    h.core
+        .set_usage_ceiling(project_id(), bot.id, Some(500))
+        .await
+        .unwrap();
+    let reply = h
+        .wait_message("reply after raising the ceiling", Some(bot.id))
+        .await;
+    assert_eq!(&*reply.body, "after raise");
+    assert_eq!(h.prompts("bot").len(), 2);
+    h.until("second turn settled", batches_in("settled", 2))
+        .await;
+    let st = h.core.status(bot.id, h.main).await.unwrap();
+    assert!(
+        !st.presence
+            .as_deref()
+            .is_some_and(|p| p.contains("usage ceiling")),
+        "hold cleared after raising the ceiling: {st:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_ceiling_resets_at_the_next_local_day() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                {"steps": [
+                    {"token_usage": {"total_tokens": 170}},
+                    {"text": "done"}
+                ]},
+                {"steps": [send_reply("next day")]}
+            ]})),
+        )
+        .await;
+    h.core
+        .set_usage_ceiling(project_id(), bot.id, Some(100))
+        .await
+        .unwrap();
+    h.say("@bot go").await;
+    h.until("first turn settled", batches_in("settled", 1))
+        .await;
+    h.say("@bot again").await;
+    h.quiesce().await;
+    h.until("pending batch", batches_in("pending", 1)).await;
+    assert_eq!(h.prompts("bot").len(), 1);
+
+    // Cross the next local midnight: the host timer wakes and dispatches.
+    h.advance(24 * 60 * 60 * 1000).await;
+    let reply = h.wait_message("next-day reply", Some(bot.id)).await;
+    assert_eq!(&*reply.body, "next day");
+    assert_eq!(h.prompts("bot").len(), 2);
+    h.until("second turn settled", batches_in("settled", 2))
+        .await;
 }
 
 /// Live verification (ignored): a signed-in codex-acp 2.18.0 reports

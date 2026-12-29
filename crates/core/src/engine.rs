@@ -8,7 +8,10 @@
 //! The rules (triggers, batches, acceptance, obligations) are written
 //! up in `docs/agents.md`; the comments here point at the code that enforces them.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use rusqlite::Connection;
 
@@ -26,6 +29,10 @@ use crate::{
     reaction::{self, PingAnswers, PingAnswersError},
     store::{self, NewMessage, ProjectDeletion, Store},
     types::*,
+    usage::{
+        self, ChannelUsageSnapshot, RoomUsageSummary, TodayTotals, UsageCeiling, UsageSummary,
+        UsageSummaryInputs, local_day_start_ms, next_local_day_start_ms, summarize_usage,
+    },
 };
 
 use chaos_log::{Context as LogContext, Level as LogLevel};
@@ -253,6 +260,8 @@ pub enum SettingError {
     InvalidApprovalRule(String),
     /// An execution-mode override was rejected (bad scope or scope id).
     InvalidModeScope(String),
+    /// A daily usage ceiling was not a positive token count.
+    InvalidUsageCeiling(String),
     Store(String),
 }
 
@@ -268,6 +277,7 @@ impl std::fmt::Display for SettingError {
             SettingError::UnknownAgent => f.write_str("no such agent or chat membership"),
             SettingError::InvalidApprovalRule(e) => write!(f, "invalid approval rule: {e}"),
             SettingError::InvalidModeScope(e) => write!(f, "invalid mode scope: {e}"),
+            SettingError::InvalidUsageCeiling(e) => write!(f, "invalid usage ceiling: {e}"),
             SettingError::Store(e) => write!(f, "store error: {e}"),
         }
     }
@@ -442,6 +452,11 @@ struct Rt {
     /// When the in-flight turn next hits its silence deadline; reset by any
     /// activity the harness reports (STRM-1075).
     turn_deadline: Option<Millis>,
+    /// While an agent's daily usage ceiling is reached, when it resets
+    /// (next local midnight; STRM-1083).
+    ceiling_until: Option<Millis>,
+    /// Presence line while held by the daily usage ceiling (STRM-1083).
+    ceiling_held: Option<Arc<str>>,
 }
 
 pub struct Engine {
@@ -1152,7 +1167,11 @@ impl Engine {
             // STRM-766: persisted fallback when the in-memory note is lost
             // on restart. A newer direct-ping obligation clears it because
             // latest_obligation_state only returns Ignored for the latest.
-            note.or_else(|| rt.status.clone()).or_else(ignored_note)
+            rt.ceiling_held
+                .clone()
+                .or(note)
+                .or_else(|| rt.status.clone())
+                .or_else(ignored_note)
         };
         AgentStatus {
             agent,
@@ -3183,6 +3202,288 @@ impl Engine {
         Ok(parsed.unwrap_or_default())
     }
 
+    // --- Usage display and daily ceilings (STRM-1083) -------------------
+
+    /// The project's per-agent daily token ceilings.
+    pub fn usage_ceilings(
+        &self,
+        project: &ProjectId,
+    ) -> Result<BTreeMap<MemberId, UsageCeiling>, rusqlite::Error> {
+        let raw = self
+            .store
+            .project_setting(project, usage::USAGE_CEILING_KEY)?;
+        Ok(usage::parse_usage_ceilings(raw.as_deref()))
+    }
+
+    fn write_usage_ceilings(
+        &mut self,
+        now: Millis,
+        project: &ProjectId,
+        ceilings: &BTreeMap<MemberId, UsageCeiling>,
+    ) -> rusqlite::Result<()> {
+        let raw = usage::serialize_usage_ceilings(ceilings);
+        self.store
+            .set_project_setting(project, usage::USAGE_CEILING_KEY, raw.as_deref(), now)
+    }
+
+    /// Sets (`Some(tokens)`) or clears (`None`) an agent's daily token ceiling
+    /// in the project. Clearing or raising it releases a held agent at once
+    /// and pumps its pending work; lowering it takes effect at the next
+    /// dispatch (a running turn is never interrupted).
+    pub fn set_usage_ceiling(
+        &mut self,
+        now: Millis,
+        project: &ProjectId,
+        member: MemberId,
+        tokens: Option<u64>,
+    ) -> Result<Option<u64>, SettingError> {
+        if self.store.project(project)?.is_none() {
+            return Err(SettingError::UnknownProject);
+        }
+        if tokens == Some(0) {
+            return Err(SettingError::InvalidUsageCeiling(
+                "a ceiling must be at least 1 token".into(),
+            ));
+        }
+        let mut ceilings = self.usage_ceilings(project)?;
+        match tokens {
+            Some(limit) => {
+                ceilings.insert(
+                    member,
+                    UsageCeiling {
+                        tokens: limit,
+                        notified_day: None,
+                    },
+                );
+            }
+            None => {
+                ceilings.remove(&member);
+            }
+        }
+        self.write_usage_ceilings(now, project, &ceilings)?;
+        let mut pump_channels: Vec<ChannelId> = self
+            .rt
+            .iter()
+            .filter(|((agent, _), rt)| {
+                *agent == member && (rt.ceiling_held.is_some() || rt.ceiling_until.is_some())
+            })
+            .map(|((_, channel), _)| *channel)
+            .collect();
+        for ((agent, _), rt) in self.rt.iter_mut() {
+            if *agent == member {
+                rt.ceiling_until = None;
+                rt.ceiling_held = None;
+            }
+        }
+        for channel in self.store.channels_with_pending(member).unwrap_or_default() {
+            if !pump_channels.contains(&channel) {
+                pump_channels.push(channel);
+            }
+        }
+        for channel in pump_channels {
+            self.publish_status(member, channel);
+            self.pump(now, member, channel);
+        }
+        Ok(tokens)
+    }
+
+    /// One agent's recorded usage summary for a channel (local rows only; no
+    /// provider or network call).
+    pub fn usage_summary(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        now: Millis,
+    ) -> Result<UsageSummary, rusqlite::Error> {
+        let Some(project) = self.store.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ceilings = self.usage_ceilings(&project)?;
+        self.usage_summary_with(
+            agent,
+            channel,
+            now,
+            local_day_start_ms(now),
+            ceilings.get(&agent).map(|c| c.tokens),
+        )
+    }
+
+    fn usage_summary_with(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        now: Millis,
+        day_start: Millis,
+        ceiling_tokens: Option<u64>,
+    ) -> Result<UsageSummary, rusqlite::Error> {
+        let session = self.store.session_usage(agent, channel)?;
+        let session_opened_at = self.store.session_opened_at(agent, channel)?;
+        let today_calls = self
+            .store
+            .model_call_usage_since(agent, channel, day_start)?;
+        let session_call_tokens = match session_opened_at {
+            Some(opened) => self.store.model_call_tokens_since(agent, channel, opened)?,
+            None => 0,
+        };
+        let today_daily = self.store.daily_usage(agent, channel, day_start)?;
+        Ok(summarize_usage(
+            agent,
+            channel,
+            &UsageSummaryInputs {
+                session: session.as_ref(),
+                session_opened_at,
+                today_calls: &today_calls,
+                session_call_tokens,
+                today_daily,
+                ceiling_tokens,
+                now,
+            },
+        ))
+    }
+
+    /// Every agent's usage summary plus the room totals for a channel today.
+    pub fn usage_snapshot(
+        &self,
+        channel: ChannelId,
+        now: Millis,
+    ) -> Result<ChannelUsageSnapshot, rusqlite::Error> {
+        let Some(project) = self.store.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ceilings = self.usage_ceilings(&project)?;
+        let day_start = local_day_start_ms(now);
+        let mut agents = Vec::new();
+        let mut session_tokens = 0u64;
+        let mut any_session_tokens = false;
+        let mut session_cost = 0.0f64;
+        let mut any_session_cost = false;
+        let mut today_tokens = 0u64;
+        let mut today_cost = 0.0f64;
+        let mut any_today_cost = false;
+        let mut currency: Option<Arc<str>> = None;
+        let mut trend = 0.0f64;
+        let mut any_trend = false;
+        let mut active_agents_today = 0u64;
+        for member in self.store.members_of(channel)? {
+            if member.kind != MemberKind::Agent {
+                continue;
+            }
+            let summary = self.usage_summary_with(
+                member.id,
+                channel,
+                now,
+                day_start,
+                ceilings.get(&member.id).map(|c| c.tokens),
+            )?;
+            today_tokens = today_tokens.saturating_add(summary.today_tokens);
+            if let Some(tokens) = summary.session_tokens {
+                session_tokens = session_tokens.saturating_add(tokens);
+                any_session_tokens = true;
+            }
+            if let Some(cost) = &summary.session_cost {
+                session_cost += cost.amount;
+                any_session_cost = true;
+                currency.get_or_insert_with(|| cost.currency.clone());
+            }
+            if let Some(cost) = summary.today_cost {
+                today_cost += cost;
+                any_today_cost = true;
+            }
+            if let Some(c) = &summary.cost_currency {
+                currency.get_or_insert_with(|| c.clone());
+            }
+            if let Some(t) = summary.trend_tokens_per_hour {
+                trend += t;
+                any_trend = true;
+            }
+            if summary.today_tokens > 0 {
+                active_agents_today += 1;
+            }
+            agents.push(summary);
+        }
+        Ok(ChannelUsageSnapshot {
+            agents,
+            room: RoomUsageSummary {
+                channel,
+                session_tokens: any_session_tokens.then_some(session_tokens),
+                session_cost: any_session_cost.then_some(session_cost),
+                today_tokens,
+                today_cost: any_today_cost.then_some(today_cost),
+                cost_currency: currency,
+                active_agents_today,
+                trend_tokens_per_hour: any_trend.then_some(trend),
+            },
+        })
+    }
+
+    /// True when `agent`'s daily ceiling for `channel`'s project is reached.
+    /// Records the hold and presence, and posts one room notice per local day
+    /// the first time it is hit. The caller must not dispatch while true.
+    fn ceiling_holds(
+        &mut self,
+        now: Millis,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> Result<bool, rusqlite::Error> {
+        let Some(project) = self.store.project_for_channel(channel) else {
+            return Ok(false);
+        };
+        let ceilings = self.usage_ceilings(&project)?;
+        let Some(ceiling) = ceilings.get(&agent).cloned() else {
+            self.clear_ceiling_hold(agent, channel);
+            return Ok(false);
+        };
+        let day_start = local_day_start_ms(now);
+        let today = self.store.project_today_usage(&project, day_start)?;
+        let used = today.get(&agent).map(TodayTotals::tokens).unwrap_or(0);
+        if used < ceiling.tokens {
+            self.clear_ceiling_hold(agent, channel);
+            return Ok(false);
+        }
+        let until = next_local_day_start_ms(now);
+        let presence: Arc<str> = Arc::from(format!(
+            "daily usage ceiling reached ({}/{})",
+            usage::format_tokens_compact(used),
+            usage::format_tokens_compact(ceiling.tokens)
+        ));
+        {
+            let rt = self.rt.entry((agent, channel)).or_default();
+            rt.ceiling_until = Some(until);
+            rt.ceiling_held = Some(presence);
+        }
+        self.publish_status(agent, channel);
+        if ceiling.notified_day != Some(day_start) {
+            let mut updated = ceilings;
+            if let Some(c) = updated.get_mut(&agent) {
+                c.notified_day = Some(day_start);
+            }
+            self.write_usage_ceilings(now, &project, &updated)?;
+            let handle = self
+                .store
+                .member(agent)
+                .ok()
+                .flatten()
+                .map(|m| m.handle)
+                .unwrap_or_else(|| Arc::from("agent"));
+            let notice = format!(
+                "@{handle} reached today's usage ceiling ({}/{} tokens); its work is held until the ceiling resets tomorrow or is raised.",
+                usage::format_tokens_compact(used),
+                usage::format_tokens_compact(ceiling.tokens)
+            );
+            let _ = self.system_note(now, channel, &notice);
+        }
+        Ok(true)
+    }
+
+    fn clear_ceiling_hold(&mut self, agent: MemberId, channel: ChannelId) {
+        let had = self.rt.get_mut(&(agent, channel)).is_some_and(|rt| {
+            rt.ceiling_held.take().is_some() || rt.ceiling_until.take().is_some()
+        });
+        if had {
+            self.publish_status(agent, channel);
+        }
+    }
+
     // --- Agent lifecycle (STRM-686) -------------------------------------
 
     fn lifecycle_err(e: rusqlite::Error) -> SettingError {
@@ -3624,6 +3925,15 @@ impl Engine {
         let Some(pending) = self.store.pending_batch(agent, channel)? else {
             return Ok(());
         };
+        // STRM-1083: a reached daily ceiling holds queued work until the next
+        // local day (or until the ceiling is raised/cleared); the batch stays
+        // pending so nothing is lost.
+        if self
+            .ceiling_holds(now, agent, channel)
+            .map_err(|e| PostError::Store(e.to_string()))?
+        {
+            return Ok(());
+        }
         // Everything in it already answered (e.g. by a reply sent mid-turn)?
         let triggers = self
             .store
@@ -4461,7 +4771,7 @@ impl Engine {
                     .idle_since
                     .filter(|_| rt.phase == Phase::Open)
                     .map(|t| t + self.policy.idle_close_ms);
-                [rt.retry_at, idle, rt.turn_deadline]
+                [rt.retry_at, idle, rt.turn_deadline, rt.ceiling_until]
             })
             .flatten()
             .min();
@@ -4502,6 +4812,13 @@ impl Engine {
             if due_retry {
                 self.rt.get_mut(&(agent, channel)).expect("key").retry_at = None;
                 self.pump_with_reason(now, agent, channel, Some("retry"));
+            }
+            let due_ceiling = self.rt[&(agent, channel)]
+                .ceiling_until
+                .is_some_and(|t| t <= now);
+            if due_ceiling {
+                self.clear_ceiling_hold(agent, channel);
+                self.pump_with_reason(now, agent, channel, Some("ceiling"));
             }
             let rt = &self.rt[&(agent, channel)];
             let idle_due = rt.phase == Phase::Open

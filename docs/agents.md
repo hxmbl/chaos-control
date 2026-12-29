@@ -850,6 +850,17 @@ cannot overwrite it.
   capability matrix row below pins the verified version. Tests: `usage.rs`
   unit tests, `tests/usage.rs` (v1 + v2 parsing/storage, no-usage harness,
   ignored live codex-acp check).
+- **Usage shown and daily ceilings (STRM-1083).** `chat_context` (and its
+  cheap `chat_usage` tool) show the recorded local usage: today's tokens and
+  cost, session totals and cost, context window and burn trend, per agent and
+  for the room. These are the harness-reported rows above, never a provider
+  quota. An optional per-agent daily token ceiling
+  (`usage_ceiling_tokens` project setting, set through
+  `Core::set_usage_ceiling`) holds queued work at its next dispatch once the
+  agent's local-day total reaches the ceiling: presence reads
+  `daily usage ceiling reached (used/limit)`, one room notice is posted that
+  day, and the work resumes at the next local midnight or as soon as the
+  ceiling is raised or cleared. A turn already running is never interrupted.
 - Agents otherwise run under their native permission settings. Chaos Control
   does not change an agent's permission mode (`session/set_mode`).
 - The old single-file schema kept permission-era tables (`permission_requests`,

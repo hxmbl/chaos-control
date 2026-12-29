@@ -27,7 +27,7 @@
 //!   only while it has no folder (`adopt_import`'s guarded update).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -41,8 +41,8 @@ use crate::{
     lifecycle::{LifecycleState, MembershipState},
     types::*,
     usage::{
-        CumulativeUsage, ModelCallUsage, ModelCallUsageRecord, ModelUsage, SessionUsage,
-        SessionUsageUpdate, TokenUsage, UsageCost,
+        CumulativeUsage, DailyUsage, FieldUpdate, ModelCallUsage, ModelCallUsageRecord, ModelUsage,
+        SessionUsage, SessionUsageUpdate, TodayTotals, TokenUsage, UsageCost, local_day_start_ms,
     },
 };
 
@@ -2249,6 +2249,11 @@ impl Store {
         };
         let ag = self.project_agents(&project)?;
         let current = session_usage_db(ag, agent, channel)?;
+        // Cost/token increments before `apply` consumes `current`: session
+        // figures are cumulative and reset when a session reopens, so summing
+        // positive deltas per local day gives today's totals across session
+        // restarts (STRM-1083).
+        let (cost_delta, token_delta) = session_usage_deltas(current.as_ref(), update);
         let next = update.apply(current, now);
         let cumulative = next.cumulative.as_ref();
         let cumulative_models = match cumulative {
@@ -2258,7 +2263,9 @@ impl Store {
             ),
             _ => None,
         };
-        ag.execute(
+        let day_start = local_day_start_ms(now) as i64;
+        let tx = ag.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO session_usage
              (agent_id, channel_id, model, used_tokens, context_size,
               cost_amount, cost_currency, cumulative_total_tokens,
@@ -2298,6 +2305,30 @@ impl Store {
                 now as i64,
             ],
         )?;
+        if cost_delta.is_some() || token_delta > 0 {
+            let cost_amount = cost_delta.as_ref().map(|c| c.amount).unwrap_or(0.0);
+            let currency = cost_delta.as_ref().map(|c| c.currency.as_ref());
+            tx.execute(
+                "INSERT INTO usage_daily
+                 (agent_id, channel_id, day_start, cost_amount, currency, session_delta_tokens, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(agent_id, channel_id, day_start) DO UPDATE SET
+                    cost_amount = cost_amount + excluded.cost_amount,
+                    currency = COALESCE(currency, excluded.currency),
+                    session_delta_tokens = session_delta_tokens + excluded.session_delta_tokens,
+                    updated_at = excluded.updated_at",
+                params![
+                    agent.0,
+                    channel.0,
+                    day_start,
+                    cost_amount,
+                    currency,
+                    to_sql_count(token_delta),
+                    now as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2354,6 +2385,17 @@ impl Store {
         agent: MemberId,
         channel: ChannelId,
     ) -> Result<Vec<ModelCallUsageRecord>> {
+        self.model_call_usage_since(agent, channel, 0)
+    }
+
+    /// Recorded model calls for an agent x channel at or after `since`, oldest
+    /// first (STRM-1083: today's calls for the usage line and ceiling).
+    pub fn model_call_usage_since(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        since: Millis,
+    ) -> Result<Vec<ModelCallUsageRecord>> {
         let Some(project) = self.project_for_channel(channel) else {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         };
@@ -2362,27 +2404,151 @@ impl Store {
             "SELECT id, batch_id, model, total_tokens, input_tokens, output_tokens,
                     thought_tokens, cached_read_tokens, cached_write_tokens, recorded_at
              FROM model_call_usage
-             WHERE agent_id = ?1 AND channel_id = ?2
+             WHERE agent_id = ?1 AND channel_id = ?2 AND recorded_at >= ?3
              ORDER BY id",
         )?;
-        let rows = stmt.query_map(params![agent.0, channel.0], |row| {
-            Ok(ModelCallUsageRecord {
-                id: row.get(0)?,
-                turn: row.get::<_, Option<i64>>(1)?.map(BatchId),
-                model: row.get::<_, Option<String>>(2)?.map(Arc::from),
-                usage: TokenUsage {
-                    total_tokens: from_sql_count(row.get::<_, i64>(3)?),
-                    input_tokens: row.get::<_, Option<i64>>(4)?.map(from_sql_count),
-                    output_tokens: row.get::<_, Option<i64>>(5)?.map(from_sql_count),
-                    thought_tokens: row.get::<_, Option<i64>>(6)?.map(from_sql_count),
-                    cached_read_tokens: row.get::<_, Option<i64>>(7)?.map(from_sql_count),
-                    cached_write_tokens: row.get::<_, Option<i64>>(8)?.map(from_sql_count),
-                },
-                recorded_at: row.get::<_, i64>(9)?.max(0) as Millis,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![agent.0, channel.0, to_sql_count(since)],
+            model_call_row,
+        )?;
         rows.collect()
     }
+
+    /// Sum of recorded model-call tokens for an agent x channel at or after
+    /// `since` (used for session totals when a harness omits cumulative).
+    pub fn model_call_tokens_since(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        since: Millis,
+    ) -> Result<u64> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ag = self.project_agents(&project)?;
+        let sum: i64 = ag.query_row(
+            "SELECT COALESCE(SUM(total_tokens), 0) FROM model_call_usage
+             WHERE agent_id = ?1 AND channel_id = ?2 AND recorded_at >= ?3",
+            params![agent.0, channel.0, to_sql_count(since)],
+            |row| row.get(0),
+        )?;
+        Ok(from_sql_count(sum))
+    }
+
+    /// When the current session for `(agent, channel)` was opened, if any.
+    pub fn session_opened_at(&self, agent: MemberId, channel: ChannelId) -> Result<Option<Millis>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ag = self.project_agents(&project)?;
+        Ok(ag
+            .query_row(
+                "SELECT opened_at FROM sessions WHERE agent_id = ?1 AND channel_id = ?2",
+                params![agent.0, channel.0],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|t| t.max(0) as Millis))
+    }
+
+    /// Accumulated daily cost and session-cumulative token deltas for one
+    /// agent x channel on the local day starting at `day_start`.
+    pub fn daily_usage(
+        &self,
+        agent: MemberId,
+        channel: ChannelId,
+        day_start: Millis,
+    ) -> Result<DailyUsage> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        daily_usage_db(self.project_agents(&project)?, agent, channel, day_start)
+    }
+
+    /// Today's totals per agent across the whole project, for daily ceilings
+    /// (STRM-1083). Model-call rows are summed when present; otherwise the
+    /// positive session-cumulative deltas accumulated in `usage_daily` stand
+    /// in.
+    pub fn project_today_usage(
+        &self,
+        project: &ProjectId,
+        day_start: Millis,
+    ) -> Result<BTreeMap<MemberId, TodayTotals>> {
+        let ag = self.project_agents(project)?;
+        let mut out: BTreeMap<MemberId, TodayTotals> = BTreeMap::new();
+        {
+            let mut stmt = ag.prepare(
+                "SELECT agent_id, COALESCE(SUM(total_tokens), 0), COUNT(*)
+                 FROM model_call_usage
+                 WHERE recorded_at >= ?1
+                 GROUP BY agent_id",
+            )?;
+            let rows = stmt.query_map(params![to_sql_count(day_start)], |row| {
+                Ok((
+                    MemberId(row.get::<_, i64>(0)?),
+                    from_sql_count(row.get::<_, i64>(1)?),
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            for r in rows {
+                let (agent, tokens, count) = r?;
+                let entry = out.entry(agent).or_default();
+                entry.model_call_tokens = tokens;
+                entry.model_call_count = count;
+            }
+        }
+        {
+            let mut stmt = ag.prepare(
+                "SELECT agent_id, COALESCE(SUM(session_delta_tokens), 0),
+                        COALESCE(SUM(cost_amount), 0), MAX(currency)
+                 FROM usage_daily WHERE day_start = ?1
+                 GROUP BY agent_id",
+            )?;
+            let rows = stmt.query_map(params![to_sql_count(day_start)], |row| {
+                let amount: f64 = row.get(2)?;
+                let currency: Option<String> = row.get(3)?;
+                Ok((
+                    MemberId(row.get::<_, i64>(0)?),
+                    from_sql_count(row.get::<_, i64>(1)?),
+                    currency.map(|c| UsageCost {
+                        amount,
+                        currency: Arc::from(c),
+                    }),
+                ))
+            })?;
+            for r in rows {
+                let (agent, tokens, cost) = r?;
+                let entry = out.entry(agent).or_default();
+                entry.session_delta_tokens = tokens;
+                entry.cost = cost;
+            }
+        }
+        Ok(out)
+    }
+
+    /// All stored session usage snapshots in one channel (`agent_id`, snapshot).
+    pub fn session_usage_for_channel(
+        &self,
+        channel: ChannelId,
+    ) -> Result<Vec<(MemberId, SessionUsage)>> {
+        let Some(project) = self.project_for_channel(channel) else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let ag = self.project_agents(&project)?;
+        let mut stmt = ag.prepare(
+            "SELECT agent_id FROM session_usage WHERE channel_id = ?1 ORDER BY agent_id",
+        )?;
+        let ids = stmt.query_map(params![channel.0], |row| row.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for id in ids {
+            let agent = MemberId(id?);
+            if let Some(s) = session_usage_db(ag, agent, channel)? {
+                out.push((agent, s));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn project_setting(&self, project: &ProjectId, key: &str) -> Result<Option<String>> {
         let Ok(ws) = self.project_workspace(project) else {
             return Ok(None);
@@ -3773,6 +3939,23 @@ CREATE TABLE model_call_usage (
 );
 CREATE INDEX model_call_usage_by_session
     ON model_call_usage (agent_id, channel_id, id);
+"#,
+    // STRM-1083: per-day spend and cumulative-token deltas so "today's cost"
+    // survives session restarts and app restarts without double-counting
+    // cumulative session figures. Local store only; never a provider quota.
+    r#"
+CREATE TABLE usage_daily (
+    agent_id              INTEGER NOT NULL,
+    channel_id            INTEGER NOT NULL,
+    day_start             INTEGER NOT NULL,
+    cost_amount           REAL NOT NULL DEFAULT 0,
+    currency              TEXT,
+    session_delta_tokens  INTEGER NOT NULL DEFAULT 0,
+    updated_at            INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, channel_id, day_start)
+);
+CREATE INDEX usage_daily_by_channel_day
+    ON usage_daily (channel_id, day_start);
 "#,
 ];
 
@@ -6902,6 +7085,89 @@ fn session_usage_db(
         },
     )
     .optional()
+}
+
+fn model_call_row(row: &Row<'_>) -> Result<ModelCallUsageRecord> {
+    Ok(ModelCallUsageRecord {
+        id: row.get(0)?,
+        turn: row.get::<_, Option<i64>>(1)?.map(BatchId),
+        model: row.get::<_, Option<String>>(2)?.map(Arc::from),
+        usage: TokenUsage {
+            total_tokens: from_sql_count(row.get::<_, i64>(3)?),
+            input_tokens: row.get::<_, Option<i64>>(4)?.map(from_sql_count),
+            output_tokens: row.get::<_, Option<i64>>(5)?.map(from_sql_count),
+            thought_tokens: row.get::<_, Option<i64>>(6)?.map(from_sql_count),
+            cached_read_tokens: row.get::<_, Option<i64>>(7)?.map(from_sql_count),
+            cached_write_tokens: row.get::<_, Option<i64>>(8)?.map(from_sql_count),
+        },
+        recorded_at: row.get::<_, i64>(9)?.max(0) as Millis,
+    })
+}
+
+/// Positive deltas of a session usage patch: `(cost increment, cumulative
+/// token increment)`. A reset (lower cost or lower cumulative total than the
+/// stored snapshot, e.g. after session reopen) yields no negative delta, and
+/// the new lower baseline is still stored so the next increase counts from it.
+fn session_usage_deltas(
+    current: Option<&SessionUsage>,
+    update: &SessionUsageUpdate,
+) -> (Option<UsageCost>, u64) {
+    let cost = match &update.cost {
+        FieldUpdate::Set(next) if next.amount.is_finite() && next.amount > 0.0 => {
+            let prev = current
+                .and_then(|s| s.cost.as_ref())
+                .filter(|c| c.currency == next.currency)
+                .map(|c| c.amount);
+            let delta = match prev {
+                Some(p) => (next.amount - p).max(0.0),
+                None => next.amount,
+            };
+            (delta > 1e-12).then(|| UsageCost {
+                amount: delta,
+                currency: next.currency.clone(),
+            })
+        }
+        _ => None,
+    };
+    let tokens = match (
+        &update.cumulative,
+        current.and_then(|s| s.cumulative.as_ref()),
+    ) {
+        (FieldUpdate::Set(next), Some(prev)) => next
+            .usage
+            .total_tokens
+            .saturating_sub(prev.usage.total_tokens),
+        _ => 0,
+    };
+    (cost, tokens)
+}
+
+fn daily_usage_db(
+    ag: &Connection,
+    agent: MemberId,
+    channel: ChannelId,
+    day_start: Millis,
+) -> Result<DailyUsage> {
+    Ok(ag
+        .query_row(
+            "SELECT cost_amount, currency, session_delta_tokens
+             FROM usage_daily
+             WHERE agent_id = ?1 AND channel_id = ?2 AND day_start = ?3",
+            params![agent.0, channel.0, to_sql_count(day_start)],
+            |row| {
+                let amount: f64 = row.get(0)?;
+                let currency: Option<String> = row.get(1)?;
+                Ok(DailyUsage {
+                    cost: currency.map(|c| UsageCost {
+                        amount,
+                        currency: Arc::from(c),
+                    }),
+                    session_delta_tokens: from_sql_count(row.get::<_, i64>(2)?),
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
