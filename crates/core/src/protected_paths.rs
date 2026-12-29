@@ -1103,13 +1103,19 @@ fn glob_components(pattern: &[&str], path: &[&str]) -> bool {
     glob_component(pattern[0], path[0]) && glob_components(&pattern[1..], &path[1..])
 }
 
+/// One glob component matched against one path component. Literal characters
+/// compare with ASCII case folded on both sides (STRM-1039): default APFS and
+/// NTFS volumes are case-insensitive, so `.ENV` and `.env` open the same file,
+/// and a protected-paths gate that compares exactly lets upper-case variants
+/// skip it. Folding fails safe — it can only ask for approval more often, never
+/// less.
 fn glob_component(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == '?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -1245,6 +1251,48 @@ mod tests {
             );
             assert_eq!(result.reason, Some(PathApprovalReason::SecretPath));
         }
+    }
+
+    /// STRM-1039: default APFS/NTFS volumes are case-insensitive, so an
+    /// upper-case variant of a protected or secret path opens the same file.
+    /// Without case folding in glob matching the gate is skipped entirely.
+    #[test]
+    fn upper_case_variants_still_match_secret_and_protected_paths() {
+        for path in [
+            "/work/project/.ENV",
+            "/work/project/.ENV.LOCAL",
+            "/home/me/.SSH/config",
+            "/home/me/.AWS/config",
+        ] {
+            let result = classify(OperationKind::Read, &[path]);
+            assert!(
+                result.needs_approval(),
+                "{path} should require read approval, got {result:?}"
+            );
+            assert_eq!(result.reason, Some(PathApprovalReason::SecretPath));
+        }
+        for path in [
+            "/work/project/.GIT/hooks/pre-commit",
+            "MAKEFILE",
+            "CARGO.TOML",
+        ] {
+            let result = classify(OperationKind::Edit, &[path]);
+            assert!(
+                result.needs_approval(),
+                "{path} should be protected, got {result:?}"
+            );
+            assert_eq!(result.reason, Some(PathApprovalReason::ProtectedPath));
+        }
+    }
+
+    #[test]
+    fn glob_component_folds_ascii_case_but_still_requires_a_match() {
+        assert!(glob_component(".env", ".ENV"));
+        assert!(glob_component("Makefile", "MAKEFILE"));
+        assert!(glob_component("id_rsa", "ID_RSA"));
+        assert!(glob_component(".ssh", ".SSH"));
+        assert!(!glob_component(".env", ".envx"));
+        assert!(!glob_component("Makefile", "Makefiles"));
     }
 
     #[test]
