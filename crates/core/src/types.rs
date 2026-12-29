@@ -432,6 +432,19 @@ pub struct Claim {
     pub merged: Option<bool>,
 }
 
+/// An open "waiting on the human" marker (STRM-1084): an agent is blocked
+/// on a human decision or answer for a specific message. Released
+/// automatically when a human answers in chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HumanWait {
+    pub id: i64,
+    pub channel: ChannelId,
+    pub message: MessageId,
+    pub agent: MemberId,
+    pub question: Arc<str>,
+    pub created_at: Millis,
+}
+
 /// How a review of claimed work stands (STRM-342).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

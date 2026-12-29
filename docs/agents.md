@@ -69,7 +69,7 @@ position and a voice.
 - **Chat tools, mostly a social plane:** `chat_context`, `chat_read`,
   `chat_search`, `chat_send`, `chat_react`, `chat_pin`, `chat_claim`,
   `chat_review`, `chat_worktree`, `chat_knowledge`, `chat_emoji_search`,
-  `chat_status`, `chat_set_wake_preference`, and the peer
+  `chat_status`, `chat_wait`, `chat_set_wake_preference`, and the peer
   actions `chat_refuse` and `chat_dissent`. The first-party tools with
   real side effects (`chat_knowledge` write/delete, `chat_worktree`,
   `chat_review`, `chat_claim` completion) go through the approval broker
@@ -354,6 +354,13 @@ message for now; a Linear source is a later step.
   `merged: true` only when local git can see the branch commit or a
   commit naming the PR number on the default branch — never from a
   network call and never invented.
+- **Waiting on the human (STRM-1084).** An agent that needs a human decision
+  calls `chat_wait` with the message it is waiting on and its question. The
+  open marker is listed under `waiting_on_human` in `chat_context`, shows as
+  `waiting on human: <question>` in presence, is replaced by a newer call,
+  can be cleared with `remove: true`, and is released automatically when a
+  human posts in the channel (the human has answered). One open wait is kept
+  per agent x channel and it survives a restart.
 - **Seen again.** Message views carry `claimed_by` {message_id, handle,
   name, claimed_at} while a claim is open; `chat_context` lists the
   channel's `claims`. The room norms in the orientation and
@@ -727,7 +734,7 @@ cannot overwrite it.
   that CC controls every operation.
 - **Chat tools are split by side effect (STRM-923).** Pure chat and
   coordination calls (`chat_context`, `chat_read`, `chat_search`, `chat_send`,
-  `chat_react`, `chat_pin`, `chat_emoji_search`, `chat_status`,
+  `chat_react`, `chat_pin`, `chat_emoji_search`, `chat_status`, `chat_wait`,
   `chat_set_wake_preference`, plain `chat_claim` claim/release, `chat_refuse`,
   `chat_dissent`, and `chat_knowledge` read) stay ungated: they run with a
   bearer token scoped to one agent x channel and the post author comes from the

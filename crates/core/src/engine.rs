@@ -494,6 +494,13 @@ pub struct ClaimMeta {
     pub merged: Option<bool>,
 }
 
+/// What [`Engine::set_human_wait`] did (STRM-1084).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HumanWaitOutcome {
+    pub changed: bool,
+    pub wait: Option<HumanWait>,
+}
+
 /// What [`Engine::claim`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimOutcome {
@@ -1366,6 +1373,20 @@ impl Engine {
             // it they could see). Never for agents: their read cursor decides
             // what their next notification calls new.
             self.advance_read(now, author.id, req.channel, message.seq);
+            // STRM-1084: a human answer releases waiting-on-human markers in
+            // this channel; the human has responded, so keep going.
+            let released = self
+                .store
+                .release_human_waits_for_channel(
+                    req.channel,
+                    now,
+                    Some(message.id),
+                    "human_answered",
+                )
+                .map_err(|e| PostError::Store(e.to_string()))?;
+            if released > 0 {
+                self.sync_human_wait_statuses(req.channel);
+            }
             let mut lifted = Vec::new();
             for m in &message.mentions {
                 lifted.extend(self.pstate.human_addressed(req.channel, *m));
@@ -2098,6 +2119,101 @@ impl Engine {
     /// nothing and reports the gate. A human may complete past the
     /// gate — recorded as an `override` release. Plain releases
     /// (handing the claim back) are not gated.
+    /// Mark (or clear) an agent's "waiting on the human" state (STRM-1084).
+    /// Recorded against `message`; released when a human answers in chat.
+    pub fn set_human_wait(
+        &mut self,
+        now: Millis,
+        agent: MemberId,
+        message: MessageId,
+        question: Option<&str>,
+    ) -> Result<HumanWaitOutcome, PostError> {
+        let m = self
+            .store
+            .message(message)?
+            .ok_or(PostError::UnknownMessage)?;
+        if !self.store.is_member(m.channel, agent)? {
+            return Err(PostError::UnknownMessage);
+        }
+        let member = self.store.member(agent)?.ok_or(PostError::UnknownMessage)?;
+        if member.kind != MemberKind::Agent {
+            return Err(PostError::Store("only agents can wait on the human".into()));
+        }
+        let existing = self.store.open_human_wait(m.channel, agent)?;
+        let Some(question) = question.map(str::trim).filter(|q| !q.is_empty()) else {
+            let changed = self
+                .store
+                .release_human_wait(m.channel, agent, now, None, "cleared")?;
+            if changed {
+                self.sync_human_wait_statuses(m.channel);
+            }
+            return Ok(HumanWaitOutcome {
+                changed,
+                wait: None,
+            });
+        };
+        // Replace any existing open wait for this agent+channel.
+        if existing.is_some() {
+            let _ = self
+                .store
+                .release_human_wait(m.channel, agent, now, None, "replaced")?;
+        }
+        let wait = HumanWait {
+            id: 0,
+            channel: m.channel,
+            message,
+            agent,
+            question: Arc::from(question),
+            created_at: now,
+        };
+        let id = self.store.insert_human_wait(&wait)?;
+        let wait = if id != 0 {
+            Some(HumanWait { id, ..wait })
+        } else {
+            None
+        };
+        if let Some(w) = &wait {
+            let q = w.question.trim();
+            let short: String = q.chars().take(120).collect();
+            let line = format!("waiting on human: {short}");
+            self.rt.entry((agent, m.channel)).or_default().status = Some(Arc::from(line));
+            self.publish_status(agent, m.channel);
+        }
+        Ok(HumanWaitOutcome {
+            changed: wait.is_some(),
+            wait,
+        })
+    }
+
+    /// Clears the `waiting on human` presence of agents in `channel` whose
+    /// marker is no longer open (released by a human answer, or cleared).
+    fn sync_human_wait_statuses(&mut self, channel: ChannelId) {
+        let agents: Vec<MemberId> = self
+            .rt
+            .iter()
+            .filter(|((agent, ch), rt)| {
+                *ch == channel
+                    && rt
+                        .status
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("waiting on human:"))
+                    && self
+                        .store
+                        .open_human_wait(channel, *agent)
+                        .ok()
+                        .flatten()
+                        .is_none()
+            })
+            .map(|((agent, _), _)| *agent)
+            .collect();
+        for agent in agents {
+            if let Some(rt) = self.rt.get_mut(&(agent, channel)) {
+                rt.status = None;
+            }
+            self.publish_status(agent, channel);
+        }
+    }
+
     pub fn claim(
         &mut self,
         now: Millis,
