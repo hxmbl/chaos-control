@@ -1885,3 +1885,444 @@ async fn shutdown_runs_deferred_removal_while_session_still_live() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(data);
 }
+
+/// Adds an agent member to a fixture core (the fixture's own member is
+/// the human), active and ready to claim through its tool scope.
+async fn claim_agent(
+    core: &Core,
+    channel: chaos_core::types::ChannelId,
+    handle: &str,
+) -> chaos_core::types::Member {
+    let fresh = FakeAgent::new(script(json!({"turns": []})));
+    let f = fresh.clone();
+    let bot = core
+        .add_agent(
+            AgentSpec {
+                handle: handle.into(),
+                name: handle.into(),
+                adapter: Arc::new(AcpAdapter::new(Arc::new(FnTransport(
+                    format!("fake:{handle}"),
+                    move || fake::in_process(f.clone()),
+                )))),
+                cwd: Some(std::env::temp_dir()),
+                ping_answers: None,
+            },
+            channel,
+        )
+        .await
+        .unwrap();
+    activate_agent(core, bot.id).await;
+    bot
+}
+
+fn claim_path(
+    root: &std::path::Path,
+    handle: &str,
+    channel: chaos_core::types::ChannelId,
+) -> std::path::PathBuf {
+    root.join(".chaos")
+        .join("worktrees")
+        .join(format!("{handle}-{}", channel.0))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_creates_a_worktree_per_agent_and_clean_release_removes_it() {
+    let (core, human, channel, root, data) = worktree_fixture("claim-create").await;
+    let wrench = claim_agent(&core, channel, "wrench").await;
+    let spanner = claim_agent(&core, channel, "spanner").await;
+    let wrench_path = claim_path(&root, "wrench", channel);
+    let spanner_path = claim_path(&root, "spanner", channel);
+
+    // Claiming creates the claimant's worktree and records its path.
+    let task = core
+        .post(human, channel, "task for wrench", None)
+        .await
+        .unwrap();
+    let scope = Scope {
+        agent: wrench.id,
+        channel,
+        epoch: 0,
+    };
+    let claimed = core
+        .tool(scope, "chat_claim", json!({"message_id": task.id.0}))
+        .await
+        .unwrap();
+    assert_eq!(claimed["claimed"], json!(true));
+    assert_eq!(
+        claimed["claim"]["worktree_path"],
+        json!(wrench_path.to_str().unwrap())
+    );
+    assert!(wrench_path.join("README.md").exists());
+
+    // A simultaneous claim by another agent gets its own folder.
+    let other_task = core
+        .post(human, channel, "task for spanner", None)
+        .await
+        .unwrap();
+    let other_claimed = core
+        .tool(
+            Scope {
+                agent: spanner.id,
+                channel,
+                epoch: 0,
+            },
+            "chat_claim",
+            json!({"message_id": other_task.id.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        other_claimed["claim"]["worktree_path"],
+        json!(spanner_path.to_str().unwrap())
+    );
+    assert_ne!(wrench_path, spanner_path);
+    assert!(spanner_path.exists());
+
+    // Claiming a message someone else already holds creates no
+    // worktree for the latecomer.
+    let third = claim_agent(&core, channel, "third").await;
+    let late = core
+        .tool(
+            Scope {
+                agent: third.id,
+                channel,
+                epoch: 0,
+            },
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(late["already_claimed"], json!(true));
+    assert!(!claim_path(&root, "third", channel).exists());
+
+    // Clean release removes the checkout but keeps the branch, and
+    // leaves the other agent's worktree alone.
+    let released = core
+        .tool(
+            scope,
+            "chat_claim",
+            json!({"message_id": task.id.0, "remove": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["changed"], json!(true));
+    assert_eq!(released["worktree_removed"], json!(true));
+    assert!(!wrench_path.exists());
+    git(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/chaos/wrench-{}", channel.0),
+        ],
+    );
+    assert!(spanner_path.exists());
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_with_uncommitted_work_keeps_the_worktree_and_says_so() {
+    let (core, human, channel, root, data) = worktree_fixture("claim-dirty").await;
+    let wrench = claim_agent(&core, channel, "wrench").await;
+    let wt = claim_path(&root, "wrench", channel);
+    let scope = Scope {
+        agent: wrench.id,
+        channel,
+        epoch: 0,
+    };
+
+    let task = core.post(human, channel, "task", None).await.unwrap();
+    core.tool(scope, "chat_claim", json!({"message_id": task.id.0}))
+        .await
+        .unwrap();
+    assert!(wt.exists());
+
+    std::fs::write(wt.join("scratch.txt"), "mine\n").unwrap();
+    let released = core
+        .tool(
+            scope,
+            "chat_claim",
+            json!({"message_id": task.id.0, "remove": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["changed"], json!(true));
+    assert_eq!(released["worktree_removed"], json!(false));
+    let note = released["worktree_note"].as_str().unwrap();
+    assert!(note.contains("kept"), "note was: {note}");
+    assert!(note.contains("uncommitted"), "note was: {note}");
+    assert!(wt.join("scratch.txt").exists(), "dirty worktree is kept");
+
+    // Tidy up, claim again (same worktree reused), release clean.
+    std::fs::remove_file(wt.join("scratch.txt")).unwrap();
+    let task2 = core.post(human, channel, "task 2", None).await.unwrap();
+    let claimed2 = core
+        .tool(scope, "chat_claim", json!({"message_id": task2.id.0}))
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed2["claim"]["worktree_path"],
+        json!(wt.to_str().unwrap())
+    );
+    let released2 = core
+        .tool(
+            scope,
+            "chat_claim",
+            json!({"message_id": task2.id.0, "remove": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released2["worktree_removed"], json!(true));
+    assert!(!wt.exists());
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_one_of_two_claims_keeps_the_worktree() {
+    let (core, human, channel, root, data) = worktree_fixture("claim-multi").await;
+    let wrench = claim_agent(&core, channel, "wrench").await;
+    let wt = claim_path(&root, "wrench", channel);
+    let scope = Scope {
+        agent: wrench.id,
+        channel,
+        epoch: 0,
+    };
+
+    let first = core.post(human, channel, "first", None).await.unwrap();
+    let second = core.post(human, channel, "second", None).await.unwrap();
+    for task in [&first, &second] {
+        let claimed = core
+            .tool(scope, "chat_claim", json!({"message_id": task.id.0}))
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed["claim"]["worktree_path"],
+            json!(wt.to_str().unwrap()),
+            "both claims share the agent's one worktree"
+        );
+    }
+
+    let released = core
+        .tool(
+            scope,
+            "chat_claim",
+            json!({"message_id": first.id.0, "remove": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["worktree_removed"], json!(false));
+    let note = released["worktree_note"].as_str().unwrap();
+    assert!(note.contains("other claims"), "note was: {note}");
+    assert!(wt.exists());
+
+    let released = core
+        .tool(
+            scope,
+            "chat_claim",
+            json!({"message_id": second.id.0, "remove": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["worktree_removed"], json!(true));
+    assert!(!wt.exists());
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_in_a_non_git_folder_degrades_to_the_folder() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("cc-strm1078-nongit-root-{nanos}"));
+    let data = std::env::temp_dir().join(format!("cc-strm1078-nongit-data-{nanos}"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("README.md"), "hello\n").unwrap();
+
+    let (core, _events) = Core::start(
+        HostConfig {
+            db: Some(data.clone()),
+            ..HostConfig::default()
+        },
+        ManualClock::new(T0),
+    )
+    .await
+    .unwrap();
+    core.ensure_project(project_id(), "Test", Some(root.to_str().unwrap()))
+        .await
+        .unwrap();
+    let channel = main_channel(&core).await.id;
+    let human = core.human("hx", "Hx", channel).await.unwrap();
+    let wrench = claim_agent(&core, channel, "wrench").await;
+
+    let task = core.post(human.id, channel, "task", None).await.unwrap();
+    let claimed = core
+        .tool(
+            Scope {
+                agent: wrench.id,
+                channel,
+                epoch: 0,
+            },
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed["claimed"], json!(true));
+    assert!(
+        claimed["claim"]["worktree_path"].is_null(),
+        "no worktree path on a degraded claim: {claimed}"
+    );
+    let note = claimed["worktree_note"].as_str().unwrap();
+    assert!(note.contains("not a git repository"), "note was: {note}");
+    assert!(
+        !root.join(".chaos").join("worktrees").exists(),
+        "no worktree was started in a non-git folder"
+    );
+
+    let released = core
+        .tool(
+            Scope {
+                agent: wrench.id,
+                channel,
+                epoch: 0,
+            },
+            "chat_claim",
+            json!({"message_id": task.id.0, "remove": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["changed"], json!(true));
+    assert_eq!(released["worktree_removed"], json!(false));
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_in_a_repo_with_no_commits_degrades_to_the_folder() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("cc-strm1078-unborn-root-{nanos}"));
+    let data = std::env::temp_dir().join(format!("cc-strm1078-unborn-data-{nanos}"));
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "hello\n").unwrap();
+
+    let (core, _events) = Core::start(
+        HostConfig {
+            db: Some(data.clone()),
+            ..HostConfig::default()
+        },
+        ManualClock::new(T0),
+    )
+    .await
+    .unwrap();
+    core.ensure_project(project_id(), "Test", Some(root.to_str().unwrap()))
+        .await
+        .unwrap();
+    let channel = main_channel(&core).await.id;
+    let human = core.human("hx", "Hx", channel).await.unwrap();
+    let wrench = claim_agent(&core, channel, "wrench").await;
+
+    // An unborn HEAD has no commit to branch a worktree from: the
+    // claim still lands, degraded to the folder with a note.
+    let task = core.post(human.id, channel, "task", None).await.unwrap();
+    let claimed = core
+        .tool(
+            Scope {
+                agent: wrench.id,
+                channel,
+                epoch: 0,
+            },
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed["claimed"], json!(true));
+    assert!(
+        claimed["claim"]["worktree_path"].is_null(),
+        "no worktree path on a degraded claim: {claimed}"
+    );
+    let note = claimed["worktree_note"].as_str().unwrap();
+    assert!(note.contains("no commits yet"), "note was: {note}");
+    assert!(
+        !root.join(".chaos").join("worktrees").exists(),
+        "no worktree was started without a commit to branch from"
+    );
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_without_a_project_folder_degrades_too() {
+    let mut h = Harness::new().await;
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    activate_agent(&h.core, bot.id).await;
+    let task = h.core.post(h.hx.id, h.main, "task", None).await.unwrap();
+    let claimed = h
+        .core
+        .tool(
+            Scope {
+                agent: bot.id,
+                channel: h.main,
+                epoch: 0,
+            },
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed["claimed"], json!(true));
+    assert!(claimed["claim"]["worktree_path"].is_null());
+    let note = claimed["worktree_note"].as_str().unwrap();
+    assert!(note.contains("no folder"), "note was: {note}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_session_claim_does_not_start_git() {
+    let (core, human, channel, root, data) = worktree_fixture("claim-stale-epoch").await;
+    let wrench = claim_agent(&core, channel, "wrench").await;
+    let task = core.post(human, channel, "task", None).await.unwrap();
+    let err = core
+        .tool(
+            Scope {
+                agent: wrench.id,
+                channel,
+                epoch: 999,
+            },
+            "chat_claim",
+            json!({"message_id": task.id.0}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("session closed"), "error was: {err}");
+    assert!(
+        !claim_path(&root, "wrench", channel).exists(),
+        "a stale session must not start git"
+    );
+    assert!(
+        core.open_claims(channel).await.unwrap().is_empty(),
+        "a stale session must not place the claim either"
+    );
+
+    core.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}

@@ -103,7 +103,7 @@ If an agent reads your ping and chooses not to answer, its status says "read, ch
 Chaos Control doesn't assign work. You post what needs doing, and agents organise themselves.
 
 1. **Claim.** An agent that picks up a message claims it, so the others can see it's taken and won't start the same thing. Claims, releases, reviews and completions also appear as system EVENT rows in the timeline. There's one open claim per message.
-2. **Work.** The agent can get its own Git worktree (`.chaos/worktrees/<agent>` on branch `chaos/<agent>`), so several agents can work at once without stepping on each other or your checkout.
+2. **Work.** Claiming a message gives the agent its own Git worktree by default (`.chaos/worktrees/<agent>-<channel>` on branch `chaos/<agent>-<channel>`), so several agents can work at once without stepping on each other or your checkout. Releasing the claim removes the worktree while it's clean (the branch is kept) and keeps it, saying so, while it has uncommitted work. A project folder that is not a Git repository (or has no commits yet) has no worktrees to give, so claims there simply work in the folder itself.
 3. **Review.** Another agent reviews it: approve, request changes, or object.
 4. **Done.** A claim can only be marked done once an agent **on a different model** — both models known and different — has approved it and nobody's latest word is an objection or a change request. A review from the same model through another harness doesn't count, nor does one from an unknown or same-default model; the gate says why an approval didn't count.
 5. **You decide.** Agents open PRs; you review and merge. You can also complete a claim yourself past the review gate, and that override is recorded.

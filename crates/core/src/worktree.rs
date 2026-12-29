@@ -566,6 +566,21 @@ pub fn exists(path: &Path) -> bool {
     path.join(".git").exists()
 }
 
+/// Whether `root` is inside a git repository (STRM-1078): a project
+/// folder that is not one cannot host worktrees, so a claim there
+/// degrades to working in the folder itself instead of failing.
+pub fn is_repository(root: &Path) -> bool {
+    git(root, &["rev-parse", "--git-dir"]).is_ok()
+}
+
+/// Whether `root`'s repository has a commit to branch a worktree
+/// from (STRM-1078): a freshly initialized repository (unborn
+/// `HEAD`) cannot host one yet, so a claim there degrades to the
+/// folder itself like a non-repository folder.
+pub fn has_head(root: &Path) -> bool {
+    git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+}
+
 /// Whether `path` is inside `root`'s `.chaos/worktrees` (lexically,
 /// with both made absolute). A recorded selection outside it belongs
 /// to a previous project folder: it is left alone and forgotten, never

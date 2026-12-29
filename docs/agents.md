@@ -350,18 +350,33 @@ message for now; a Linear source is a later step.
   when done. Claim state changes are also recorded as `system` timeline
   messages ("X claimed #N", "X released #N", "X completed #N",
   "X's claim on #N timed out"), shown as distinct EVENT rows in the app.
-- **Worktrees (STRM-692).** `chat_worktree` (no `message_id`; `remove:
-  true` removes) gets or creates the caller's git worktree for the
-  project: `.chaos/worktrees/<handle>` in the project folder on branch
-  `chaos/<handle>` — a newly created branch starts clean from HEAD,
-  while a recreated one checks out the branch's retained tip, which can
-  be behind the project HEAD. `.chaos/` is git-excluded in the main
-  checkout, so it never shows as untracked noise there. One per
-  agent x channel, recorded in `agent_worktrees`; repeat calls return
-  the same one. Each tool call asks for user approval through the
-  approval broker (STRM-923). Removal refuses while dirty (committed
-  work and the branch are kept either way; recreating reuses the branch). A claim
-  placed while a worktree is chosen snapshots `worktree_path` onto the
+- **Worktrees (STRM-692, STRM-1078).** Every agent claim works in its
+  own folder by default: `chat_claim` creates or reuses the caller's
+  git worktree for the claimed message's channel (the project folder
+  stays the human's; agents work in the returned path, not the shared
+  checkout — a folder that is not a git repository (or a repository
+  with no commits yet), or no folder at all, degrades to the folder
+  itself with a `worktree_note` on the result rather than failing).
+  `chat_worktree` (no `message_id`;
+  `remove: true` removes) shows or manages the same worktree:
+  `.chaos/worktrees/<encoded-handle>-<channel>` in the project folder
+  on branch `chaos/<encoded-handle>-<channel>` — a newly created
+  branch starts clean from HEAD, while a recreated one checks out the
+  branch's retained tip, which can be behind the project HEAD.
+  `.chaos/` is git-excluded in the main checkout, so it never shows as
+  untracked noise there. One per agent x channel, recorded in
+  `agent_worktrees`; repeat calls return the same one, and two
+  simultaneous claims never share a path. Each `chat_worktree` call
+  asks for user approval through the approval broker (STRM-923).
+  Releasing (or completing) the holder's last claim in the channel
+  removes the worktree when clean — the branch is kept either way, and
+  recreating reuses it — and keeps it, saying so in
+  `worktree_removed`/`worktree_note`, while it has uncommitted work
+  (explicit `chat_worktree` removal still refuses while dirty; with
+  `force` it discards ignored files only). A removal under a live
+  session whose turn is in flight is deferred (`removal_pending`)
+  until that session closes, instead of deleting its working
+  directory mid-turn. A claim snapshots `worktree_path` onto the
   claim row, shown as `worktree_path` in claim views, and
   `chat_context` carries the caller's own `worktree`. Honest limit: a
   live session's cwd is fixed when its harness launched, so slice 1
