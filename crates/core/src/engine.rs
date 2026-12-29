@@ -2034,6 +2034,21 @@ impl Engine {
         Ok(changed)
     }
 
+    /// The claimant's chosen worktree path to snapshot onto a claim
+    /// (STRM-692/1078): the recorded selection, unless its checkout was
+    /// deleted outside Core — then it is not a location and stays off.
+    fn claim_worktree_snapshot(
+        &self,
+        member: MemberId,
+        channel: ChannelId,
+    ) -> Result<Option<Arc<str>>, PostError> {
+        Ok(self
+            .store
+            .agent_worktree(member, channel)?
+            .filter(|w| crate::worktree::exists(std::path::Path::new(w.path.as_ref())))
+            .map(|w| w.path))
+    }
+
     /// Claims (`claim` true) or releases (`claim` false) `message` for
     /// `member` (STRM-340): an agent picking up work on its own. One open
     /// claim per message. Claiming again as the current holder changes
@@ -2085,9 +2100,16 @@ impl Engine {
         if claim {
             match &open {
                 Some(open) if open.agent == member => {
+                    // A repeat claim reports the current snapshot: a
+                    // worktree chosen or created after this episode was
+                    // placed (STRM-1078) belongs on the answer too.
+                    let mut open = open.clone();
+                    if open.worktree_path.is_none() {
+                        open.worktree_path = self.claim_worktree_snapshot(member, m.channel)?;
+                    }
                     return Ok(ClaimOutcome {
                         changed: false,
-                        claim: Some(open.clone()),
+                        claim: Some(open),
                         timed_out_previous: false,
                         accepted: true,
                         completed: false,
@@ -2149,11 +2171,7 @@ impl Engine {
             // selection whose checkout was deleted outside Core is not
             // a location: leave it off the new snapshot (existing
             // claims keep their recorded path as history).
-            let worktree_path = self
-                .store
-                .agent_worktree(member, m.channel)?
-                .filter(|w| crate::worktree::exists(std::path::Path::new(w.path.as_ref())))
-                .map(|w| w.path);
+            let worktree_path = self.claim_worktree_snapshot(member, m.channel)?;
             let model = self.model_key(member)?;
             let mut mine = Claim {
                 id: 0,

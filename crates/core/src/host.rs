@@ -26,8 +26,8 @@ use crate::{
     },
     approval_rules::{self, ApprovalRule, RuleAction, RuleDecision, RuleHit, RuleScope, RuleSpec},
     engine::{
-        AgentStatus, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError, PostRequest,
-        Reacted, StanceRequest,
+        AgentStatus, CLAIM_TTL_MS, CoreEvent, Dispatch, DispatchRefresh, Effect, Engine, PostError,
+        PostRequest, Reacted, StanceRequest,
     },
     execution_mode::{ExecutionMode, ModeChange, ModeOverride, ModeScope, OperationKind},
     lifecycle::{
@@ -1070,7 +1070,7 @@ async fn check_tool_scope(tx: &mpsc::UnboundedSender<Cmd>, scope: Scope) -> Resu
 }
 
 /// Runs a chat tool call on the actor (or the off-actor git path for
-/// `chat_worktree`).
+/// `chat_worktree`, or the claim-worktree tidy-up for `chat_claim`).
 async fn execute_chat_tool(
     tx: &mpsc::UnboundedSender<Cmd>,
     rt: &tokio::runtime::Handle,
@@ -1084,6 +1084,33 @@ async fn execute_chat_tool(
     // actor call.
     if name == "chat_worktree" {
         return run_worktree_tool(tx, rt, operations, scope, &args).await;
+    }
+    // STRM-1078: a claim ensures the claimant's worktree off the actor
+    // first (the claim then snapshots its path), and the holder's
+    // release or completion tidies it up afterwards. This is the one
+    // path both the HTTP caller and the approval-gated caller share,
+    // so the tidy-up lives here rather than at either call site.
+    if name == "chat_claim" {
+        let message = args
+            .get("message_id")
+            .and_then(Value::as_u64)
+            .map(|id| MessageId(id as i64));
+        let release = args.get("done").and_then(Value::as_bool).unwrap_or(false)
+            || args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+        let send_tx = tx.clone();
+        let normal = async move {
+            let (reply, wait) = oneshot::channel();
+            send_tx
+                .send(Cmd::McpTool {
+                    scope,
+                    name,
+                    args,
+                    reply,
+                })
+                .map_err(|_| GONE.to_string())?;
+            wait.await.map_err(|_| GONE.to_string())?
+        };
+        return run_claim_tool(tx, rt, operations, scope, message, release, normal).await;
     }
     let (reply, wait) = oneshot::channel();
     tx.send(Cmd::McpTool {
@@ -2863,6 +2890,271 @@ fn cwd_in_checkout(cwd: &std::path::Path, checkout: &std::path::Path) -> bool {
     }
 }
 
+/// What a claim about one message needs before it runs (STRM-1078),
+/// read inside the actor without the session check the tool call
+/// itself performs — a stale session still fails there, and the
+/// prep read alone starts no git work.
+struct ClaimPrep {
+    /// The claimed message's channel (the claim's own scope).
+    channel: ChannelId,
+    /// The claimant is an agent member. Humans keep working in the
+    /// project folder, so they never get a claim worktree.
+    is_agent: bool,
+    /// The caller currently holds the open claim, so their release
+    /// or completion may tidy the worktree up afterwards.
+    is_holder: bool,
+    /// Another member's live claim blocks this one: there is no
+    /// claim to place, so no worktree to ensure.
+    blocked: bool,
+}
+
+fn claim_prep_inner(
+    engine: &Engine,
+    now: Millis,
+    member: MemberId,
+    message: MessageId,
+) -> Result<Option<ClaimPrep>, PostError> {
+    let store = engine.store();
+    let Some(m) = store.message(message)? else {
+        return Ok(None);
+    };
+    if !store.is_member(m.channel, member)? {
+        return Ok(None);
+    }
+    let is_agent = matches!(store.member(member)?, Some(mm) if mm.kind == MemberKind::Agent);
+    let (is_holder, blocked) = match store.open_claim(m.channel, message)? {
+        Some(open) if open.agent == member => (true, false),
+        Some(open) if now.saturating_sub(open.claimed_at) <= CLAIM_TTL_MS => (false, true),
+        _ => (false, false),
+    };
+    Ok(Some(ClaimPrep {
+        channel: m.channel,
+        is_agent,
+        is_holder,
+        blocked,
+    }))
+}
+
+async fn claim_prep(
+    tx: &mpsc::UnboundedSender<Cmd>,
+    member: MemberId,
+    message: MessageId,
+) -> Result<Option<ClaimPrep>, PostError> {
+    let (reply, wait) = oneshot::channel();
+    let f: EngineFn = Box::new(move |engine, now| {
+        let _ = reply.send(claim_prep_inner(engine, now, member, message));
+    });
+    tx.send(Cmd::Engine(f))
+        .map_err(|_| PostError::Store(GONE.into()))?;
+    wait.await.map_err(|_| PostError::Store(GONE.into()))?
+}
+
+/// The project folder `channel` belongs to, when it has one.
+async fn claim_project_root(
+    tx: &mpsc::UnboundedSender<Cmd>,
+    channel: ChannelId,
+) -> Result<Option<PathBuf>, PostError> {
+    let (reply, wait) = oneshot::channel();
+    let f: EngineFn = Box::new(move |engine, _now| {
+        let r = (|| {
+            let store = engine.store();
+            let Some(project_id) = store.project_for_channel(channel) else {
+                return Ok(None);
+            };
+            Ok(store
+                .project(&project_id)?
+                .and_then(|p| p.root_path.map(|root| PathBuf::from(root.as_ref()))))
+        })();
+        let _ = reply.send(r);
+    });
+    tx.send(Cmd::Engine(f))
+        .map_err(|_| PostError::Store(GONE.into()))?;
+    wait.await.map_err(|_| PostError::Store(GONE.into()))?
+}
+
+/// Ensures `scope`'s worktree before a claim (STRM-1078) so the claim
+/// snapshots it. Returns a degrade note when there is nowhere to put
+/// one — no project folder, a folder that is not a git repository, or
+/// a repository with no commits yet to branch from — and the claim
+/// simply works in the project folder. Other failures
+/// (a recorded checkout since switched to another branch, a hook
+/// timeout) stay errors: silently sharing the folder is the bug this
+/// fixes, so the caller hears about the stale checkout instead.
+async fn ensure_claim_worktree(
+    tx: &mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    scope: Scope,
+) -> Result<Option<String>, PostError> {
+    let Some(root) = claim_project_root(tx, scope.channel).await? else {
+        return Ok(Some(
+            "this project has no folder on this machine, so the claim works in the project folder"
+                .into(),
+        ));
+    };
+    let root = std::path::absolute(&root).map_err(|e| {
+        PostError::Worktree(format!(
+            "could not resolve project folder {}: {e}",
+            root.display()
+        ))
+    })?;
+    let (is_repo, has_head) = rt
+        .spawn_blocking(move || {
+            (
+                crate::worktree::is_repository(&root),
+                crate::worktree::has_head(&root),
+            )
+        })
+        .await
+        .map_err(|e| PostError::Worktree(format!("git task failed: {e}")))?;
+    if !is_repo {
+        return Ok(Some(
+            "the project folder is not a git repository, so the claim works in the project folder"
+                .into(),
+        ));
+    }
+    if !has_head {
+        return Ok(Some(
+            "the project folder is a git repository with no commits yet, so the claim works in the project folder"
+                .into(),
+        ));
+    }
+    run_worktree_operation(tx, rt, operations, scope, false, false).await?;
+    Ok(None)
+}
+
+/// Removes `scope`'s worktree after the holder's last claim in
+/// `channel` released (STRM-1078): a clean checkout goes (its branch
+/// is kept), while a dirty one — or another claim still open — keeps
+/// it, and the returned note says so. Ignored files keep it too (a
+/// forced discard stays an explicit `chat_worktree` choice). A clean
+/// removal under a live session with a turn in flight is deferred by
+/// the worktree plan (`removal_pending`, STRM-979) until that session
+/// closes; the note says so instead of claiming the checkout went.
+async fn remove_claim_worktree(
+    tx: &mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    scope: Scope,
+    channel: ChannelId,
+) -> Result<(bool, Option<String>), PostError> {
+    let (reply, wait) = oneshot::channel();
+    let agent = scope.agent;
+    let worktree_channel = scope.channel;
+    let f: EngineFn = Box::new(move |engine, _now| {
+        let r: Result<(bool, bool), PostError> = (|| {
+            let store = engine.store();
+            let other_open = store.open_claims(channel)?.iter().any(|c| c.agent == agent);
+            let recorded = store.agent_worktree(agent, worktree_channel)?.is_some();
+            Ok((other_open, recorded))
+        })();
+        let _ = reply.send(r);
+    });
+    tx.send(Cmd::Engine(f))
+        .map_err(|_| PostError::Store(GONE.into()))?;
+    let (other_open, recorded) = wait.await.map_err(|_| PostError::Store(GONE.into()))??;
+    if !recorded {
+        return Ok((false, None));
+    }
+    if other_open {
+        return Ok((
+            false,
+            Some("worktree kept: this agent still holds other claims in the channel".into()),
+        ));
+    }
+    match run_worktree_operation(tx, rt, operations, scope, true, false).await {
+        Ok(outcome) if outcome.removed => Ok((true, None)),
+        Ok(outcome) if outcome.removal_pending => Ok((
+            false,
+            Some("worktree kept for now: its removal is deferred until this session closes".into()),
+        )),
+        Ok(_) => Ok((false, Some("worktree kept".into()))),
+        Err(PostError::Worktree(e)) => Ok((false, Some(format!("worktree kept: {e}")))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs a `chat_claim` tool call with its worktree tidy-up
+/// (STRM-1078): an agent's claim first ensures the agent's git
+/// worktree off the actor (the claim then snapshots its path), and
+/// the holder's release or completion afterwards removes a clean
+/// worktree or reports keeping a dirty one. `normal` is the plain
+/// tool call, run in between; `message`/`release` are its parsed
+/// shape, re-read here from the same args the caller forwards.
+async fn run_claim_tool<F>(
+    tx: &mpsc::UnboundedSender<Cmd>,
+    rt: &tokio::runtime::Handle,
+    operations: Arc<tokio::sync::Mutex<()>>,
+    scope: Scope,
+    message: Option<MessageId>,
+    release: bool,
+    normal: F,
+) -> Result<Value, String>
+where
+    F: std::future::Future<Output = Result<Value, String>>,
+{
+    let Some(message) = message else {
+        return normal.await;
+    };
+    let prep = claim_prep(tx, scope.agent, message).await.ok().flatten();
+    let Some(prep) = prep else {
+        return normal.await;
+    };
+    if !prep.is_agent {
+        return normal.await;
+    }
+    // The worktree is per agent x channel of the claimed message. A
+    // claim can name a message in another channel of the same project
+    // than the session's own; epoch 0 (the `Core::worktree` API's
+    // scope) addresses that channel's selection without pretending to
+    // be its live session, while the claim tool call itself still
+    // runs — and is session-checked — under `scope`.
+    let work_scope = if prep.channel == scope.channel {
+        scope
+    } else {
+        Scope {
+            agent: scope.agent,
+            channel: prep.channel,
+            epoch: 0,
+        }
+    };
+    if release {
+        let mut result = normal.await?;
+        let released = result
+            .get("changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && !result
+                .get("claimed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if released && prep.is_holder {
+            let (removed, note) =
+                remove_claim_worktree(tx, rt, operations, work_scope, prep.channel)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("worktree_removed".into(), Value::Bool(removed));
+                if let Some(note) = note {
+                    obj.insert("worktree_note".into(), Value::String(note));
+                }
+            }
+        }
+        return Ok(result);
+    }
+    let mut note = None;
+    if !prep.blocked {
+        note = ensure_claim_worktree(tx, rt, operations.clone(), work_scope)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut result = normal.await?;
+    if let (Some(note), Some(obj)) = (note, result.as_object_mut()) {
+        obj.insert("worktree_note".into(), Value::String(note));
+    }
+    Ok(result)
+}
+
 impl Core {
     /// Starts the runtime on the current tokio runtime. Returns the handle and
     /// the stream of UI events.
@@ -3680,6 +3972,34 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// STRM-1078 tidy-up after a claim release or completion through
+    /// this API: the holder's clean worktree is removed. Best-effort
+    /// (see `claim`): the tool path reports the outcome, this API has
+    /// no note field to report it in.
+    async fn tidy_released_claim_worktree(
+        &self,
+        member: MemberId,
+        prep: &Option<ClaimPrep>,
+        released_by_holder: bool,
+    ) {
+        let Some(p) = prep else { return };
+        if !released_by_holder || !p.is_agent || !p.is_holder {
+            return;
+        }
+        let _ = remove_claim_worktree(
+            &self.tx,
+            &self.rt,
+            self.worktree_operations.clone(),
+            Scope {
+                agent: member,
+                channel: p.channel,
+                epoch: 0,
+            },
+            p.channel,
+        )
+        .await;
+    }
+
     /// Claims (`claim` true) or releases a message's claim for `member`
     /// (STRM-340). Idempotent against the current holder, and never a
     /// wake (see [`Engine::claim`]). A human member force-releases.
@@ -3689,9 +4009,35 @@ impl Core {
         message: MessageId,
         claim: bool,
     ) -> Result<crate::engine::ClaimOutcome, PostError> {
-        self.with_engine(move |e, now| e.claim(now, member, message, claim, false))
+        // STRM-1078: like the `chat_claim` tool, an agent's claim
+        // ensures its worktree first (the claim snapshots the path)
+        // and the holder's release removes a clean one afterwards.
+        // The tool path reports the kept/removed note; this API has
+        // no note field, so the tidy-up here is best-effort.
+        let prep = claim_prep(&self.tx, member, message).await.ok().flatten();
+        let ensure_scope = match (&prep, claim) {
+            (Some(p), true) if p.is_agent && !p.blocked => Some(Scope {
+                agent: member,
+                channel: p.channel,
+                epoch: 0,
+            }),
+            _ => None,
+        };
+        if let Some(scope) = ensure_scope {
+            ensure_claim_worktree(&self.tx, &self.rt, self.worktree_operations.clone(), scope)
+                .await?;
+        }
+        let outcome = self
+            .with_engine(move |e, now| e.claim(now, member, message, claim, false))
             .await
-            .map_err(PostError::Store)?
+            .map_err(PostError::Store)??;
+        self.tidy_released_claim_worktree(
+            member,
+            &prep,
+            !claim && outcome.changed && outcome.claim.is_none(),
+        )
+        .await;
+        Ok(outcome)
     }
 
     /// Completes (`member`'s or, for a human, anyone's) claim on
@@ -3703,9 +4049,20 @@ impl Core {
         member: MemberId,
         message: MessageId,
     ) -> Result<crate::engine::ClaimOutcome, PostError> {
-        self.with_engine(move |e, now| e.claim(now, member, message, false, true))
+        // STRM-1078: completing is a release for worktree tidy-up
+        // (see `claim`): the holder's clean worktree is removed.
+        let prep = claim_prep(&self.tx, member, message).await.ok().flatten();
+        let outcome = self
+            .with_engine(move |e, now| e.claim(now, member, message, false, true))
             .await
-            .map_err(PostError::Store)?
+            .map_err(PostError::Store)??;
+        self.tidy_released_claim_worktree(
+            member,
+            &prep,
+            outcome.changed && outcome.claim.is_none(),
+        )
+        .await;
+        Ok(outcome)
     }
 
     /// Records `reviewer`'s review of the claimed work in `message`
@@ -4202,6 +4559,39 @@ impl Core {
             .await
             .map_err(|e| e.to_string())?;
             return Ok(mcp::worktree_tool_json(&outcome));
+        }
+        if name == "chat_claim" {
+            // STRM-1078: same claim worktree tidy-up as the HTTP
+            // caller, around the in-actor tool call.
+            let message = args
+                .get("message_id")
+                .and_then(Value::as_u64)
+                .map(|id| MessageId(id as i64));
+            let release = args.get("done").and_then(Value::as_bool).unwrap_or(false)
+                || args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let name_owned = name.to_string();
+            let args_owned = args.clone();
+            let normal = async move {
+                match self
+                    .with_engine(move |e, now| {
+                        mcp::call_tool(e, now, scope, &name_owned, &args_owned).map_err(|e| e.0)
+                    })
+                    .await
+                {
+                    Ok(inner) => inner,
+                    Err(e) => Err(e),
+                }
+            };
+            return run_claim_tool(
+                &self.tx,
+                &self.rt,
+                self.worktree_operations.clone(),
+                scope,
+                message,
+                release,
+                normal,
+            )
+            .await;
         }
         let name = name.to_string();
         self.with_engine(move |e, now| mcp::call_tool(e, now, scope, &name, &args).map_err(|e| e.0))
