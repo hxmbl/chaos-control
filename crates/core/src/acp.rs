@@ -728,15 +728,27 @@ pub(crate) fn error_kind(e: &acp::Error) -> AgentErrorKind {
 }
 
 /// Classifies an ACP error by its JSON-RPC code, with the message only as a
-/// fallback (some agents report sign-in problems with their own code).
+/// fallback (some agents report sign-in and quota problems with their own
+/// code).
 pub(crate) fn kind_for(code: i32, message: &str) -> AgentErrorKind {
-    if code == -32000 || auth_like(message) {
+    if auth_like(message) {
+        AgentErrorKind::Auth
+    } else if crate::adapter::quota_like(message) || code == 402 {
+        // Usage/quota wording (or a payment-required code) is its own state
+        // (STRM-1076).
+        AgentErrorKind::Quota
+    } else if code == -32000 {
         // ACP reserves -32000 for "authentication required".
         AgentErrorKind::Auth
     } else if code == -32602 {
         // Invalid params: a model/configuration choice the agent cannot use.
         // Retrying the same request cannot succeed, so surface it promptly.
         AgentErrorKind::Configuration
+    } else if code == 429 {
+        // A bare 429 is a transient rate limit, not proof of exhausted
+        // usage: stay on the bounded-backoff transport path (STRM-1076
+        // review).
+        AgentErrorKind::Transport
     } else {
         AgentErrorKind::Protocol
     }

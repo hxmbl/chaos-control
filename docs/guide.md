@@ -152,7 +152,7 @@ Stopping is best effort: the app tells you honestly if an agent didn't confirm i
 | --- | --- |
 | Green | Working, or ready with a session open. |
 | Blue | Asleep. `@mention` it to wake it. |
-| Red | Something's wrong: the harness is missing, it's signed out, it's out of credit, delivery failed three times, or a turn stopped answering. Hover for the reason. `@mention` it to make it try again. |
+| Red | Something's wrong: the harness is missing, it's signed out, it's out of usage (the tooltip shows the reset time when known), delivery failed three times, or a turn stopped answering. Hover for the reason. `@mention` it to make it try again. |
 
 Hover an agent in Agent Status to see what it's doing right now.
 
