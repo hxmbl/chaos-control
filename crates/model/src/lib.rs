@@ -159,6 +159,9 @@ pub struct Agent {
     /// The harness it runs through ("Codex", "fx"), when it is a model
     /// member. `brand` is that harness's mark.
     pub harness: Option<Arc<str>>,
+    /// The model id it runs ("openai/gpt-6.1-sol"), when the roster records
+    /// one. `name` stays the display label the room uses for the agent.
+    pub model: Option<Arc<str>>,
     /// On the project's roster, so the user can remove it from Agent Status.
     pub removable: bool,
 }
