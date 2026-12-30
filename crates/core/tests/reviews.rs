@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use chaos_core::{
     acp::{AcpAdapter, FnTransport},
-    engine::PostError,
+    engine::{CoreEvent, PostError},
     fake::{self, FakeAgent},
     host::MemberSpec,
     mcp::Scope,
@@ -123,6 +123,79 @@ async fn gate_counts_only_different_model_approvals() {
     assert!(done.claim.is_none());
     assert_eq!(done.gate.as_ref().unwrap().approvals, 1);
     assert!(h.core.open_claims(h.main).await.unwrap().is_empty());
+}
+
+/// STRM-1021: the claim and review events the app folds carry the episode id,
+/// claimant model and review model pair/note the claim panel renders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_and_review_events_carry_episode_and_model_details() {
+    let mut h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let reviewer = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: event details").await;
+    h.quiesce().await;
+
+    let claimed = h.core.claim(author.member.id, task.id, true).await.unwrap();
+    let claim = claimed.claim.as_ref().unwrap();
+    let claim_id = claim.id;
+    let claimed_at = claim.claimed_at;
+    let event = h
+        .wait_for(
+            "claim event",
+            |e| matches!(e, CoreEvent::Claim { claimed: true, message, .. } if *message == task.id),
+        )
+        .await;
+    let CoreEvent::Claim {
+        member,
+        claim_id: event_claim_id,
+        claimed_at: event_claimed_at,
+        model,
+        ..
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(member, author.member.id);
+    assert_eq!(event_claim_id, Some(claim_id));
+    assert_eq!(event_claimed_at, claimed_at);
+    assert_eq!(model.as_deref(), Some("model-a"));
+
+    let reviewed = h
+        .core
+        .review(
+            reviewer.member.id,
+            task.id,
+            ReviewOutcome::RequestChanges,
+            Some("fix it"),
+        )
+        .await
+        .unwrap();
+    let event = h
+        .wait_for(
+            "review event",
+            |e| matches!(e, CoreEvent::Review { message, .. } if *message == task.id),
+        )
+        .await;
+    let CoreEvent::Review {
+        member,
+        outcome,
+        reviewer_model,
+        author_model,
+        note,
+        claim_id: event_claim_id,
+        created_at,
+        ..
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(member, reviewer.member.id);
+    assert_eq!(outcome, ReviewOutcome::RequestChanges);
+    assert_eq!(reviewer_model.as_deref(), Some("model-b"));
+    assert_eq!(author_model.as_deref(), Some("model-a"));
+    assert_eq!(note.as_deref(), Some("fix it"));
+    assert_eq!(event_claim_id, Some(claim_id));
+    assert_eq!(created_at, reviewed.review.created_at);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

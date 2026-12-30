@@ -33,6 +33,7 @@ use model::{
 use crate::{
     agents::{self, CoreLink, DormantMember, LinkedAgent, OpenProject},
     agents_file, chats,
+    claims::{ClaimBoard, ClaimView},
     lifecycle_controls::LifecycleCommand,
     lifecycle_runtime::{self, ControlScope},
     project::{self, Confirm, Question, Target},
@@ -232,6 +233,9 @@ pub enum StoreEvent {
     /// when only the pinned strip changed (every affected pin sits outside
     /// the loaded window).
     Pins { channel: Id, rows: Vec<usize> },
+    /// Claim or review state changed on these rows of `channel` (STRM-1021):
+    /// a claim panel may appear, change or go, so their heights may change.
+    Claims { channel: Id, rows: Vec<usize> },
     /// Sending a human message failed; the composer keeps its draft.
     SendFailed {
         channel: Id,
@@ -361,6 +365,13 @@ struct Attached {
     reactions: HashMap<ct::MessageId, Vec<ct::Reaction>>,
     /// Pinned core messages in #main, newest pin first (STRM-840).
     pins: Vec<ct::MessageId>,
+    /// Open claims and their reviews in #main (STRM-1021).
+    claims: ClaimBoard,
+    /// While the claim/review snapshot is being fetched, live claim/review
+    /// events are buffered and replayed after the snapshot so a stale await
+    /// cannot erase them.
+    claims_snapshot_inflight: bool,
+    buffered_claim_events: Vec<CoreEvent>,
     /// Cached core messages for pinned ids that fall outside the loaded
     /// history window, so the strip can preview them and a jump can place
     /// them in sequence order without replaying them as live messages.
@@ -2177,6 +2188,56 @@ impl ChatStore {
         .detach();
     }
 
+    /// The claim state for the message at `index` in `channel` (STRM-1021):
+    /// who holds its open claim, how it stands after reviews, and whether the
+    /// local human can release it.
+    pub fn claim_view(&self, channel: Id, index: usize) -> Option<ClaimView> {
+        let attached = self.core.as_ref().filter(|a| a.channel == channel)?;
+        let message = self.logs.get(&channel)?.get(index)?;
+        let id = core_message_id(message.id)?;
+        let can_release = attached.link.human.is_some();
+        attached
+            .claims
+            .view(id, |member| self.reactor_name(member), can_release)
+    }
+
+    /// Lets the local human force-release the open claim on `message_id` in
+    /// `channel` (STRM-1021). Core records the release and emits the claim
+    /// event the board folds; errors land as a local notice like pin/reaction
+    /// failures do.
+    pub fn release_claim_for_message(
+        &mut self,
+        channel: Id,
+        message_id: Id,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return;
+        };
+        let Some(id) = self.logs.get(&channel).and_then(|log| {
+            (0..log.len()).find_map(|i| {
+                log.get(i)
+                    .filter(|m| m.id == message_id)
+                    .and_then(|m| core_message_id(m.id))
+            })
+        }) else {
+            return;
+        };
+        let Some(human) = attached.link.human else {
+            return;
+        };
+        let core = attached.link.core.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = core.claim(human, id, false).await {
+                this.update(cx, |store, cx| {
+                    store.system_note(&format!("Couldn't release claim: {e}"), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// A member's display name: "You" for the local human, a linked agent's
     /// name, else what core calls them.
     fn reactor_name(&self, member: ct::MemberId) -> Arc<str> {
@@ -2460,6 +2521,8 @@ impl ChatStore {
         let confirm = link.confirm.take();
         let mut events = link.events.take();
         let core = link.core.clone();
+        let claims_core = core.clone();
+        let project_id_for_claims = open.project.id.to_string();
         let main = link.main().expect("open project main");
         let generation = self.bump_project_generation();
         self.project_context.identity = Some(open.project.id.clone());
@@ -2694,6 +2757,9 @@ impl ChatStore {
             names: HashMap::new(),
             reactions: HashMap::new(),
             pins: Vec::new(),
+            claims: ClaimBoard::default(),
+            claims_snapshot_inflight: true,
+            buffered_claim_events: Vec::new(),
             pin_cache: HashMap::new(),
             pin_snapshot_inflight: false,
             buffered_pin_changes: Vec::new(),
@@ -2728,6 +2794,7 @@ impl ChatStore {
             held_live: None,
             _events: task,
         });
+        self.load_claims_for(claims_core, generation, main, project_id_for_claims, cx);
         // Probe the harnesses without a fresh cached list, in the background.
         self.refresh_models(cx);
         self.load_ping_answers(cx);
@@ -4657,6 +4724,7 @@ impl ChatStore {
         project_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.load_claims_for(core.clone(), generation, main, project_id.clone(), cx);
         cx.spawn(async move |this, cx| {
             let history = core.history(main, 200).await;
             if history.is_err() {
@@ -4873,6 +4941,9 @@ impl ChatStore {
         // carries its old channel's seq, which must never enter this
         // project's log or receipt index.
         attached.pins.clear();
+        attached.claims.clear();
+        attached.claims_snapshot_inflight = true;
+        attached.buffered_claim_events.clear();
         attached.pin_cache.clear();
         attached.buffered_pin_changes.clear();
         attached.pin_snapshot_inflight = false;
@@ -4981,12 +5052,38 @@ impl ChatStore {
         let Some(main) = attached_ref.link.main() else {
             return;
         };
-        let Some(human) = attached_ref.link.human else {
-            return;
-        };
         let app_channel = attached_ref.channel;
+        let human = attached_ref.link.human;
         let agents: Vec<ct::MemberId> = attached_ref.link.agents.iter().map(|a| a.member).collect();
         let agent_ids_snapshot = attached_ref.agent_ids.clone();
+        if matches!(
+            &event,
+            CoreEvent::Claim { channel, .. } | CoreEvent::Review { channel, .. }
+                if *channel == main
+        ) {
+            let Some(attached) = &mut self.core else {
+                return;
+            };
+            if attached.claims_snapshot_inflight {
+                attached.buffered_claim_events.push(event);
+                return;
+            }
+            let rows = attached
+                .claims
+                .apply_event(&event)
+                .and_then(|message| attached.seen.get(&message).copied())
+                .into_iter()
+                .collect();
+            cx.emit(StoreEvent::Claims {
+                channel: app_channel,
+                rows,
+            });
+            cx.notify();
+            return;
+        }
+        let Some(human) = human else {
+            return;
+        };
         if let Some(attached) = &mut self.core
             && attached.pin_snapshot_inflight
             && let CoreEvent::Pin {
@@ -5264,8 +5361,9 @@ impl ChatStore {
                 cx.notify();
             }
             // Claims (STRM-340) and reviews (STRM-342) also land in the
-            // timeline as system messages from core; these live events
-            // only carry the state change for other consumers.
+            // timeline as system messages from core; the live events are
+            // folded into the claim board in `apply_core_event` before the
+            // shared state path (STRM-1021).
             CoreEvent::Claim { .. } => {}
             CoreEvent::Review { .. } => {}
             CoreEvent::Models { .. } => {}
@@ -5421,6 +5519,74 @@ impl ChatStore {
             }
         }
         next
+    }
+
+    /// Fetches the open project's open claims and recent reviews for #main
+    /// (STRM-1021) and publishes them once the generation/project still
+    /// match. Live claim/review events that arrive meanwhile stay buffered
+    /// and replay after the snapshot in [`Self::finish_claim_snapshot`].
+    fn load_claims_for(
+        &mut self,
+        core: chaos_core::host::Core,
+        generation: u64,
+        main: ct::ChannelId,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let claims = core.open_claims(main).await.unwrap_or_default();
+            let reviews = core.reviews(main, 1000).await.unwrap_or_default();
+            this.update(cx, |store, cx| {
+                if !store.is_current_generation(generation) {
+                    return;
+                }
+                if store.core.as_ref().is_none_or(|a| {
+                    a.generation != generation
+                        || a.link
+                            .open
+                            .as_ref()
+                            .is_none_or(|o| o.project.id.to_string() != project_id)
+                }) {
+                    return;
+                }
+                store.finish_claim_snapshot(claims, reviews, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies the claim/review snapshot and replays live events buffered
+    /// while it was in flight (STRM-1021).
+    fn finish_claim_snapshot(
+        &mut self,
+        claims: Vec<ct::Claim>,
+        reviews: Vec<ct::Review>,
+        cx: &mut impl EventSink,
+    ) {
+        let Some(attached) = &mut self.core else {
+            return;
+        };
+        let buffered = std::mem::take(&mut attached.buffered_claim_events);
+        attached.claims_snapshot_inflight = false;
+        let mut affected = attached.claims.replace_snapshot(claims, reviews);
+        for event in &buffered {
+            if let Some(message) = attached.claims.apply_event(event) {
+                affected.push(message);
+            }
+        }
+        let mut rows: Vec<usize> = affected
+            .iter()
+            .filter_map(|id| attached.seen.get(id).copied())
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let app_channel = attached.channel;
+        cx.emit(StoreEvent::Claims {
+            channel: app_channel,
+            rows,
+        });
+        cx.notify();
     }
 
     fn finish_pin_snapshot(&mut self, pins: Vec<ct::MessageId>, cx: &mut Context<Self>) {
@@ -7622,6 +7788,9 @@ mod apply_core_event_tests {
             names: HashMap::new(),
             reactions: HashMap::new(),
             pins: Vec::new(),
+            claims: ClaimBoard::default(),
+            claims_snapshot_inflight: false,
+            buffered_claim_events: Vec::new(),
             pin_cache: HashMap::new(),
             pin_snapshot_inflight: false,
             buffered_pin_changes: Vec::new(),
@@ -8128,6 +8297,135 @@ mod apply_core_event_tests {
             Arc::from("main"),
         );
         assert_eq!(&*row.detail, "Bash", "tool name is the next honest detail");
+    }
+
+    #[test]
+    fn claim_and_review_events_drive_the_claim_panel() {
+        let app_channel = Id(10);
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let mut store = store_with_main(app_channel);
+        attach_core_for_project(&mut store, 1, app_channel, project);
+        {
+            let attached = store.core.as_mut().unwrap();
+            attached.link.human = Some(ct::MemberId(1));
+            attached.names.insert(ct::MemberId(7), Arc::from("Bot"));
+            attached.names.insert(ct::MemberId(8), Arc::from("Rev"));
+        }
+        store
+            .logs
+            .get_mut(&app_channel)
+            .unwrap()
+            .extend(vec![Message {
+                id: Id(CORE_MESSAGE_BASE + 5),
+                author: Author::Human,
+                sent_at: 0,
+                body: Arc::from("task"),
+                reply_to: None,
+                stance: None,
+            }]);
+        store
+            .core
+            .as_mut()
+            .unwrap()
+            .seen
+            .insert(ct::MessageId(5), 0);
+        let mut sink = Sink::default();
+        let main = ct::ChannelId(1);
+
+        store.apply_core_event(
+            CoreEvent::Claim {
+                channel: main,
+                message: ct::MessageId(5),
+                member: ct::MemberId(7),
+                claimed: true,
+                claim_id: Some(12),
+                claimed_at: 1000,
+                model: Some(Arc::from("model-a")),
+            },
+            &mut sink,
+        );
+        let view = store
+            .claim_view(app_channel, 0)
+            .expect("open claim visible");
+        assert_eq!(view.status, crate::claims::ClaimStatus::Claimed);
+        assert_eq!(&*view.claimant, "Bot");
+        assert_eq!(view.claimed_at, 1000);
+        assert!(view.can_release);
+        assert!(sink.events.iter().any(|event| matches!(
+            event,
+            StoreEvent::Claims { channel, rows }
+                if *channel == app_channel && rows == &vec![0usize]
+        )));
+
+        store.apply_core_event(
+            CoreEvent::Review {
+                channel: main,
+                message: ct::MessageId(5),
+                member: ct::MemberId(8),
+                outcome: ct::ReviewOutcome::Approve,
+                reviewer_model: Some(Arc::from("model-b")),
+                author_model: Some(Arc::from("model-a")),
+                note: Some(Arc::from("lgtm")),
+                claim_id: Some(12),
+                created_at: 2000,
+            },
+            &mut sink,
+        );
+        let view = store.claim_view(app_channel, 0).unwrap();
+        assert_eq!(view.status, crate::claims::ClaimStatus::Approved);
+        assert_eq!(view.reviews.len(), 1);
+        assert_eq!(&*view.reviews[0].reviewer, "Rev");
+        assert_eq!(&*view.reviews[0].model_pair, "model-b vs model-a");
+
+        store.apply_core_event(
+            CoreEvent::Claim {
+                channel: main,
+                message: ct::MessageId(5),
+                member: ct::MemberId(7),
+                claimed: false,
+                claim_id: Some(12),
+                claimed_at: 0,
+                model: None,
+            },
+            &mut sink,
+        );
+        assert!(store.claim_view(app_channel, 0).is_none());
+    }
+
+    #[test]
+    fn claim_snapshot_replays_events_buffered_during_the_fetch() {
+        let app_channel = Id(10);
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000004").unwrap();
+        let mut store = store_with_main(app_channel);
+        attach_core_for_project(&mut store, 1, app_channel, project);
+        store.core.as_mut().unwrap().claims_snapshot_inflight = true;
+        let mut sink = Sink::default();
+        let main = ct::ChannelId(1);
+        store.apply_core_event(
+            CoreEvent::Claim {
+                channel: main,
+                message: ct::MessageId(5),
+                member: ct::MemberId(7),
+                claimed: true,
+                claim_id: Some(21),
+                claimed_at: 1000,
+                model: None,
+            },
+            &mut sink,
+        );
+        // Buffered while the snapshot is in flight: nothing exposed yet.
+        let buffered_view = |store: &ChatStore| {
+            store.core.as_ref().unwrap().claims.view(
+                ct::MessageId(5),
+                |m| Arc::from(format!("member-{}", m.0)),
+                true,
+            )
+        };
+        assert!(buffered_view(&store).is_none());
+        store.finish_claim_snapshot(Vec::new(), Vec::new(), &mut sink);
+        let view = buffered_view(&store).expect("buffered claim survives the snapshot");
+        assert_eq!(view.claimed_at, 1000);
+        assert!(!store.core.as_ref().unwrap().claims_snapshot_inflight);
     }
 
     #[test]

@@ -4213,6 +4213,18 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// The channel's newest `limit` reviews, oldest first (STRM-342,
+    /// STRM-1021: the app hydrates review state for loaded messages).
+    pub async fn reviews(
+        &self,
+        channel: ChannelId,
+        limit: usize,
+    ) -> Result<Vec<crate::types::Review>, String> {
+        self.with_engine(move |e, _| e.store().recent_reviews(channel, limit))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// Gets (`remove` false) or removes (`remove` true) `member`'s git
     /// worktree for `channel`'s project (STRM-692). Removal refuses
     /// while the worktree is dirty (ignored files only with `force`);

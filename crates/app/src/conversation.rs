@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chaos_core::types::ReviewOutcome;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Corner, ElementId, Entity, FocusHandle,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point,
@@ -26,6 +27,7 @@ use ui::{
 };
 
 use crate::{
+    claims::{ClaimStatus, ClaimView},
     composer::Composer,
     mention_highlight::KnownMentions,
     pane_host::PaneHost,
@@ -110,6 +112,131 @@ fn system_badge(t: &ui::Theme) -> AnyElement {
         .font_weight(text::SEMIBOLD)
         .child("EVENT")
         .into_any_element()
+}
+
+/// The claim panel under a claimed message (STRM-1021): who holds the open
+/// claim, how the review gate stands, each reviewer's outcome and model pair,
+/// and a Release button for the local human.
+fn claim_panel(
+    claim: &ClaimView,
+    channel: Id,
+    message_id: Id,
+    this: WeakEntity<Conversation>,
+    t: &ui::Theme,
+) -> AnyElement {
+    let claimed = claim.status == ClaimStatus::Claimed;
+    let status_badge = div()
+        .flex_none()
+        .px(space::X1_5)
+        .py(px(1.))
+        .rounded(radius::SM)
+        .type_style(text::CAPTION)
+        .font_weight(text::SEMIBOLD)
+        .when(claimed, |d| {
+            d.border_1()
+                .border_color(t.line_strong)
+                .text_color(t.ink_soft)
+        })
+        .when(!claimed, |d| d.bg(t.ink).text_color(t.surface))
+        .child(SharedString::from(claim.status.label().to_uppercase()));
+
+    let hover = t.hover;
+    let ink = t.ink;
+    let release = div()
+        .id(ElementId::Name(
+            format!("release-claim-{message_id:?}").into(),
+        ))
+        .flex_none()
+        .px(space::X1_5)
+        .py(px(2.))
+        .rounded(radius::SM)
+        .border_1()
+        .border_color(t.line_strong)
+        .type_style(text::CAPTION)
+        .font_weight(text::SEMIBOLD)
+        .text_color(t.ink_soft)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(ink))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            this.update(cx, |c, cx| c.release_claim(channel, message_id, window, cx))
+                .ok();
+        })
+        .child("Release claim");
+
+    let mut panel = div()
+        .mt(space::X1)
+        .px(space::X2)
+        .py(space::X1_5)
+        .flex()
+        .flex_col()
+        .gap(space::X1)
+        .rounded(radius::MD)
+        .border_1()
+        .border_color(t.line_strong)
+        .bg(t.surface)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(space::X1_5)
+                .child(
+                    div()
+                        .flex_none()
+                        .type_style(text::CAPTION)
+                        .font_weight(text::SEMIBOLD)
+                        .text_color(t.ink_soft)
+                        .child("CLAIM"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .type_style(text::CAPTION)
+                        .text_color(t.ink)
+                        .child(SharedString::from(format!("Claimed by {}", claim.claimant))),
+                )
+                .child(status_badge)
+                .when(claim.can_release, |d| {
+                    d.child(div().flex_1()).child(release)
+                }),
+        );
+
+    for review in &claim.reviews {
+        let verb = match review.outcome {
+            ReviewOutcome::Approve => "approved",
+            ReviewOutcome::RequestChanges => "requested changes",
+            ReviewOutcome::Object => "objected",
+        };
+        panel = panel.child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(space::X1_5)
+                .type_style(text::CAPTION)
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(text::SEMIBOLD)
+                        .text_color(t.ink)
+                        .child(SharedString::from(format!("{} {}", review.reviewer, verb))),
+                )
+                .child(
+                    div()
+                        .text_color(t.muted)
+                        .child(SharedString::from(review.model_pair.to_string())),
+                ),
+        );
+        if let Some(note) = &review.note {
+            panel = panel.child(
+                div()
+                    .pl(space::X2)
+                    .type_style(text::CAPTION)
+                    .text_color(t.ink_soft)
+                    .child(SharedString::from(note.to_string())),
+            );
+        }
+    }
+    panel.into_any_element()
 }
 
 #[derive(Clone)]
@@ -218,10 +345,11 @@ impl Conversation {
             StoreEvent::Receipts { channel, rows }
             | StoreEvent::Reactions { channel, rows }
             | StoreEvent::Pins { channel, rows }
+            | StoreEvent::Claims { channel, rows }
                 if *channel == this.channel =>
             {
-                // Re-measure just these rows: read marks, reaction chips and
-                // pin markers add or drop a line.
+                // Re-measure just these rows: read marks, reaction chips,
+                // pin markers and claim panels add or drop lines.
                 let count = this.list.item_count();
                 for &ix in rows {
                     if ix < count {
@@ -232,7 +360,8 @@ impl Conversation {
             }
             StoreEvent::Receipts { .. }
             | StoreEvent::Reactions { .. }
-            | StoreEvent::Pins { .. } => {}
+            | StoreEvent::Pins { .. }
+            | StoreEvent::Claims { .. } => {}
             StoreEvent::Ping { channel, message } if *channel == this.channel => {
                 // Pulse the pinged row so a mention is noticed even while the
                 // chat is open and focused (STRM-818).
@@ -575,6 +704,20 @@ impl Conversation {
         self.composer.update(cx, |c, cx| c.focus(window, cx));
     }
 
+    fn release_claim(
+        &mut self,
+        channel: Id,
+        message_id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(cx, |s, cx| {
+            s.release_claim_for_message(channel, message_id, cx)
+        });
+        cx.notify();
+        self.composer.update(cx, |c, cx| c.focus(window, cx));
+    }
+
     fn render_message(
         &mut self,
         ix: usize,
@@ -594,6 +737,7 @@ impl Conversation {
             is_long,
             show_header,
             pinned,
+            claim,
         ) = {
             let store = self.store.read(cx);
             let Some(message) = store.log(self.channel).and_then(|l| l.get(ix)).cloned() else {
@@ -639,6 +783,7 @@ impl Conversation {
             let display = shown_body(store, &message.body);
             let known = known_mentions(store);
             let pinned = store.is_pinned(self.channel, ix);
+            let claim = store.claim_view(self.channel, ix);
             (
                 message,
                 avatar,
@@ -651,6 +796,7 @@ impl Conversation {
                 is_long,
                 show_header,
                 pinned,
+                claim,
             )
         };
         let (row_top, row_bottom) = row_gaps(show_header);
@@ -673,6 +819,8 @@ impl Conversation {
         };
 
         let message_id = message.id;
+        let claim_panel =
+            claim.map(|claim| claim_panel(&claim, self.channel, message_id, self.this.clone(), &t));
         let menu_open = self
             .menu
             .as_ref()
@@ -931,6 +1079,7 @@ impl Conversation {
                                 )
                             })
                             .child(body)
+                            .when_some(claim_panel, |d, panel| d.child(panel))
                             .when(!chips.is_empty(), |d| {
                                 d.child(self.reaction_chips(ix, &chips, can_react, &t))
                             })

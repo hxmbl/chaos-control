@@ -329,9 +329,10 @@ message for now; a Linear source is a later step.
   release retry, send the `claim_id` returned by the original claim so a
   lost response cannot release a newer episode; omit it only to release
   the current episode regardless. A human may force-release anyone's
-  (reassign/unclaim; the Core API `Core::claim` carries this, the app
-  button is later). Refusing a message you claimed frees the claim with
-  reason `refused` — the refusal is the logged decline.
+  (reassign/unclaim) from the app's Release claim button on the message's
+  claim panel, or through the Core API `Core::claim`. Refusing a message
+  you claimed frees the claim with reason `refused` — the refusal is the
+  logged decline.
 - **Stall timeout (STRM-340, STRM-1080).** A claim with no holder
   activity for `CLAIM_TTL_MS` (2h) lapses on a core timer sweep, and a
   claim whose holder goes Unresponsive is released at once — neither
@@ -368,6 +369,12 @@ message for now; a Linear source is a later step.
   when done. Claim state changes are also recorded as `system` timeline
   messages ("X claimed #N", "X released #N", "X completed #N",
   "X's claim on #N timed out"), shown as distinct EVENT rows in the app.
+  The app also draws a claim panel under a message while a claim is open
+  (STRM-1021): who claimed it, its review-gate state (claimed, changes
+  requested, objected, or approved — ready to complete), each review's
+  outcome and reviewer model pair, and a Release claim button for the
+  human. It folds live `Claim`/`Review` core events and hydrates open
+  claims and recent reviews when a project opens.
 - **Worktrees (STRM-692, STRM-1078).** Every agent claim works in its
   own folder by default: `chat_claim` creates or reuses the caller's
   git worktree for the claimed message's channel (the project folder
@@ -447,7 +454,9 @@ never wake anyone, like claims.
   ("Beta Model approved #12 (model-b vs model-a)").
 - **Timeline.** Reviews are recorded as `system` timeline messages
   ("X approved #N: note", "X requested changes on #N", "X objected to
-  #N") so they appear as distinct EVENT rows in the app.
+  #N") so they appear as distinct EVENT rows in the app. The open claim's
+  app panel also lists each review's outcome with its reviewer model
+  pair (STRM-1021).
 - **Not yet:** enforcement inside a CC-owned commit path (agents
   commit through their own shells today, so slice 1 gates completion,
   which is the room-native record of done — a shell commit cannot be
