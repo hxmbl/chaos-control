@@ -1,0 +1,12 @@
+# Keeps GitHub Actions up to date. Action refs are pinned to immutable commit
+# SHAs with a trailing version comment (e.g. @<sha> # vX.Y.Z).
+# When Dependabot opens an update PR, verify the new SHA matches the tagged
+# release (gh api repos/OWNER/REPO/git/ref/tags/vX.Y.Z --jq '.object.sha',
+# dereference annotated tags via repos/OWNER/REPO/git/tags/<sha>) before merge,
+# and keep the version comment in sync.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
