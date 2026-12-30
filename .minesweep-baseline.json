@@ -86,10 +86,64 @@
       "line": 1285,
       "rule_id": ""
     },
-    "be1d7760ae4f9cbefcf86b672c5b70ba537246c72cca91ff654d8c985f2c4e41": {
+    "b3:0167e0135f8101211040cabb69ad79571a068b388c02d152e098fc3ec90d6f9e": {
+      "file": "crates/core/src/store.rs",
+      "line": 979,
+      "rule_id": "gcp-project-id",
+      "value_token": "sha256:244210e48437"
+    },
+    "b3:2e03bec292f4d40e9c552ccb05f5eafcbf1d992e331d7416bd7e8550a31e8f9d": {
+      "file": "crates/core/src/acp.rs",
+      "line": 976,
+      "rule_id": "env-token",
+      "value_token": "sha256:10932ff2ccc1"
+    },
+    "b3:621e2a07ad3772d5d3ab6d3e16ddff5505367026c4c3f113cfb823d13a767117": {
+      "file": "crates/core/src/acp.rs",
+      "line": 1060,
+      "rule_id": "env-token",
+      "value_token": "sha256:fc62b455ae52"
+    },
+    "b3:9a578011efa29f579c84c0982f3ec1a30746eb59d20e926de8e985e4eaca51c7": {
+      "file": "crates/app/src/pane_host.rs",
+      "line": 965,
+      "rule_id": "gcp-project-id",
+      "value_token": "sha256:46b2e93c2f9a"
+    },
+    "b3:b18b1445961be6f2ff2193403d21366b136d8165a61983f2e653b2e06ee4c1e9": {
       "file": "crates/core/src/host.rs",
-      "line": 1319,
-      "rule_id": ""
+      "line": 659,
+      "rule_id": "gcp-project-id",
+      "value_token": "sha256:ea7792a26f40"
+    },
+    "b3:b7fb7bb9bd82f70f74a03cad202afee86da6935008aec9f8942898120c4c713c": {
+      "file": "crates/core/src/store.rs",
+      "line": 968,
+      "rule_id": "gcp-project-id",
+      "value_token": "sha256:244210e48437"
+    },
+    "b3:cd4f7a5c5fdda77a72e1632158e84f024c642ba9f9f3affa3dafa8eb0a11b2ff": {
+      "file": "assets/app/AppIcon-dev.icns",
+      "line": 1,
+      "rule_id": "binary-file-detected"
+    },
+    "b3:e390c98b3a7ae23efd99ec113dab63441c9ba8b97ecbf0396a96fe42caee8f63": {
+      "file": "crates/app/src/store.rs",
+      "line": 3571,
+      "rule_id": "gcp-project-id",
+      "value_token": "sha256:55d9067ef2bf"
+    },
+    "b3:e8d57aec020ddb102be279f5a77324994e4b63b1aac720f11a16d910014e88f2": {
+      "file": "scripts/dev-app",
+      "line": 97,
+      "rule_id": "entropy-high",
+      "value_token": "sha256:2d1fdf12d283"
+    },
+    "b3:fbd3d8c1d51788bdc8d693b3321ea971a40d58ed670f2573b190324ac8ed53f8": {
+      "file": ".github/workflows/release.yml",
+      "line": 113,
+      "rule_id": "entropy-high",
+      "value_token": "sha256:2d1fdf12d283"
     },
     "c95e215ed9cade456fbb355a5d23731fe56874cad32e9ca06b6bf780c29f7261": {
       "file": "crates/logging/src/tests.rs",
@@ -109,11 +163,6 @@
     "ee61fbfe98a224c657752ee57382530fd8872cd279bf4d135645e675e8f87415": {
       "file": "crates/logging/src/tests.rs",
       "line": 181,
-      "rule_id": ""
-    },
-    "f62aa8a0ab2c1fd775471faa897c95fbe0523da2d58f3f3c913570c2d5e3a625": {
-      "file": "crates/core/src/store.rs",
-      "line": 876,
       "rule_id": ""
     }
   }
