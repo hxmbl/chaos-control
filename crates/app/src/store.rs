@@ -5869,6 +5869,7 @@ fn status_agent(a: &LinkedAgent, name: Arc<str>) -> Agent {
         state: AgentState::Sleeping,
         presence: None,
         harness: a.harness.clone(),
+        model: a.model.clone(),
         removable: a.removable,
     }
 }
@@ -7386,6 +7387,7 @@ mod apply_core_event_tests {
         let agent_core = ct::MemberId(5);
         let app_id = agent_id(agent_core);
         store.workspace.agents.push(model::Agent {
+            model: None,
             id: app_id,
             name: Arc::from("bot"),
             brand: model::Brand::OpenAi,

@@ -2,23 +2,25 @@
 //! agent status. It docks, collapses, or peeks based on window width and
 //! sidebar mode (see `panels.rs`).
 //!
-//! The Agents section lists the project's members: each row is a model's
-//! name with its harness's mark and its status dot (green active, blue
-//! sleeping, red missing or unresponsive), and a remove button on hover for
-//! roster members. A "working" badge on the row shows, at a glance, which
-//! agents are actively running a turn across any of the open project's chats
-//! (STRM-802). The last row, "Add a model", opens the model picker.
+//! The Agents panel is the roster of who is in the room and what each one is
+//! up to (STRM-1088): the harness's mark, the provider and model on the first
+//! line, and a quieter line saying what that agent is doing right now (the
+//! runtime's presence line, or that it is working, idle or not answering). The
+//! status dot sits at the right and keeps its meaning (green active, blue
+//! sleeping, red missing or unresponsive); the agent's own actions, including
+//! removing it, live in the "..." menu under the dot. The header's "+" adds a
+//! model, and the roster scrolls under the header with both edges fading.
 //!
 //! The wireframe's catch-up card ("Summarizing what happened while you were
 //! gone…") is not drawn until summaries exist: a card that shimmers forever
 //! for a feature that isn't there reads as fake, and it repainted every frame.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Corner, Entity, FocusHandle, KeyDownEvent,
+    AnyElement, Context, Corner, Entity, FocusHandle, Hsla, KeyDownEvent, LinearColorStop,
     MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, anchored, deferred, div,
-    linear, prelude::*, px,
+    linear_gradient, prelude::*, px,
 };
 use ui::{
     ActiveTheme, Elevation, Ellipsis, IconName, Theme, Tooltip, TooltipText, TypeStyleExt,
@@ -39,7 +41,88 @@ use crate::{
 struct LifecycleMenu {
     agent: model::Id,
     name: Arc<str>,
+    /// On the project's roster, so the menu offers removing it.
+    removable: bool,
     position: Point<Pixels>,
+}
+
+/// One row of the Agents panel (STRM-1088): the provider and model, and what
+/// that agent is doing right now.
+struct AgentRow {
+    id: model::Id,
+    name: Arc<str>,
+    provider: Option<Arc<str>>,
+    model: Option<Arc<str>>,
+    brand: model::Brand,
+    state: model::AgentState,
+    activity: SharedString,
+    working: bool,
+    /// The tooltip: identity, state, aliases and unread counts.
+    label: String,
+    removable: bool,
+}
+
+impl AgentRow {
+    /// "OpenAI · gpt-5.1-codex": the provider and the model together.
+    fn headline(&self) -> String {
+        let provider = self.provider.as_deref().filter(|p| !p.is_empty());
+        let model = self.model.as_deref().filter(|m| !m.is_empty());
+        match (provider, model) {
+            (Some(provider), Some(model)) => format!("{provider} · {}", short_model(model)),
+            // A roster that records no model still shows the agent's name, and
+            // some harnesses are the product and the provider in one ("Devin",
+            // "Mistral Vibe"): say it once.
+            (Some(provider), None)
+                if !self
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(&provider.to_ascii_lowercase()) =>
+            {
+                format!("{provider} · {}", self.name)
+            }
+            _ => self.name.to_string(),
+        }
+    }
+}
+
+/// A model id as a row shows it: the last path segment, without the routing
+/// the provider name already covers ("openrouter/tencent/hy4-flash" reads
+/// "hy4-flash").
+fn short_model(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
+/// The provider behind a mark, for rosters that do not record a harness.
+fn provider_name(brand: model::Brand) -> &'static str {
+    match brand {
+        model::Brand::OpenAi => "OpenAI",
+        model::Brand::Claude => "Anthropic",
+        model::Brand::Copilot => "GitHub",
+        model::Brand::Gemini => "Google",
+        model::Brand::Mistral => "Mistral",
+        model::Brand::Opencode => "OpenCode",
+        model::Brand::Devin => "Devin",
+        model::Brand::Cursor => "Cursor",
+        model::Brand::Kiro => "Kiro",
+        model::Brand::Pi => "Pi",
+        model::Brand::GitHub => "GitHub",
+        model::Brand::Linear => "Linear",
+        model::Brand::Zed => "Zed",
+        model::Brand::Vercel => "Vercel",
+    }
+}
+
+/// What an agent is doing right now, for the row's second line.
+fn activity_line(presence: Option<&str>, state: model::AgentState, working: bool) -> SharedString {
+    match presence {
+        Some(line) if !line.is_empty() => SharedString::from(line.to_string()),
+        _ if working => SharedString::from("working"),
+        _ => SharedString::from(match state {
+            model::AgentState::Active => "idle",
+            model::AgentState::Sleeping => "sleeping",
+            model::AgentState::Unresponsive => "not responding",
+        }),
+    }
 }
 
 pub struct RightSidebar {
@@ -105,6 +188,7 @@ impl RightSidebar {
         &mut self,
         agent: model::Id,
         name: Arc<str>,
+        removable: bool,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -113,6 +197,7 @@ impl RightSidebar {
         self.lifecycle_menu = Some(LifecycleMenu {
             agent,
             name,
+            removable,
             position,
         });
         self.hovered_agent = Some(agent);
@@ -276,7 +361,42 @@ impl RightSidebar {
                                         "Stop and check chat",
                                         LifecycleCommand::StopAndCheckChat,
                                         ControlScope::Chat,
-                                    )),
+                                    ))
+                                    // Roster members can be taken out of the
+                                    // project from here (STRM-1088).
+                                    .when(menu.removable, |list| {
+                                        list.child(
+                                            div()
+                                                .id("lifecycle-remove")
+                                                .px(space::X2)
+                                                .py(space::X1_5)
+                                                .rounded(radius::SM)
+                                                .flex()
+                                                .items_center()
+                                                .gap(space::X2)
+                                                .type_style(text::SMALL)
+                                                .text_color(t.ink)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.hover))
+                                                .tooltip(Tooltip::text(format!(
+                                                    "Remove {} from this project",
+                                                    menu.name
+                                                )))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let Some(menu) = this.lifecycle_menu.take()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    this.hovered_agent = None;
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.remove_agent(menu.agent, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(IconName::X, icons::SM, t.ink_soft))
+                                                .child("Remove from this project"),
+                                        )
+                                    }),
                             ),
                     ),
             )
@@ -288,6 +408,47 @@ impl RightSidebar {
 
 /// The status dot's diameter.
 const DOT: f32 = 8.;
+
+/// An Agents row: two lines (provider and model, then activity) plus padding.
+const AGENT_ROW: f32 = 44.;
+
+/// The roster's top or bottom edge, fading into the section behind it so rows
+/// pass under the header and off the panel instead of clipping (STRM-1088).
+fn edge_fade(color: Hsla, top: bool) -> gpui::Div {
+    let clear = color.opacity(0.0);
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .h(px(12.))
+        .when(top, |d| d.top_0())
+        .when(!top, |d| d.bottom_0())
+        .bg(if top {
+            linear_gradient(
+                180.,
+                LinearColorStop {
+                    color,
+                    percentage: 0.0,
+                },
+                LinearColorStop {
+                    color: clear,
+                    percentage: 1.0,
+                },
+            )
+        } else {
+            linear_gradient(
+                0.,
+                LinearColorStop {
+                    color: clear,
+                    percentage: 0.0,
+                },
+                LinearColorStop {
+                    color,
+                    percentage: 1.0,
+                },
+            )
+        })
+}
 
 /// A mention row (`size::ROW`) plus the gap after it (`space::X1`).
 const MENTION_ROW: f32 = 36. + 4.;
@@ -328,8 +489,7 @@ impl Render for RightSidebar {
         // seen the newest message, a count when it is behind.
         let channel = self.store.read(cx).selected();
         let channel_name = ws.channel(channel).map(|c| c.name.clone());
-        let this = cx.entity().downgrade();
-        let agents: Vec<_> = ws
+        let agent_rows: Vec<AgentRow> = ws
             .agents
             .iter()
             .map(|a| {
@@ -352,17 +512,21 @@ impl Render for RightSidebar {
                         label.push_str(&format!(" · {} unread in {chan}", seen.behind));
                     }
                 }
-                (
-                    a.id,
-                    a.name.clone(),
-                    a.brand,
-                    a.state,
-                    label,
-                    a.removable,
-                    seen,
-                    presence,
+                AgentRow {
+                    id: a.id,
+                    name: a.name.clone(),
+                    provider: a
+                        .harness
+                        .clone()
+                        .or_else(|| Some(Arc::from(provider_name(a.brand)))),
+                    model: a.model.clone(),
+                    brand: a.brand,
+                    state: a.state,
+                    activity: activity_line(presence.as_deref(), a.state, working),
                     working,
-                )
+                    label,
+                    removable: a.removable,
+                }
             })
             .collect();
         let can_add = self.store.read(cx).has_core();
@@ -768,243 +932,185 @@ impl Render for RightSidebar {
             // Spare height sits here, so agent status stays at the bottom
             // like the left sidebar's settings row.
             .child(div().flex_1())
-            // Agents. Marks are monochrome: colour here only means
-            // state (the dot).
+            // Agents: who is in the room and what each one is up to
+            // (STRM-1088). Marks stay monochrome: colour here only means state
+            // (the dot).
             .child(
                 section(&t)
-                    .gap(space::X1)
+                    .gap(space::X0_5)
                     .px(space::X1_5)
-                    .pt(space::X3)
+                    .pt(space::X2)
                     .pb(space::X1_5)
+                    // The header carries the roster's one action: add a model.
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .px(space::X2)
                             .pb(space::X1)
-                            .ellipsis()
-                            .type_style(text::SMALL)
-                            .font_weight(text::MEDIUM)
-                            .text_color(t.ink_soft)
-                            .child(truncated("Agents")),
+                            .child(
+                                div()
+                                    .type_style(text::SMALL)
+                                    .font_weight(text::MEDIUM)
+                                    .text_color(t.ink_soft)
+                                    .child(truncated("Agents")),
+                            )
+                            .when(can_add, |header| {
+                                header.child(
+                                    div()
+                                        .id("agent-add")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(size::CHIP)
+                                        .rounded(radius::SM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.hover))
+                                        .tooltip(Tooltip::text("Add a model"))
+                                        // A second click closes the picker
+                                        // rather than wiping what was typed in
+                                        // it.
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.picker.update(cx, |p, cx| {
+                                                if p.is_open() {
+                                                    p.close(cx)
+                                                } else {
+                                                    p.open(window, cx)
+                                                }
+                                            });
+                                        }))
+                                        .child(icon(IconName::Plus, icons::MD, t.ink_soft)),
+                                )
+                            }),
                     )
+                    // The roster scrolls inside the panel: rows pass under the
+                    // header and off the bottom edge, fading rather than
+                    // clipping.
                     .child(
                         div()
-                            .id("agent-rows")
-                            .flex()
-                            .flex_col()
-                            .gap(space::X0_5)
-                            .max_h(px(MENTION_ROW * 6.))
-                            .overflow_y_scroll()
-                            .children(agents.into_iter().map(
-                                |(id, name, brand, state, label, removable, seen, presence, working)| {
-                                    let hovered = self.hovered_agent == Some(id);
-                                    let dot = t.agent_state(state);
-                                    let presence = presence
-                                        .as_deref()
-                                        .filter(|p| !p.is_empty())
-                                        .map(|p| p.to_owned());
-                                    pill(("agent", id.0 as usize), cx)
-                                        .h(size::ROW)
-                                        .gap(space::X2)
-                                        .pl(space::X2)
-                                        .pr(space::X2)
-                                        .tooltip(Tooltip::text(label))
-                                        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                                            let now = if *over { Some(id) } else { None };
-                                            if *over || this.hovered_agent == Some(id) {
-                                                this.hovered_agent = now;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(icon(brand_icon(brand), icons::MD, t.ink_soft))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap(space::X1)
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .ellipsis()
-                                                        .type_style(text::SMALL)
-                                                        .child(truncated(SharedString::from(
-                                                            name.to_string(),
-                                                        ))),
-                                                )
-                                                .when_some(presence, |row, p| {
-                                                    row.child(
+                            .relative()
+                            .flex_none()
+                            .child(
+                                div()
+                                    .id("agent-rows")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(space::X0_5)
+                                    .max_h(px(AGENT_ROW * 6.))
+                                    .overflow_y_scroll()
+                                    .children(agent_rows.into_iter().map(|row| {
+                                        let dot = t.agent_state(row.state);
+                                        let id = row.id;
+                                        let name = row.name.clone();
+                                        let removable = row.removable;
+                                        pill(("agent", id.0 as usize), cx)
+                                            .h(px(AGENT_ROW))
+                                            .gap(space::X2)
+                                            .pl(space::X2)
+                                            .pr(space::X1)
+                                            .tooltip(Tooltip::text(row.label.clone()))
+                                            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                                let now = if *over { Some(id) } else { None };
+                                                if *over || this.hovered_agent == Some(id) {
+                                                    this.hovered_agent = now;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(icon(brand_icon(row.brand), icons::MD, t.ink_soft))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.))
+                                                    .child(
                                                         div()
-                                                            .max_w(px(128.))
+                                                            .min_w_0()
                                                             .ellipsis()
                                                             .type_style(text::SMALL)
-                                                            .text_color(t.ink_soft)
                                                             .child(truncated(SharedString::from(
-                                                                format!("· {p}"),
+                                                                row.headline(),
                                                             ))),
                                                     )
-                                                }),
-                                        )
-                                        // Always-visible, per-agent "doing
-                                        // something" signal (STRM-802). A soft
-                                        // pulse makes a live turn read at a
-                                        // glance, without hovering, expanding,
-                                        // or reading logs.
-                                        .when(working, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_none()
-                                                    .px(space::X1)
-                                                    .py(space::X0_5)
-                                                    .rounded(radius::SM)
-                                                    .type_style(text::CAPTION)
-                                                    .font_weight(text::MEDIUM)
-                                                    .with_animation(
-                                                        ("agent-working", id.0 as usize),
-                                                        Animation::new(Duration::from_millis(1400))
-                                                            .repeat()
-                                                            .with_easing(linear),
-                                                        move |el, pulse| {
-                                                            // GPUI restarts a repeating
-                                                            // animation at 0 rather than
-                                                            // reversing it, so fold the
-                                                            // ramp into a triangle to fade
-                                                            // back down within each cycle.
-                                                            let tri =
-                                                                1.0 - (2.0 * pulse - 1.0).abs();
-                                                            el.bg(t.accent.opacity(
-                                                                0.10 + 0.12 * tri,
-                                                            ))
-                                                            .text_color(t.accent)
-                                                            .child("working")
-                                                        },
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .ellipsis()
+                                                            .type_style(text::CAPTION)
+                                                            .text_color(if row.working {
+                                                                t.accent
+                                                            } else {
+                                                                t.ink_soft
+                                                            })
+                                                            .child(truncated(row.activity.clone())),
                                                     ),
                                             )
-                                        })
-                                        // Seen everything in the open
-                                        // channel: a quiet check. Behind: how
-                                        // many messages it has not read yet.
-                                        .when_some(seen, |row, seen| {
-                                            row.child(if seen.behind == 0 {
-                                                icon(IconName::Check, icons::SM, t.muted)
-                                                    .into_any_element()
-                                            } else {
+                                            // The dot keeps its meaning, and the
+                                            // agent's own actions live under it
+                                            // (STRM-1088).
+                                            .child(
                                                 div()
                                                     .flex_none()
-                                                    .type_style(text::CAPTION)
-                                                    .font_weight(text::MEDIUM)
-                                                    .text_color(t.ink_soft)
-                                                    .child(if seen.behind > 99 {
-                                                        SharedString::from("99+")
-                                                    } else {
-                                                        SharedString::from(seen.behind.to_string())
-                                                    })
-                                                    .into_any_element()
-                                            })
-                                        })
-                                        // Lifecycle controls stay on the agent
-                                        // row, so scope and identity are never
-                                        // ambiguous (STRM-689).
-                                        .when(hovered, |row| {
-                                            let this = this.clone();
-                                            let agent = id;
-                                            let name = name.clone();
-                                            row.child(
-                                                div()
-                                                    .id(("agent-controls", id.0 as usize))
-                                                    .flex_none()
-                                                    .size(size::CHIP)
                                                     .flex()
+                                                    .flex_col()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .rounded(radius::SM)
-                                                    .hover(|s| s.bg(t.selected))
-                                                    .tooltip(Tooltip::text(format!(
-                                                        "Lifecycle controls for {name}"
-                                                    )))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |event: &MouseDownEvent, window, cx| {
-                                                            cx.stop_propagation();
-                                                            let position = event.position;
-                                                            let name = name.clone();
-                                                            this.update(cx, |this, cx| {
-                                                                this.open_lifecycle_menu(
-                                                                    agent, name, position, window, cx,
-                                                                )
-                                                            })
-                                                            .ok();
-                                                        },
+                                                    .gap(space::X0_5)
+                                                    .child(
+                                                        div()
+                                                            .size(px(DOT))
+                                                            .rounded_full()
+                                                            .bg(dot)
+                                                            .shadow(t.glow_shadow(dot)),
                                                     )
-                                                    .child(icon(
-                                                        IconName::DotsThree,
-                                                        icons::SM,
-                                                        t.ink_soft,
-                                                    )),
+                                                    .child(
+                                                        div()
+                                                            .id(("agent-menu", id.0 as usize))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(size::CHIP)
+                                                            .rounded(radius::SM)
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(t.selected))
+                                                            .tooltip(Tooltip::text(format!(
+                                                                "Actions for {name}"
+                                                            )))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this,
+                                                                          event: &MouseDownEvent,
+                                                                          window,
+                                                                          cx| {
+                                                                        cx.stop_propagation();
+                                                                        let position =
+                                                                            event.position;
+                                                                        this.open_lifecycle_menu(
+                                                                            id,
+                                                                            name.clone(),
+                                                                            removable,
+                                                                            position,
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(icon(
+                                                                IconName::DotsThree,
+                                                                icons::SM,
+                                                                t.ink_soft,
+                                                            )),
+                                                    ),
                                             )
-                                        })
-                                        .when(hovered && removable, |row| {
-                                            row.child(
-                                                div()
-                                                    .id(("agent-remove", id.0 as usize))
-                                                    .flex()
-                                                    .flex_none()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size(size::CHIP)
-                                                    .rounded(radius::SM)
-                                                    .hover(|s| s.bg(t.selected))
-                                                    .tooltip(Tooltip::text(
-                                                        "Remove from this project",
-                                                    ))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.hovered_agent = None;
-                                                        this.store.update(cx, |s, cx| {
-                                                            s.remove_agent(id, cx)
-                                                        });
-                                                    }))
-                                                    .child(icon(
-                                                        IconName::X,
-                                                        icons::SM,
-                                                        t.ink_soft,
-                                                    )),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(DOT))
-                                                .rounded_full()
-                                                .bg(dot)
-                                                .shadow(t.glow_shadow(dot)),
-                                        )
-                                },
-                            )),
-                    )
-                    .when(can_add, |s| {
-                        s.child(
-                            pill("agent-add", cx)
-                                .h(size::ROW)
-                                .gap(space::X2)
-                                .px(space::X2)
-                                .text_color(t.ink_soft)
-                                .type_style(text::SMALL)
-                                // A second click closes the picker rather
-                                // than wiping what was typed in it.
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.picker.update(cx, |p, cx| {
-                                        if p.is_open() {
-                                            p.close(cx)
-                                        } else {
-                                            p.open(window, cx)
-                                        }
-                                    });
-                                }))
-                                .child(icon(IconName::Plus, icons::MD, t.ink_soft))
-                                .child("Add a model"),
-                        )
-                    }),
+                                    })),
+                            )
+                            .child(edge_fade(t.sunken, true))
+                            .child(edge_fade(t.sunken, false)),
+                    ),
             )
             .children(lifecycle_menu)
     }

@@ -30,13 +30,14 @@ pub fn sample() -> Workspace {
         unread_mentions: false,
         project_wide: id == MAIN,
     };
-    let agent = |id, name: &str, brand, state| Agent {
+    let agent = |id, name: &str, brand, state, model: &str| Agent {
         id,
         name: s(name),
         brand,
         state,
         presence: None,
         harness: None,
+        model: Some(s(model)),
         removable: false,
     };
     let link = |label: &str, brand, url: &str| QuickLink {
@@ -82,29 +83,51 @@ pub fn sample() -> Workspace {
                 "Codex (planner)",
                 Brand::OpenAi,
                 AgentState::Active,
+                "openai/gpt-5.1-codex",
             ),
-            agent(CLAUDE, "Claude Code", Brand::Claude, AgentState::Sleeping),
-            agent(DEVIN, "Devin", Brand::Devin, AgentState::Active),
+            agent(
+                CLAUDE,
+                "Claude Code",
+                Brand::Claude,
+                AgentState::Sleeping,
+                "anthropic/claude-sonnet-4-5",
+            ),
+            agent(
+                DEVIN,
+                "Devin",
+                Brand::Devin,
+                AgentState::Active,
+                "devin/devin-2",
+            ),
             agent(
                 CODEX_REVIEW,
                 "Codex (reviewer)",
                 Brand::OpenAi,
                 AgentState::Active,
+                "openai/gpt-5.1-codex-mini",
             ),
             agent(
                 COPILOT,
                 "GitHub Copilot",
                 Brand::Copilot,
                 AgentState::Active,
+                "github/gpt-4.1",
             ),
             agent(
                 MISTRAL,
                 "Mistral Vibe",
                 Brand::Mistral,
                 AgentState::Unresponsive,
+                "mistral/mistral-medium-3",
             ),
-            agent(OPENCODE, "opencode", Brand::Opencode, AgentState::Sleeping),
-            agent(PI, "Pi", Brand::Pi, AgentState::Unresponsive),
+            agent(
+                OPENCODE,
+                "opencode",
+                Brand::Opencode,
+                AgentState::Sleeping,
+                "opencode/big-pickle",
+            ),
+            agent(PI, "Pi", Brand::Pi, AgentState::Unresponsive, "pi/pi-3"),
         ],
         mentions: vec![
             mention(
