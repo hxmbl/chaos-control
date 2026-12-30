@@ -393,6 +393,10 @@ struct Attached {
     max_applied_seq: Option<ct::Seq>,
     /// Latest per-agent status by core channel, for authoritative working state.
     agent_statuses: HashMap<(ct::MemberId, ct::ChannelId), chaos_core::engine::AgentStatus>,
+    /// Recent presence notes per (member, channel), newest first (STRM-1090).
+    /// Core reports only the latest presence, so the panel keeps a short trail
+    /// of what it has seen for each agent.
+    agent_activity: HashMap<(ct::MemberId, ct::ChannelId), Vec<Arc<str>>>,
     /// Bumped when a member is removed or re-added (STRM-802). A status
     /// observation is only current while its member's version is unchanged:
     /// core sends no clearing status on removal, so an in-flight snapshot
@@ -470,6 +474,7 @@ impl Attached {
     fn invalidate_member(&mut self, member: ct::MemberId) {
         *self.member_versions.entry(member).or_insert(0) += 1;
         self.agent_statuses.retain(|(m, _), _| *m != member);
+        self.agent_activity.retain(|(m, _), _| *m != member);
     }
 }
 
@@ -1711,22 +1716,31 @@ impl ChatStore {
         })
     }
 
-    /// Presence note for `agent` in `channel`, scoped to that channel so a
-    /// note from another chat is not shown out of context.
-    pub fn agent_presence(&self, channel: Id, agent: Id) -> Option<Arc<str>> {
-        let attached = self.core.as_ref()?;
-        let member = ct::MemberId(i64::from(agent.0.checked_sub(CORE_AGENT_BASE)?));
-        let cc = core_channel(channel)?;
+    /// Recent presence notes for `agent` in `channel`, newest first
+    /// (STRM-1090). Bounded by [`RECENT_ACTIVITY_MAX`]; empty when core has
+    /// not reported any activity for that agent in this channel.
+    pub fn agent_activity(&self, channel: Id, agent: Id) -> Vec<Arc<str>> {
+        let Some(attached) = self.core.as_ref() else {
+            return Vec::new();
+        };
+        let Some(member) = core_member(agent) else {
+            return Vec::new();
+        };
+        let Some(cc) = core_channel(channel) else {
+            return Vec::new();
+        };
         attached
-            .agent_statuses
+            .agent_activity
             .get(&(member, cc))
-            .and_then(|s| s.presence.clone())
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Whether `agent` is actively working a turn in any channel of the open
-    /// project (STRM-802). Aggregated across channels so a glance at Agent
-    /// Status answers "is it doing something?" without hovering, expanding, or
-    /// reading logs. Removed agents and statuses from other projects are ignored.
+    /// project (STRM-802). Kept for tests of the status cache: the Agents
+    /// panel now shows state only through the dot and recent activity lines
+    /// (STRM-1090). Removed agents and statuses from other projects are ignored.
+    #[cfg(test)]
     pub fn agent_working(&self, agent: Id) -> bool {
         let Some(attached) = self.core.as_ref() else {
             return false;
@@ -2767,6 +2781,7 @@ impl ChatStore {
             reactions_live: HashSet::new(),
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
+            agent_activity: HashMap::new(),
             member_versions: HashMap::new(),
             confirm,
             pending_approvals: Vec::new(),
@@ -5252,6 +5267,18 @@ impl ChatStore {
             }
             CoreEvent::Agent(status) => {
                 if let Some(attached) = self.core.as_mut() {
+                    // Keep a short trail of presence notes for the Agents
+                    // panel, newest first, ignoring repeats (STRM-1090).
+                    if let Some(presence) = status.presence.as_ref().filter(|p| !p.is_empty()) {
+                        let notes = attached
+                            .agent_activity
+                            .entry((status.agent, status.channel))
+                            .or_default();
+                        if notes.first().map(|n| n.as_ref()) != Some(presence.as_ref()) {
+                            notes.insert(0, presence.clone());
+                            notes.truncate(RECENT_ACTIVITY_MAX);
+                        }
+                    }
                     attached
                         .agent_statuses
                         .insert((status.agent, status.channel), status.clone());
@@ -5791,6 +5818,10 @@ fn core_channel(channel: Id) -> Option<ct::ChannelId> {
     )))
 }
 
+/// How many recent activity notes the Agents panel keeps per agent and
+/// channel (STRM-1090).
+const RECENT_ACTIVITY_MAX: usize = 3;
+
 /// True when an agent's presence means a turn is in flight (`working`, the
 /// activity form `working: <label>`, or the no-activity form `working
 /// (no activity reported)`, STRM-797), as opposed to idle, retrying or red.
@@ -5807,6 +5838,7 @@ fn is_working_presence(presence: &str) -> bool {
 /// signal behind the per-agent working badge (STRM-802). Sleeping, red, retry
 /// and explicit idle presences do not count, so the badge means "a turn is
 /// actually in flight".
+#[cfg(test)]
 fn agent_working_in<'a>(
     statuses: impl IntoIterator<Item = &'a chaos_core::engine::AgentStatus>,
 ) -> bool {
@@ -7432,6 +7464,66 @@ mod apply_core_event_tests {
     }
 
     #[test]
+    fn agent_activity_keeps_recent_notes_newest_first() {
+        let main = ct::ChannelId(1);
+        let app_channel = channel_id(main);
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let mut store = store_with_main(app_channel);
+        attach_core_for_project(&mut store, 1, app_channel, project);
+        let member = ct::MemberId(5);
+        let agent = agent_id(member);
+        let no_agents = HashSet::new();
+        let ctx = ApplyCtx {
+            main,
+            human: ct::MemberId(1),
+            app_channel,
+            agents: &[],
+            agent_ids: &no_agents,
+        };
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+        let mut note = |presence: Option<&str>| {
+            apply(
+                &mut store,
+                &mut sink,
+                CoreEvent::Agent(AgentStatus {
+                    agent: member,
+                    channel: main,
+                    glow: ct::Glow::Active,
+                    presence: presence.map(Arc::from),
+                }),
+                &ctx,
+                &mut state,
+            );
+        };
+        note(Some("working: Reading the CI logs"));
+        note(Some("working: Reading the CI logs"));
+        note(None);
+        note(Some("read, chose not to reply"));
+        note(Some("working: Running tests"));
+        note(Some("out of usage"));
+
+        let notes = store.agent_activity(app_channel, agent);
+        let notes: Vec<&str> = notes.iter().map(|n| n.as_ref()).collect();
+        assert_eq!(
+            notes,
+            [
+                "out of usage",
+                "working: Running tests",
+                "read, chose not to reply"
+            ]
+        );
+        assert!(
+            store
+                .agent_activity(channel_id(ct::ChannelId(2)), agent)
+                .is_empty()
+        );
+
+        store.core.as_mut().unwrap().invalidate_member(member);
+        assert!(store.agent_activity(app_channel, agent).is_empty());
+    }
+
+    #[test]
     fn live_agent_statuses_follow_the_open_project() {
         let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
         let channel = |id: i64, name: &str| ct::Channel {
@@ -7800,6 +7892,7 @@ mod apply_core_event_tests {
             reactions_live: HashSet::new(),
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
+            agent_activity: HashMap::new(),
             member_versions: HashMap::new(),
             confirm: None,
             pending_approvals: Vec::new(),
