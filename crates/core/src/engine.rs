@@ -181,6 +181,14 @@ pub enum CoreEvent {
         message: MessageId,
         member: MemberId,
         claimed: bool,
+        /// The claim episode this event is about, when known (STRM-1021);
+        /// the app binds reviews and its release button to this episode.
+        claim_id: Option<i64>,
+        /// When the claim was placed (zero on close events that do not
+        /// carry the episode).
+        claimed_at: Millis,
+        /// The claimant's resolved model key when known (STRM-1021).
+        model: Option<Arc<str>>,
     },
     /// Claimed work was reviewed (STRM-342). Like a claim it never
     /// wakes or notifies anyone.
@@ -189,6 +197,14 @@ pub enum CoreEvent {
         message: MessageId,
         member: MemberId,
         outcome: ReviewOutcome,
+        /// What checked what (STRM-1021): the reviewer's and claimant's
+        /// resolved model keys, `None` when unknown.
+        reviewer_model: Option<Arc<str>>,
+        author_model: Option<Arc<str>>,
+        note: Option<Arc<str>>,
+        /// The claim episode the review belongs to (STRM-342).
+        claim_id: Option<i64>,
+        created_at: Millis,
     },
     Agent(AgentStatus),
     /// A member's read receipt moved forward.
@@ -2401,7 +2417,13 @@ impl Engine {
                             gate: None,
                         });
                     }
-                    self.push_claim_event(m.channel, message, previous.agent, false);
+                    self.push_claim_event(
+                        m.channel,
+                        message,
+                        previous.agent,
+                        false,
+                        Some(previous),
+                    );
                     self.note_claim_event(
                         now,
                         m.channel,
@@ -2438,12 +2460,7 @@ impl Engine {
             let inserted_id = self.store.insert_claim(&mine)?;
             if inserted_id != 0 {
                 mine.id = inserted_id;
-                self.effects.push(Effect::Event(Box::new(CoreEvent::Claim {
-                    channel: m.channel,
-                    message,
-                    member,
-                    claimed: true,
-                })));
+                self.push_claim_event(m.channel, message, member, true, Some(&mine));
                 self.note_claim_event(
                     now,
                     m.channel,
@@ -2540,7 +2557,7 @@ impl Engine {
                         Some(&snapshot),
                     )?;
                     if changed {
-                        self.push_claim_event(m.channel, message, member, false);
+                        self.push_claim_event(m.channel, message, member, false, Some(open));
                         let label = self.display_name(member);
                         let pr_suffix = open
                             .pr
@@ -2595,7 +2612,7 @@ impl Engine {
                         .store
                         .close_open_claim_by_id(m.channel, open.id, now, "released")?;
                     if changed {
-                        self.push_claim_event(m.channel, message, member, false);
+                        self.push_claim_event(m.channel, message, member, false, Some(open));
                         self.note_claim_event(
                             now,
                             m.channel,
@@ -2635,7 +2652,7 @@ impl Engine {
                         "force_released",
                     )?;
                     if changed {
-                        self.push_claim_event(m.channel, message, member, false);
+                        self.push_claim_event(m.channel, message, member, false, Some(open));
                         self.note_claim_event(
                             now,
                             m.channel,
@@ -2705,7 +2722,13 @@ impl Engine {
         if !closed {
             return;
         }
-        self.push_claim_event(claim.channel, claim.message, claim.agent, false);
+        self.push_claim_event(
+            claim.channel,
+            claim.message,
+            claim.agent,
+            false,
+            Some(claim),
+        );
         let seq = self
             .store
             .message(claim.message)
@@ -3053,12 +3076,16 @@ impl Engine {
         message: MessageId,
         member: MemberId,
         claimed: bool,
+        claim: Option<&Claim>,
     ) {
         self.effects.push(Effect::Event(Box::new(CoreEvent::Claim {
             channel,
             message,
             member,
             claimed,
+            claim_id: claim.map(|c| c.id),
+            claimed_at: claim.map_or(0, |c| c.claimed_at),
+            model: claim.and_then(|c| c.model.clone()),
         })));
     }
 
@@ -3178,6 +3205,11 @@ impl Engine {
             message,
             member: reviewer,
             outcome,
+            reviewer_model: review.reviewer_model.clone(),
+            author_model: review.author_model.clone(),
+            note: review.note.clone(),
+            claim_id: review.claim_id,
+            created_at: review.created_at,
         })));
         let verb = match outcome {
             ReviewOutcome::Approve => "approved",
@@ -3982,7 +4014,7 @@ impl Engine {
                 }
             };
             if freed {
-                self.push_claim_event(req.channel, req.target, req.author, false);
+                self.push_claim_event(req.channel, req.target, req.author, false, None);
             }
             if posted.deduped {
                 return Ok(posted);
@@ -4440,7 +4472,7 @@ impl Engine {
         // The workspace changes are committed: report the releases they
         // actually made before any later cleanup.
         for (channel, message) in released_claims {
-            self.push_claim_event(channel, message, member, false);
+            self.push_claim_event(channel, message, member, false, None);
         }
         let _ = crate::roster::roster_remove(self.conn(), project, member);
         for ch in &channels {

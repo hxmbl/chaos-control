@@ -4,6 +4,7 @@ mod agents;
 mod agents_file;
 mod alert;
 mod chats;
+mod claims;
 mod composer;
 mod conversation;
 mod debug;
