@@ -3,19 +3,18 @@
 //! sidebar mode (see `panels.rs`).
 //!
 //! The Agents panel is the roster of who is in the room and what each one is
-//! up to (STRM-1090): each row is the agent's mark and readable name, with the
-//! status dot as the only state marker and the force-sleep and stop buttons
-//! always visible on that same line. Below the name, the provider and model
-//! sit on a quiet caption line, followed by the agent's recent activity notes,
-//! newest first. The "..." menu keeps the scoped lifecycle actions and
-//! removing a roster member. The header's "+" adds a model, and the roster
-//! scrolls under the header with both edges fading.
+//! up to (STRM-1088/1115): each row is the agent's mark, one single-line name
+//! and one muted line for its current activity. The status dot sits at the
+//! right of the name and the "..." menu below it; force-sleep, stop and the
+//! other scoped lifecycle actions live inside that menu. Provider/model
+//! identity stays on the tooltip. The header's "+" adds a model, and the
+//! roster scrolls under the header with both edges fading.
 //!
 //! The wireframe's catch-up card ("Summarizing what happened while you were
 //! gone…") is not drawn until summaries exist: a card that shimmers forever
 //! for a feature that isn't there reads as fake, and it repainted every frame.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use gpui::{
     AnyElement, Context, Corner, Entity, FocusHandle, Hsla, KeyDownEvent, LinearColorStop,
@@ -30,6 +29,7 @@ use ui::{
 };
 
 use crate::{
+    composer::working_word_line,
     lifecycle_controls::{self, LifecycleCommand},
     lifecycle_runtime::ControlScope,
     model_picker::ModelPicker,
@@ -46,8 +46,8 @@ struct LifecycleMenu {
     position: Point<Pixels>,
 }
 
-/// One row of the Agents panel (STRM-1090): the agent's mark and name, its
-/// provider and model, and its recent activity notes.
+/// One row of the Agents panel (STRM-1115): the agent's mark, one name and
+/// one current activity line. Provider/model stay on the tooltip.
 struct AgentRow {
     id: model::Id,
     name: Arc<str>,
@@ -55,18 +55,23 @@ struct AgentRow {
     model: Option<Arc<str>>,
     brand: model::Brand,
     state: model::AgentState,
-    /// Presence notes for the selected channel, newest first.
-    activity: Vec<SharedString>,
+    /// The single muted second line: latest channel presence, else state.
+    working: SharedString,
+    /// Authoritative turn-in-flight signal for this channel; while true the
+    /// static `working` text is replaced by the cycling working-word
+    /// animation (STRM-1115).
+    working_now: bool,
     /// The tooltip: identity, state, aliases and unread counts.
     label: String,
     removable: bool,
 }
 
 impl AgentRow {
-    /// "OpenAI · gpt-5.1-codex": the provider and model for the quiet identity
-    /// line under the name. A roster that records no model still shows its
-    /// provider, unless the provider only repeats the name (some harnesses
-    /// are the product and the provider in one, like "Devin").
+    /// "OpenAI · gpt-5.1-codex": the provider and model appended to the
+    /// tooltip (the row itself shows one name, STRM-1115). A roster that
+    /// records no model still shows its provider, unless the provider only
+    /// repeats the name (some harnesses are the product and the provider in
+    /// one, like "Devin").
     fn provider_model(&self) -> Option<String> {
         let provider = self.provider.as_deref().filter(|p| !p.is_empty());
         let model = self.model.as_deref().filter(|m| !m.is_empty());
@@ -91,6 +96,30 @@ impl AgentRow {
 /// "hy4-flash").
 fn short_model(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
+}
+
+/// The row's one muted status line (STRM-1115): the newest channel presence
+/// note, then the agent's aggregated presence, then a plain state word. The
+/// panel used to stack the whole recent-notes trail; the redesign keeps only
+/// the current line.
+fn working_line(
+    activity: &[SharedString],
+    presence: Option<&str>,
+    state: model::AgentState,
+) -> SharedString {
+    if let Some(note) = activity.first()
+        && !note.is_empty()
+    {
+        return note.clone();
+    }
+    if let Some(presence) = presence.filter(|p| !p.is_empty()) {
+        return SharedString::from(presence.to_string());
+    }
+    SharedString::from(match state {
+        model::AgentState::Active => "active",
+        model::AgentState::Sleeping => "sleeping",
+        model::AgentState::Unresponsive => "not responding",
+    })
 }
 
 /// The provider behind a mark, for rosters that do not record a harness.
@@ -132,6 +161,10 @@ pub struct RightSidebar {
     lifecycle_menu: Option<LifecycleMenu>,
     /// Focus target for the menu, so Escape can dismiss it.
     lifecycle_focus: FocusHandle,
+    /// Stable origin for the rows' shared working-word animation cycle
+    /// (STRM-1115). Fixed for the view's life so ordinary re-renders do not
+    /// restart the word cycle.
+    working_epoch: Instant,
 }
 
 impl RightSidebar {
@@ -166,6 +199,7 @@ impl RightSidebar {
             older_changes,
             lifecycle_menu: None,
             lifecycle_focus: cx.focus_handle(),
+            working_epoch: Instant::now(),
         }
     }
 
@@ -322,31 +356,25 @@ impl RightSidebar {
                                                 menu.name
                                             ))),
                                     )
-                                    .child(item(
-                                        "lifecycle-stop-global",
-                                        IconName::Square,
-                                        "Stop · agent-wide",
-                                        LifecycleCommand::Stop,
-                                        ControlScope::Global,
-                                    ))
+                                    // One Stop and one Force sleep, both
+                                    // scoped to this chat (STRM-1115): the
+                                    // same agent cannot be in another room
+                                    // right now, so the agent-wide variants
+                                    // were deliberately removed from this
+                                    // menu. Core still supports the Global
+                                    // scope; this is a UI removal, not dead
+                                    // core code.
                                     .child(item(
                                         "lifecycle-stop-chat",
                                         IconName::Square,
-                                        "Stop · in this chat",
+                                        "Stop",
                                         LifecycleCommand::Stop,
                                         ControlScope::Chat,
                                     ))
                                     .child(item(
-                                        "lifecycle-sleep-global",
-                                        IconName::Minus,
-                                        "Force sleep · agent-wide",
-                                        LifecycleCommand::ForceSleep,
-                                        ControlScope::Global,
-                                    ))
-                                    .child(item(
                                         "lifecycle-sleep-chat",
                                         IconName::Minus,
-                                        "Force sleep · in this chat",
+                                        "Force sleep",
                                         LifecycleCommand::ForceSleep,
                                         ControlScope::Chat,
                                     ))
@@ -403,9 +431,23 @@ impl RightSidebar {
 /// The status dot's diameter.
 const DOT: f32 = 8.;
 
-/// Nominal height of an Agents row, used to cap the visible roster. Rows grow
-/// with their activity lines instead of being fixed to this height (STRM-1090).
-const AGENT_ROW: f32 = 44.;
+/// Height of a compact two-line Agents row (STRM-1115): 4+4 vertical padding,
+/// an 18px name line, the 2px inter-line gap and a 22px control/working line.
+const AGENT_ROW: f32 = 50.;
+
+/// Gap between roster rows (`space::X0_5`), which the nominal cap must also
+/// count or the last visible row is cut mid-row.
+const AGENT_ROW_GAP: f32 = 2.;
+
+/// Row pitches the roster shows before scrolling. Six pitches fit six compact
+/// rows exactly; Hx's STRM-1115 requirement was at least five agents visible
+/// at the reviewed window size (the old six-nominal-height cap cut the third
+/// multi-line row).
+const AGENT_VISIBLE_PITCHES: f32 = 6.;
+
+/// Scroll-viewport cap: whole row pitches including the gaps between them.
+const AGENT_LIST_MAX_H: f32 =
+    AGENT_ROW * AGENT_VISIBLE_PITCHES + AGENT_ROW_GAP * (AGENT_VISIBLE_PITCHES - 1.);
 
 /// The roster's top or bottom edge, fading into the section behind it so rows
 /// pass under the header and off the panel instead of clipping (STRM-1088).
@@ -467,7 +509,7 @@ fn clock(secs: u64) -> String {
 }
 
 impl Render for RightSidebar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.theme();
         let ws = self.store.read(cx).workspace();
 
@@ -484,6 +526,12 @@ impl Render for RightSidebar {
         // seen the newest message, a count when it is behind.
         let channel = self.store.read(cx).selected();
         let channel_name = ws.channel(channel).map(|c| c.name.clone());
+        // Authoritative in-flight set for the animated working line (STRM-1115).
+        let working_ids = self.store.read(cx).working_agent_ids(channel);
+        // The shimmer runs carry only the font; size/weight inherit from the
+        // row's CAPTION text style, exactly as in the composer indicator.
+        let word_style = window.text_style();
+        let working_epoch = self.working_epoch;
         let agent_rows: Vec<AgentRow> = ws
             .agents
             .iter()
@@ -496,6 +544,7 @@ impl Render for RightSidebar {
                     .into_iter()
                     .map(SharedString::from)
                     .collect();
+                let working = working_line(&activity, a.presence.as_deref(), a.state);
                 let mut label = a.status_line();
                 let nicks = self.store.read(cx).agent_nicknames(a.id);
                 if !nicks.is_empty() {
@@ -510,7 +559,7 @@ impl Render for RightSidebar {
                         label.push_str(&format!(" · {} unread in {chan}", seen.behind));
                     }
                 }
-                AgentRow {
+                let mut row = AgentRow {
                     id: a.id,
                     name: a.name.clone(),
                     provider: a
@@ -520,10 +569,17 @@ impl Render for RightSidebar {
                     model: a.model.clone(),
                     brand: a.brand,
                     state: a.state,
-                    activity,
+                    working,
+                    working_now: working_ids.contains(&a.id),
                     label,
                     removable: a.removable,
+                };
+                // The row shows one name; keep the full provider/model identity
+                // reachable from the tooltip (STRM-1115).
+                if let Some(identity) = row.provider_model() {
+                    row.label.push_str(&format!(" · {identity}"));
                 }
+                row
             })
             .collect();
         let can_add = self.store.read(cx).has_core();
@@ -992,38 +1048,39 @@ impl Render for RightSidebar {
                             .child(
                                 div()
                                     .id("agent-rows")
+                                    .debug_selector(|| "agent-rows-viewport".to_string())
                                     .flex()
                                     .flex_col()
                                     .gap(space::X0_5)
-                                    .max_h(px(AGENT_ROW * 6.))
+                                    .max_h(px(AGENT_LIST_MAX_H))
                                     .overflow_y_scroll()
                                     .children(agent_rows.into_iter().map(|row| {
                                         let dot = t.agent_state(row.state);
                                         let id = row.id;
                                         let name = row.name.clone();
                                         let removable = row.removable;
-                                        let provider_model = row.provider_model();
-                                        let sleep_tip = format!("Force sleep {name}");
-                                        let stop_tip = format!("Stop {name}");
                                         let menu_tip = format!("Actions for {name}");
+                                        // One compact two-line roster row
+                                        // (STRM-1115): the mark and a single
+                                        // name over one muted working line. The
+                                        // state dot rides the name line and the
+                                        // "..." menu the working line, the right
+                                        // rail from the STRM-1088 Figma spec.
                                         div()
                                             .id(("agent", id.0 as usize))
                                             .flex()
                                             .flex_col()
                                             .flex_none()
-                                            .gap(space::X1)
+                                            .gap(space::X0_5)
                                             .w_full()
                                             .pl(space::X2)
                                             .pr(space::X1)
-                                            .py(space::X1_5)
+                                            .py(space::X1)
                                             .rounded(radius::MD)
                                             .hover(|s| s.bg(t.hover))
                                             .tooltip(Tooltip::text(row.label.clone()))
-                                            // The name line: mark, state dot (the
-                                            // only state marker), the readable
-                                            // name, and the always-visible
-                                            // force-sleep and stop buttons
-                                            // (STRM-1090).
+                                            // Line 1: mark, the one name and the
+                                            // state dot at the right.
                                             .child(
                                                 div()
                                                     .flex()
@@ -1036,81 +1093,82 @@ impl Render for RightSidebar {
                                                     ))
                                                     .child(
                                                         div()
-                                                            .flex_none()
-                                                            .size(px(DOT))
-                                                            .rounded_full()
-                                                            .bg(dot)
-                                                            .shadow(t.glow_shadow(dot)),
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .ellipsis()
+                                                            .type_style(text::SMALL)
+                                                            .font_weight(text::MEDIUM)
+                                                            .child(truncated(
+                                                                SharedString::from(
+                                                                    row.name.to_string(),
+                                                                ),
+                                                            )),
                                                     )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .w(size::CHIP)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                div()
+                                                                    .size(px(DOT))
+                                                                    .rounded_full()
+                                                                    .bg(dot)
+                                                                    .shadow(t.glow_shadow(dot)),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Line 2 indents under the name: one
+                                            // muted status line and the menu.
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(space::X2)
+                                                    .pl(icons::MD + space::X2)
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .whitespace_normal()
-                                                            .type_style(text::SMALL)
-                                                            .font_weight(text::MEDIUM)
-                                                            .child(SharedString::from(
-                                                                row.name.to_string(),
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(("agent-sleep", id.0 as usize))
-                                                            .flex()
-                                                            .flex_none()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .size(size::CHIP)
-                                                            .rounded(radius::SM)
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(t.selected))
-                                                            .tooltip(Tooltip::text(sleep_tip))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.run_command_for(
-                                                                        id,
-                                                                        LifecycleCommand::ForceSleep,
-                                                                        ControlScope::Global,
-                                                                        cx,
-                                                                    );
+                                                            .ellipsis()
+                                                            .type_style(text::CAPTION)
+                                                            .text_color(t.muted)
+                                                            // While a turn is
+                                                            // actually in flight
+                                                            // the line uses the
+                                                            // composer's cycling
+                                                            // working words
+                                                            // (STRM-1115); otherwise
+                                                            // the latest activity
+                                                            // or state line.
+                                                            .when(
+                                                                row.working_now,
+                                                                |line| {
+                                                                    line.child(working_word_line(
+                                                                        (
+                                                                            "agent-working-word",
+                                                                            id.0 as usize,
+                                                                        ),
+                                                                        working_epoch,
+                                                                        word_style.clone(),
+                                                                        t.muted,
+                                                                        t.ink,
+                                                                    ))
                                                                 },
-                                                            ))
-                                                            .child(icon(
-                                                                IconName::Moon,
-                                                                icons::SM,
-                                                                t.ink_soft,
-                                                            )),
+                                                            )
+                                                            .when(!row.working_now, |line| {
+                                                                line.child(truncated(
+                                                                    row.working.clone(),
+                                                                ))
+                                                            }),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .id(("agent-stop", id.0 as usize))
-                                                            .flex()
-                                                            .flex_none()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .size(size::CHIP)
-                                                            .rounded(radius::SM)
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(t.selected))
-                                                            .tooltip(Tooltip::text(stop_tip))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.run_command_for(
-                                                                        id,
-                                                                        LifecycleCommand::Stop,
-                                                                        ControlScope::Global,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(icon(
-                                                                IconName::Square,
-                                                                icons::SM,
-                                                                t.ink_soft,
-                                                            )),
-                                                    )
-                                                    // The "..." menu keeps the scoped
-                                                    // lifecycle actions and removal.
+                                                    // The "..." menu keeps the
+                                                    // scoped lifecycle actions
+                                                    // and removal; the inline
+                                                    // sleep/stop buttons moved
+                                                    // in here (STRM-1115).
                                                     .child(
                                                         div()
                                                             .id(("agent-menu", id.0 as usize))
@@ -1151,29 +1209,6 @@ impl Render for RightSidebar {
                                                             )),
                                                     ),
                                             )
-                                            .when_some(provider_model, |row, line| {
-                                                row.child(
-                                                    div()
-                                                        .pl(icons::MD + space::X2)
-                                                        .min_w_0()
-                                                        .whitespace_normal()
-                                                        .type_style(text::CAPTION)
-                                                        .text_color(t.muted)
-                                                        .child(SharedString::from(line)),
-                                                )
-                                            })
-                                            // What the agent is doing, newest
-                                            // first; no counts or badges stand
-                                            // in for it (STRM-1090).
-                                            .children(row.activity.into_iter().map(|line| {
-                                                div()
-                                                    .pl(icons::MD + space::X2)
-                                                    .min_w_0()
-                                                    .whitespace_normal()
-                                                    .type_style(text::CAPTION)
-                                                    .text_color(t.ink_soft)
-                                                    .child(line)
-                                            }))
                                     })),
                             )
                             .child(edge_fade(t.sunken, true))
@@ -1181,5 +1216,122 @@ impl Render for RightSidebar {
                     ),
             )
             .children(lifecycle_menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_line_prefers_latest_activity_then_presence_then_state_word() {
+        let activity = vec![
+            SharedString::from("working: running a command"),
+            SharedString::from("working: thinking"),
+        ];
+        assert_eq!(
+            working_line(
+                &activity,
+                Some("working: older presence"),
+                model::AgentState::Active
+            )
+            .as_str(),
+            "working: running a command"
+        );
+
+        let no_activity: &[SharedString] = &[];
+        assert_eq!(
+            working_line(
+                no_activity,
+                Some("working: thinking"),
+                model::AgentState::Active
+            )
+            .as_str(),
+            "working: thinking"
+        );
+        assert_eq!(
+            working_line(no_activity, None, model::AgentState::Active).as_str(),
+            "active"
+        );
+        assert_eq!(
+            working_line(no_activity, None, model::AgentState::Sleeping).as_str(),
+            "sleeping"
+        );
+        assert_eq!(
+            working_line(no_activity, None, model::AgentState::Unresponsive).as_str(),
+            "not responding"
+        );
+    }
+
+    #[test]
+    fn roster_cap_fits_at_least_five_full_rows() {
+        // Five compact rows plus the four gaps between them must fit inside
+        // the scroll cap without cutting the fifth row mid-line (STRM-1115).
+        let five_pitches = AGENT_ROW * 5. + AGENT_ROW_GAP * 4.;
+        assert!(
+            AGENT_LIST_MAX_H >= five_pitches,
+            "cap {}px is below five full rows at {}px",
+            AGENT_LIST_MAX_H,
+            five_pitches
+        );
+        // The cap counts inter-row gaps, unlike the old nominal AGENT_ROW * 6.
+        assert_eq!(
+            AGENT_LIST_MAX_H,
+            AGENT_ROW * AGENT_VISIBLE_PITCHES + AGENT_ROW_GAP * (AGENT_VISIBLE_PITCHES - 1.)
+        );
+    }
+
+    /// Minimal host for the row's animated working line.
+    struct WorkingLineHarness;
+
+    impl Render for WorkingLineHarness {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let style = window.text_style();
+            let theme = ui::Theme::light();
+            div()
+                .w(px(220.))
+                .debug_selector(|| "agent-working-line".to_string())
+                .type_style(text::CAPTION)
+                .child(working_word_line(
+                    "agent-working-word-test",
+                    Instant::now(),
+                    style,
+                    theme.muted,
+                    theme.ink,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    async fn animated_working_line_lays_out_as_one_caption_line(cx: &mut gpui::TestAppContext) {
+        cx.update(ui::init);
+        let (_view, cx) = cx.add_window_view(|_, _| WorkingLineHarness);
+        let bounds = cx
+            .debug_bounds("agent-working-line")
+            .expect("working line debug bounds missing");
+        assert_eq!(bounds.size.width, px(220.));
+        assert_eq!(bounds.size.height, text::CAPTION.line);
+    }
+
+    #[gpui::test]
+    async fn roster_viewport_is_capped_with_eight_sample_agents(cx: &mut gpui::TestAppContext) {
+        // The sample workspace carries eight agents: the real sidebar must
+        // render every row without panicking, and the scroll viewport must be
+        // clamped to the STRM-1115 pitch cap rather than growing to all eight.
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        let store = cx.update(|cx| cx.new(|_| crate::store::ChatStore::new(model::sample())));
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            let pane = cx.new(|cx| crate::pane_host::PaneHost::new(store.clone(), cx));
+            let picker =
+                cx.new(|cx| crate::model_picker::ModelPicker::new(store.clone(), window, cx));
+            RightSidebar::new(store.clone(), picker, pane, cx)
+        });
+        let bounds = cx
+            .debug_bounds("agent-rows-viewport")
+            .expect("agent roster viewport bounds missing");
+        assert_eq!(bounds.size.height, px(AGENT_LIST_MAX_H));
     }
 }
