@@ -1204,6 +1204,23 @@ impl Store {
         })
     }
 
+    /// Removes session-scoped approval rules for an agent in a channel (STRM-1103).
+    /// Used when a refusal ends the agent's standing on the work: session grants
+    /// must not carry over to its next gated act on that work.
+    pub fn delete_agent_session_approval_rules(
+        &mut self,
+        agent: MemberId,
+        channel: ChannelId,
+    ) -> rusqlite::Result<usize> {
+        self.tx(|conn| {
+            conn.execute(
+                "DELETE FROM approval_rules
+                 WHERE scope = 'session' AND agent = ?1 AND channel = ?2",
+                params![agent.0, channel.0],
+            )
+        })
+    }
+
     pub fn record_approval_rule_hit(&mut self, hit: &RuleHit) -> rusqlite::Result<()> {
         self.tx(|conn| {
             conn.execute(

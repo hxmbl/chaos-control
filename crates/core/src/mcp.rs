@@ -1426,7 +1426,7 @@ pub fn call_tool_with_claim_verdict(
             } else {
                 StanceKind::Dissent
             };
-            let posted = engine.take_stance(
+            let (posted, _freed_claim) = engine.take_stance(
                 now,
                 StanceRequest {
                     author: scope.agent,

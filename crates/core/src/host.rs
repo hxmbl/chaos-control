@@ -4625,7 +4625,7 @@ impl Core {
                     client_request_id: None,
                 },
             )
-            .map(|p| p.message)
+            .map(|(p, _)| p.message)
         })
         .await
         .map_err(PostError::Store)?

@@ -3908,6 +3908,50 @@ impl Engine {
         self.refresh.insert((member, channel), refresh);
     }
 
+    /// STRM-1103: after a refusal, offer the refused work back to the room.
+    /// The notice names the message, who declined and why, and which agents
+    /// are eligible (never the refuser). If nobody is eligible, the room is told
+    /// instead of going quiet.
+    fn offer_refused_work(
+        &mut self,
+        now: Millis,
+        channel: ChannelId,
+        target: MessageId,
+        refuser: MemberId,
+        reason: &str,
+    ) {
+        let seq = self
+            .store
+            .message(target)
+            .ok()
+            .flatten()
+            .map(|m| m.seq)
+            .unwrap_or(0);
+        let refuser_name = self.display_name(refuser);
+        let mut eligible: Vec<String> = Vec::new();
+        if let Ok(members) = self.store.members_of(channel) {
+            for member in members {
+                if member.id == refuser {
+                    continue;
+                }
+                if matches!(member.kind, crate::types::MemberKind::Agent) {
+                    eligible.push(format!("@{}", member.handle));
+                }
+            }
+        }
+        let body = if eligible.is_empty() {
+            format!(
+                "Work on #{seq} is available (declined by {refuser_name}: {reason}). No eligible agent is available to take it."
+            )
+        } else {
+            format!(
+                "Work on #{seq} is available (declined by {refuser_name}: {reason}). Eligible: {}.",
+                eligible.join(", ")
+            )
+        };
+        self.note_claim_event(now, channel, body);
+    }
+
     /// A member refuses or dissents from `target`: posts `reason` as a reply
     /// to it (origin `refusal` / `dissent`) and records the stance with who,
     /// what, the model and the runtime. Goes through [`Engine::post`], so
@@ -3918,7 +3962,7 @@ impl Engine {
         &mut self,
         now: Millis,
         req: StanceRequest<'_>,
-    ) -> Result<Posted, PostError> {
+    ) -> Result<(Posted, bool), PostError> {
         let reason = req.reason.trim();
         if reason.is_empty() {
             return Err(PostError::Empty);
@@ -3961,6 +4005,7 @@ impl Engine {
             claim_id: None,
             created_at: now,
         };
+        let mut freed_claim = false;
         if req.kind == StanceKind::Refusal {
             // Declining work you claimed frees that exact claim episode
             // (STRM-340): stance insertion and claim release run in one
@@ -4013,12 +4058,18 @@ impl Engine {
                     }
                 }
             };
+            freed_claim = freed;
             if freed {
                 self.push_claim_event(req.channel, req.target, req.author, false, None);
             }
             if posted.deduped {
-                return Ok(posted);
+                return Ok((posted, freed_claim));
             }
+            // STRM-1103: session-scoped approval grants for this agent in this
+            // channel stop applying after a refusal.
+            let _ = self
+                .store
+                .delete_agent_session_approval_rules(req.author, req.channel);
             let target_seq = self.store.message(req.target)?.map(|m| m.seq);
             // Agents only (humans have no runtime state or presence).
             if let Some(rt) = self.rt.get_mut(&(req.author, req.channel)) {
@@ -4033,7 +4084,12 @@ impl Engine {
                 .insert_stance(&stance)
                 .map_err(|e| PostError::Store(e.to_string()))?;
         }
-        Ok(posted)
+        if req.kind == StanceKind::Refusal {
+            // STRM-1103: the refused work is offered back to the room (even when
+            // no claim was held). Deduped retries already returned above.
+            self.offer_refused_work(now, req.channel, req.target, req.author, reason);
+        }
+        Ok((posted, freed_claim))
     }
 
     pub fn set_agent_status(&mut self, agent: MemberId, channel: ChannelId, text: Option<&str>) {
