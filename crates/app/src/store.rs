@@ -1919,6 +1919,27 @@ impl ChatStore {
         out
     }
 
+    /// Ids of the agents actively working a turn in `channel` right now
+    /// (STRM-1115): the per-row form of [`Self::working_agents`]. The Agents
+    /// panel animates exactly these rows' working line, using the same
+    /// authoritative status source (Active glow plus a recognized working
+    /// presence) as the composer's indicator.
+    pub fn working_agent_ids(&self, channel: Id) -> HashSet<Id> {
+        let Some(attached) = self.core.as_ref().filter(|a| a.channel == channel) else {
+            return HashSet::new();
+        };
+        let Some(main) = attached.link.main() else {
+            return HashSet::new();
+        };
+        attached
+            .agent_statuses
+            .values()
+            .filter(|s| s.channel == main && s.glow == ct::Glow::Active)
+            .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
+            .map(|s| agent_id(s.agent))
+            .collect()
+    }
+
     /// The reaction chips under the message at `index` of `channel`, in order
     /// of each emoji's first use. Only core messages have reactions.
     pub fn reactions(&self, channel: Id, index: usize) -> Vec<ReactionChip> {

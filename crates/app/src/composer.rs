@@ -10,9 +10,9 @@ use std::{
 
 use chaos_core::emoji::{self, EmojiMatch};
 use gpui::{
-    Animation, AnimationExt, Context, Entity, Focusable, Hsla, KeyBinding, KeyDownEvent, Pixels,
-    SharedString, StyledText, Subscription, Task, TextRun, TextStyle, Window, actions, div, linear,
-    prelude::*, px,
+    Animation, AnimationExt, Context, ElementId, Entity, Focusable, Hsla, KeyBinding, KeyDownEvent,
+    Pixels, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, Window, actions, div,
+    linear, prelude::*, px,
 };
 use model::{Id, ReplyRef, pane::author_name};
 use ui::{
@@ -451,6 +451,84 @@ fn working_indicator_element(
         .child(slot)
         .child(div().whitespace_normal().child(suffix_el))
         .into_any_element()
+}
+
+/// The Agents panel's one-line working indicator (STRM-1115): the composer's
+/// cycling verb with the same crossfade and shimmer, without the "Name is"
+/// prefix (the row's first line already carries the name). It fills the row's
+/// muted-text box and clips rather than wraps, so the row stays two lines.
+///
+/// `epoch` is a stable per-view cycle origin: the word index and crossfade
+/// phase derive from elapsed time inside the animation frames, so every
+/// working row cycles in step without a per-row timer. `id` distinguishes the
+/// animation state of one row from another.
+pub(crate) fn working_word_line(
+    id: impl Into<ElementId>,
+    epoch: Instant,
+    base_style: TextStyle,
+    base: Hsla,
+    bright: Hsla,
+) -> impl IntoElement {
+    div().w_full().with_animation(
+        id,
+        Animation::new(Duration::from_millis(1800))
+            .repeat()
+            .with_easing(linear),
+        move |el, shimmer| {
+            let elapsed = epoch.elapsed().as_secs_f32();
+            let interval = WORKING_WORD_INTERVAL.as_secs_f32();
+            let cycles = (elapsed / interval).floor();
+            let index = cycles as usize;
+            let phase = ((elapsed - cycles * interval) / interval).clamp(0.0, 1.0);
+            let current_word = WORKING_WORDS[index % WORKING_WORDS.len()];
+            let next_word = WORKING_WORDS[(index + 1) % WORKING_WORDS.len()];
+            let (current_alpha, next_alpha) = working_indicator_crossfade(phase);
+
+            let current = working_shimmer_text(
+                current_word,
+                shimmer,
+                &base_style,
+                base,
+                bright,
+                0,
+                current_word.chars().count(),
+            );
+            let next = working_shimmer_text(
+                next_word,
+                shimmer,
+                &base_style,
+                base,
+                bright,
+                0,
+                next_word.chars().count(),
+            );
+
+            el.child(
+                div()
+                    .relative()
+                    .h(text::CAPTION.line)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .opacity(current_alpha)
+                            .child(current),
+                    )
+                    .when(next_alpha > 0.001, |line| {
+                        line.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .opacity(next_alpha)
+                                .child(next),
+                        )
+                    }),
+            )
+        },
+    )
 }
 
 fn echo_matches_in(
