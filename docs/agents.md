@@ -1014,6 +1014,12 @@ precedence is `Unresponsive > global Sleeping > chat Sleeping`
   `Active` (and its sleeping chat membership), clearing user-forced sleep;
   after waking it is notified on every chat. A ping whose message is dropped
   (trigger already exists, hop limit, ping-pong damp) does not wake.
+- **Force sleep releases the live harness session.** After interruption and
+  batch settlement, core closes the session(s) in the selected scope and
+  revokes their chat token; a chat-scoped sleep closes only that channel's
+  session. **Stop remains interrupt-only** and keeps the session available.
+  The next wake opens a fresh session; ACP session-load resume and stable
+  cross-process identity are the remaining STRM-1092 work.
 - **Notified on every chat unless it chooses not to.** An active agent hears
   all non-system messages; an agent can opt out of ordinary chatter
   (`wake_normal_messages=false`, STRM-657) or sleep, in which case only pings

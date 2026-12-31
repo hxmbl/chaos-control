@@ -29,12 +29,27 @@ fn cancels(h: &Harness, handle: &str) -> usize {
     h.fake(handle).observed.lock().unwrap().cancels
 }
 
+fn closed_sessions(h: &Harness, handle: &str) -> usize {
+    h.fake(handle).observed.lock().unwrap().closed.len()
+}
+
 async fn wait_cancels(h: &Harness, handle: &str, n: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while cancels(h, handle) < n {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for {n} session/cancel at {handle}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_closed(h: &Harness, handle: &str, n: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while closed_sessions(h, handle) < n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {n} session/close at {handle}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -57,6 +72,11 @@ async fn stop_confirms_interruption_without_changing_lifecycle() {
     assert_eq!(outcome.interruptions[0].0, h.main);
     assert_eq!(outcome.interruptions[0].1, InterruptOutcome::Confirmed);
     wait_cancels(&h, "bot", 1).await;
+    assert_eq!(
+        closed_sessions(&h, "bot"),
+        0,
+        "Stop interrupts the turn but keeps the session open"
+    );
     assert_eq!(
         h.core.agent_lifecycle(bot.id).await.unwrap(),
         LifecycleState::Active,
@@ -137,6 +157,12 @@ async fn force_sleep_at_chat_scope_only_sleeps_that_chat() {
     );
     wait_cancels(&h, "bot", 1).await;
     assert_eq!(cancels(&h, "bot"), 1, "the other chat was not interrupted");
+    wait_closed(&h, "bot", 1).await;
+    assert_eq!(
+        closed_sessions(&h, "bot"),
+        1,
+        "only the sleeping chat closes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -175,6 +201,8 @@ async fn force_sleep_globally_interrupts_every_chat() {
     );
     assert!(h.core.agent_forced_sleep(bot.id).await.unwrap());
     wait_cancels(&h, "bot", 2).await;
+    wait_closed(&h, "bot", 2).await;
+    assert_eq!(closed_sessions(&h, "bot"), 2, "sleep closes both sessions");
 }
 
 /// An adapter whose sessions do not advertise `INTERRUPT`. We wrap the real
@@ -220,6 +248,30 @@ impl AgentSession for NoInterruptSession {
     fn close(&self) -> BoxFuture<'_, ()> {
         self.inner.close()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_sleep_closes_a_v2_session_with_session_close() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({
+                "protocol": 2,
+                "turns": [{"steps": [{"gate": "never"}]}]
+            })),
+        )
+        .await;
+    h.say("@bot work on it").await;
+    h.wait_prompts("bot", 1).await;
+
+    h.core
+        .force_sleep(bot.id, LifecycleScope::Global)
+        .await
+        .unwrap();
+    wait_cancels(&h, "bot", 1).await;
+    wait_closed(&h, "bot", 1).await;
+    assert_eq!(closed_sessions(&h, "bot"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

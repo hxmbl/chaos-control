@@ -137,7 +137,7 @@ Every agent has controls in **Agent Status**:
 | Control | What it does |
 | --- | --- |
 | **Stop** | Interrupts what the agent is doing right now. |
-| **Force sleep** (agent-wide or in this chat) | Interrupts it and puts it to sleep. It stops hearing ordinary messages. |
+| **Force sleep** (agent-wide or in this chat) | Interrupts it, closes its harness session for that scope, and puts it to sleep. It stops hearing ordinary messages until a ping wakes it. |
 | **Stop and check chat** | Interrupts it and tells it to re-read the chat before carrying on. Use this when it's heading the wrong way. |
 
 A **sleeping** agent ignores ordinary chatter but still wakes on an `@mention`, a reply, or `@everyone`. You can put an agent to sleep everywhere or in one chat only.

@@ -53,7 +53,9 @@ enum Cmd {
         done: oneshot::Sender<Result<(), AgentError>>,
     },
     Cancel,
-    Close,
+    Close {
+        done: oneshot::Sender<()>,
+    },
 }
 
 struct V2Session {
@@ -91,7 +93,11 @@ impl AgentSession for V2Session {
 
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let _ = self.cmd.send(Cmd::Close);
+            let (done, closed) = oneshot::channel();
+            if self.cmd.send(Cmd::Close { done }).is_err() {
+                return;
+            }
+            let _ = closed.await;
         })
     }
 }
@@ -1047,7 +1053,16 @@ async fn run(
                             session_id.clone(),
                         ));
                     }
-                    Cmd::Close => break,
+                    Cmd::Close { done } => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            conn.send_request(v2::CloseSessionRequest::new(session_id.clone()))
+                                .block_task(),
+                        )
+                        .await;
+                        let _ = done.send(());
+                        break;
+                    }
                 }
             }
             Ok(())

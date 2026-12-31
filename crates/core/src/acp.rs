@@ -786,7 +786,9 @@ enum Cmd {
         done: oneshot::Sender<Result<(), AgentError>>,
     },
     Cancel,
-    Close,
+    Close {
+        done: oneshot::Sender<()>,
+    },
 }
 
 struct AcpSession {
@@ -824,7 +826,13 @@ impl AgentSession for AcpSession {
 
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let _ = self.cmd.send(Cmd::Close);
+            let (done, closed) = oneshot::channel();
+            if self.cmd.send(Cmd::Close { done }).is_err() {
+                return;
+            }
+            // The connection task bounds the session/close request itself. If
+            // it has already exited, the receiver closes and this returns.
+            let _ = closed.await;
         })
     }
 }
@@ -1872,7 +1880,19 @@ async fn run_v1(
                         let _ =
                             conn.send_notification(v1::CancelNotification::new(session_id.clone()));
                     }
-                    Cmd::Close => break,
+                    Cmd::Close { done } => {
+                        // Give a stuck agent a bounded chance to acknowledge
+                        // the close; dropping the connection is the real
+                        // process/transport cleanup.
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            conn.send_request(v1::CloseSessionRequest::new(session_id.clone()))
+                                .block_task(),
+                        )
+                        .await;
+                        let _ = done.send(());
+                        break;
+                    }
                 }
             }
             Ok(())

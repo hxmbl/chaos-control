@@ -328,6 +328,13 @@ enum Cmd {
         fallback_close: bool,
         reply: oneshot::Sender<Vec<(ChannelId, InterruptOutcome)>>,
     },
+    /// Closes idle sessions after a user forced the agent to sleep. Any
+    /// opening session is invalidated; its eventual result closes as stale.
+    RetireSessions {
+        agent: MemberId,
+        channels: Vec<ChannelId>,
+        reply: oneshot::Sender<()>,
+    },
     /// Startup recovery has registered every agent it is going to register.
     /// Dispatches held while the roster was being built are released now, and
     /// later dispatches for an unknown agent fail as before.
@@ -4907,6 +4914,27 @@ impl Core {
         wait.await.map_err(|_| "runtime stopped".to_string())
     }
 
+    /// Closes sessions after forced sleep. The lifecycle change is persisted
+    /// first, so any held dispatch is parked instead of reopening a session.
+    async fn retire_sessions(
+        &self,
+        agent: MemberId,
+        channels: Vec<ChannelId>,
+    ) -> Result<(), String> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Cmd::RetireSessions {
+                agent,
+                channels,
+                reply,
+            })
+            .map_err(|_| "runtime stopped".to_string())?;
+        wait.await.map_err(|_| "runtime stopped".to_string())
+    }
+
     /// High-priority instruction straight to a live session. It creates no
     /// message, batch or obligation, and its acceptance is not proof of
     /// compliance.
@@ -5063,6 +5091,7 @@ impl Core {
         scope: LifecycleScope,
     ) -> Result<ControlOutcome, String> {
         let channels = self.channels_for_scope(member, &scope).await?;
+        let retire_channels = channels.clone();
         let batches = self.in_flight_batches(member, &channels).await?;
         let interruptions = self.interrupt_scoped(member, channels, true).await?;
         let sleep = match scope {
@@ -5084,6 +5113,7 @@ impl Core {
         // result may have dispatched queued work in the meantime.
         self.settle_confirmed(member, &interruptions, batches)
             .await?;
+        self.retire_sessions(member, retire_channels).await?;
         Ok(ControlOutcome {
             interruptions,
             sleep: Some(sleep),
@@ -6243,6 +6273,36 @@ impl Actor {
                     }
                     let _ = reply.send(outcomes.into_iter().flatten().collect());
                 });
+            }
+            Cmd::RetireSessions {
+                agent,
+                channels,
+                reply,
+            } => {
+                for channel in channels {
+                    let key = (agent, channel);
+                    let opening = self
+                        .slots
+                        .get(&key)
+                        .is_some_and(|slot| matches!(slot.state, SlotState::Opening { .. }));
+                    if opening {
+                        let queued = match self.slots.get_mut(&key).map(|slot| &mut slot.state) {
+                            Some(SlotState::Opening { queued }) => queued.take(),
+                            _ => None,
+                        };
+                        if let Some(slot) = self.slots.remove(&key) {
+                            self.revoke_session_token(agent, channel, &slot);
+                        }
+                        self.engine.session_closed(agent, channel);
+                        if let Some(dispatch) = queued {
+                            self.release_held(dispatch);
+                        }
+                    } else if let Some(slot) = self.slots.get_mut(&key) {
+                        slot.retire = true;
+                        self.close_retired_session_if_idle(agent, channel);
+                    }
+                }
+                let _ = reply.send(());
             }
             Cmd::DeliverInstruction {
                 agent,
