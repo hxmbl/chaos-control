@@ -1426,7 +1426,7 @@ pub fn call_tool_with_claim_verdict(
             } else {
                 StanceKind::Dissent
             };
-            let posted = engine.take_stance(
+            let (posted, freed_claim) = engine.take_stance(
                 now,
                 StanceRequest {
                     author: scope.agent,
@@ -1443,6 +1443,7 @@ pub fn call_tool_with_claim_verdict(
                 "seq": posted.message.seq,
                 "deduped": posted.deduped,
                 "recorded": kind.as_str(),
+                "freed_claim": freed_claim,
             });
             if !posted.notes.is_empty() {
                 out["notes"] = json!(posted.notes);
