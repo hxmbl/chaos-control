@@ -1156,6 +1156,57 @@ async fn execute_chat_tool(
         };
         return run_claim_tool(tx, rt, operations, scope, message, release, done, normal).await;
     }
+    if name == "chat_refuse" {
+        let message = args
+            .get("message_id")
+            .and_then(Value::as_u64)
+            .map(|id| MessageId(id as i64));
+        let (reply, wait) = oneshot::channel();
+        tx.send(Cmd::McpTool {
+            scope,
+            name,
+            args,
+            claim_merged: None,
+            reply,
+        })
+        .map_err(|_| GONE.to_string())?;
+        let mut result = wait.await.map_err(|_| GONE.to_string())??;
+        let freed = result
+            .get("freed_claim")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let deduped = result
+            .get("deduped")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if freed
+            && !deduped
+            && let Some(message) = message
+            && let Ok(Some(prep)) = claim_prep(tx, scope.agent, message).await
+            && prep.is_agent
+        {
+            let work_scope = if prep.channel == scope.channel {
+                scope
+            } else {
+                Scope {
+                    agent: scope.agent,
+                    channel: prep.channel,
+                    epoch: 0,
+                }
+            };
+            let (removed, note) =
+                remove_claim_worktree(tx, rt, operations, work_scope, prep.channel)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("worktree_removed".into(), Value::Bool(removed));
+                if let Some(note) = note {
+                    obj.insert("worktree_note".into(), Value::String(note));
+                }
+            }
+        }
+        return Ok(result);
+    }
     let (reply, wait) = oneshot::channel();
     tx.send(Cmd::McpTool {
         scope,
