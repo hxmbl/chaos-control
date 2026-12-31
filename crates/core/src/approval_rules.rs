@@ -179,12 +179,12 @@ impl ApprovalRule {
                 return false;
             };
             if let Some(exact) = &self.command_exact
-                && !command_matches_exact(exact, &command)
+                && !command_matches_exact_for_action(self.action, exact, &command)
             {
                 return false;
             }
             if let Some(pattern) = &self.command_pattern
-                && !command_matches_pattern(pattern, &command)
+                && !command_matches_pattern_for_action(self.action, pattern, &command)
             {
                 return false;
             }
@@ -595,6 +595,58 @@ pub fn command_matches_pattern(pattern: &str, command: &str) -> bool {
     segments
         .iter()
         .all(|segment| command_segment_matches(pattern, segment))
+}
+
+/// Exact-match dispatch by action (STRM-1038): allow rules require the whole
+/// command to be the granted command; deny/ask rules match when *any* segment
+/// is the denied command (redirects stripped), so chaining, prefixing or
+/// redirecting a command cannot shed a restriction.
+pub fn command_matches_exact_for_action(action: RuleAction, exact: &str, command: &str) -> bool {
+    if action == RuleAction::Allow {
+        return command_matches_exact(exact, command);
+    }
+    let Some(segments) = command_segments(command) else {
+        return false;
+    };
+    segments.iter().any(|segment| {
+        let base = parse_redirects(segment)
+            .map(|(base, _)| base)
+            .unwrap_or_else(|| segment.clone());
+        base.trim() == exact.trim()
+    })
+}
+
+/// Pattern-match dispatch by action (STRM-1038): allow rules keep the
+/// every-segment semantics above; deny/ask rules match when any single
+/// segment matches, evaluated independently and ignoring redirects, so
+/// `deny rm -rf *` still denies `rm -rf ~/Documents && true`,
+/// `true && rm -rf ~/Documents` and `rm -rf ~/Documents > /dev/null 2>&1`.
+/// Deny (and ask) must be broader than allow, never narrower.
+pub fn command_matches_pattern_for_action(
+    action: RuleAction,
+    pattern: &str,
+    command: &str,
+) -> bool {
+    if action == RuleAction::Allow {
+        return command_matches_pattern(pattern, command);
+    }
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    let Some(segments) = command_segments(command) else {
+        return false;
+    };
+    let Some((pat_base, _)) = parse_redirects(pattern) else {
+        return false;
+    };
+    let pat_base = pat_base.trim();
+    segments.iter().any(|segment| {
+        let Some((seg_base, _)) = parse_redirects(segment) else {
+            return false;
+        };
+        glob_match(pat_base, seg_base.trim())
+    })
 }
 
 /// Splits a shell command into segments at `&&`, `||`, `;`, `|`, `&`,
@@ -1345,6 +1397,64 @@ mod tests {
             evaluate(&[allow], &command),
             RuleDecision::Allow(r) if r.id == "allow"
         ));
+    }
+
+    #[test]
+    fn deny_and_ask_match_any_segment_independently_strm_1038() {
+        // STRM-1038: `deny rm -rf *` must deny however the command is
+        // embellished; the segment rule that stops a chained command riding
+        // an *allow* rule must not shed a *deny* rule.
+        let mut deny = spec(RuleAction::Deny, RuleScope::Global, "rm -rf *").into_rule(1);
+        deny.id = "deny-rm".into();
+        for command in [
+            "rm -rf ~/Documents",
+            "rm -rf ~/Documents && true",
+            "rm -rf ~/Documents; echo ok",
+            "rm -rf ~/Documents > /dev/null 2>&1",
+            "true && rm -rf ~/Documents",
+        ] {
+            let request = request(
+                "acp_permission",
+                Some(command),
+                Some(PathApprovalReason::UnclassifiedOperation),
+            );
+            assert!(
+                matches!(evaluate(&[deny.clone()], &request), RuleDecision::Deny(r) if r.id == "deny-rm"),
+                "deny rule must match {command:?}"
+            );
+        }
+        // Ask rules broaden the same way: a chained ask-patterned segment
+        // still asks explicitly instead of falling through to a broader allow.
+        let mut ask = spec(RuleAction::Ask, RuleScope::Global, "git push *").into_rule(1);
+        ask.id = "ask-push".into();
+        let chained = request(
+            "acp_permission",
+            Some("true && git push origin main"),
+            Some(PathApprovalReason::UnclassifiedOperation),
+        );
+        assert!(matches!(
+            evaluate(&[ask], &chained),
+            RuleDecision::Ask { rule: Some(r) } if r.id == "ask-push"
+        ));
+        // Exact deny rules also match a single segment, redirects aside.
+        let mut exact_deny = spec(RuleAction::Deny, RuleScope::Global, "rm -rf *").into_rule(1);
+        exact_deny.command_pattern = None;
+        exact_deny.command_exact = Some("rm -rf ~/Documents".into());
+        let redirected = request(
+            "acp_permission",
+            Some("echo hi; rm -rf ~/Documents > /dev/null"),
+            Some(PathApprovalReason::UnclassifiedOperation),
+        );
+        assert!(exact_deny.matches(&redirected));
+        // Allow semantics are unchanged: every segment must match, so a
+        // chained command still cannot ride an allow rule.
+        let allow = spec(RuleAction::Allow, RuleScope::Global, "rm -rf *").into_rule(1);
+        let chained = request(
+            "acp_permission",
+            Some("rm -rf ~/Documents && true"),
+            Some(PathApprovalReason::UnclassifiedOperation),
+        );
+        assert!(!allow.matches(&chained));
     }
 
     #[test]
