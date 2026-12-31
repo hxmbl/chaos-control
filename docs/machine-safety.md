@@ -77,43 +77,17 @@ what may be committed/shared.
       for the user to apply (no auto-written `.gitignore`, nested or otherwise)?
 - [ ] Do docs/tests describe the user-owned/manual flow, not an automatic one?
 
-## PR #171 (STRM-674, project knowledge) — required changes
+## Project knowledge (STRM-674) — safety contract
 
-Applied against the rule above (review only; no fixes in this pass).
-
-- **Auto-edits/migrates Git exclude rules (must remove).**
-  `crates/app/src/project.rs` (`exclude_from_git` / `exclude_from_git_inner`,
-  plus its `scheme_upgrade` / `atomic_rewrite` / legacy-block migration and
-  staging-rule upgrade helpers) creates/rewrites `.git/info/exclude`
-  automatically on project open; `crates/app/src/agents.rs` invokes it
-  (`project::exclude_from_git`, around line 1111). The product must not edit or
-  migrate ignore rules. Replace this with read-only detection plus a
-  user-facing message that shows the exact recommended rules and tells the user
-  to apply them.
-- **Shares when safety cannot be verified (must fail closed).**
-  `crates/core/src/knowledge.rs` (`git_ignored_file_names` /
-  `shareable_metas`) treats git unavailable/error as "include everything" and
-  regenerates `INDEX.md` from that result. If the ignore check fails, the
-  shared `INDEX.md` must be left untouched (no overwrite, no new shared file),
-  and the result/report must say the index was not updated because shareability
-  could not be verified.
-- **Shared `INDEX.md` is regenerated on writes/deletes.** Regeneration is only
-  acceptable once shareability is verified safe; otherwise keep the prior index.
-  The "best-effort, fail-open" index behavior needs to become "safe-or-skip".
-- **Docs encode the automatic behavior.** `ARCHITECTURE.md`, `docs/agents.md`,
-  and the PR's `.gitignore` comment describe/install the auto-exclude scheme.
-  Reword to document the recommended user-owned rules and the fail-closed
-  behavior (product reads Git state; user owns Git changes).
-- **Tests lock in the old behavior.** `crates/app/src/project.rs` exclude tests
-  (e.g. `exclude_is_appended_once_and_gitignore_is_untouched`,
-  `exclude_creates_info_and_respects_an_existing_entry`) and knowledge tests
-  that expect ignore-check failure to include/share notes must be updated to the
-  manual/fail-closed contract.
-- **What is fine to keep (read-only / local).** Reading Git state via
-  `git check-ignore` to *decide not to share* is allowed. Topic files in
-  `.chaos/knowledge/` are meant to be shared through the repository; they may
-  stay local only when shareability cannot be verified, and in that case the
-  shared `INDEX.md` must remain unchanged. Other `.chaos/` runtime state
-  (DB, caches, worktrees) stays local. Refusing to follow symlinks / confining
-  paths is consistent with the rule. The problem is the automatic Git mutation
-  and the fail-open sharing.
+- **Read-only Git checks.** The product may read Git state (for example
+  `git check-ignore`) to decide whether a knowledge note is safe to list in the
+  shared `INDEX.md`. It must not edit `.gitignore`, `.git/info/exclude`, Git
+  config, hooks, or attributes.
+- **Fail closed.** If shareability cannot be verified (git unavailable, error,
+  or ambiguous result), keep the existing shared `INDEX.md` untouched, do not
+  create a new shared file, and report that the index was not updated because
+  shareability could not be verified.
+- **User-owned rules.** Topic files in `.chaos/knowledge/` are meant to be shared
+  through the repository; local runtime state under `.chaos/` (DB, caches,
+  worktrees, staging files) stays local via user-owned ignore rules. If a rule
+  is missing, show the exact snippet for the user to apply.
