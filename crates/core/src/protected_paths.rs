@@ -737,6 +737,11 @@ impl ProtectedPaths {
             .iter()
             .map(|p| normalize_path(p, &ctx.cwd))
             .collect();
+        // Keep the lexical spelling for paths that do not exist yet, and add
+        // a filesystem-resolved spelling when an existing path or ancestor
+        // goes through a symlink. This catches repo-local links to protected
+        // locations while still classifying new files beneath linked dirs.
+        let checked_paths = paths_with_resolved_targets(&normalized);
         let targets: Vec<String> = normalized
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -752,7 +757,7 @@ impl ProtectedPaths {
                         matched: Vec::new(),
                     };
                 }
-                let matched = self.read_matches(&normalized, ctx);
+                let matched = self.read_matches(&checked_paths, ctx);
                 if matched.is_empty() {
                     PathClassification {
                         decision: PathDecision::Allow,
@@ -778,7 +783,7 @@ impl ProtectedPaths {
                         matched: Vec::new(),
                     };
                 }
-                let matched = self.edit_matches(&normalized, ctx);
+                let matched = self.edit_matches(&checked_paths, ctx);
                 if matched.is_empty() {
                     PathClassification {
                         decision: PathDecision::Allow,
@@ -796,7 +801,7 @@ impl ProtectedPaths {
                 }
             }
             OperationKind::Command | OperationKind::Fetch | OperationKind::Unknown => {
-                let matched = self.edit_matches(&normalized, ctx);
+                let matched = self.edit_matches(&checked_paths, ctx);
                 PathClassification {
                     decision: PathDecision::Approval,
                     reason: Some(PathApprovalReason::UnclassifiedOperation),
@@ -844,6 +849,42 @@ impl ProtectedPaths {
             }
         }
         matched
+    }
+}
+
+fn paths_with_resolved_targets(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut checked = Vec::with_capacity(paths.len() * 2);
+    for path in paths {
+        checked.push(path.clone());
+        if let Some(resolved) = resolve_through_existing_ancestor(path)
+            && !checked.contains(&resolved)
+        {
+            checked.push(resolved);
+        }
+    }
+    checked
+}
+
+/// Resolve symlinks in the existing prefix of a path and preserve the
+/// nonexistent suffix. File tools commonly classify a destination before it
+/// exists, so canonicalize(path) alone would miss symlinked parent dirs.
+fn resolve_through_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match ancestor.canonicalize() {
+            Ok(mut resolved) => {
+                for part in suffix.iter().rev() {
+                    resolved.push(part);
+                }
+                return Some(resolved);
+            }
+            Err(_) => {
+                let name = ancestor.file_name()?;
+                suffix.push(name.to_os_string());
+                ancestor = ancestor.parent()?;
+            }
+        }
     }
 }
 
@@ -1173,6 +1214,42 @@ mod tests {
 
     fn ctx() -> PathMatchContext {
         PathMatchContext::new("/work/project", Some(PathBuf::from("/home/me")))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_repo_target_resolves_to_protected_ssh_path() {
+        use std::{
+            os::unix::fs::symlink,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "chaos-protected-path-symlink-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let key = ssh.join("known_hosts");
+        std::fs::write(&key, "secret").unwrap();
+        symlink(&ssh, repo.join("linked-secrets")).unwrap();
+
+        let policy = ProtectedPaths::default();
+        let context = PathMatchContext::new(&repo, Some(std::fs::canonicalize(home).unwrap()));
+        let result = policy.classify(
+            OperationKind::Read,
+            &[PathBuf::from("linked-secrets/known_hosts")],
+            &context,
+        );
+        assert!(result.needs_approval(), "{result:?}");
+        assert!(result.matched.contains(&"~/.ssh".to_string()), "{result:?}");
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn classify(operation: OperationKind, paths: &[&str]) -> PathClassification {
