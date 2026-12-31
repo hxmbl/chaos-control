@@ -30,6 +30,7 @@ jobs:
         continue-on-error: true
         uses: hxmbl/minesweep@ce2e1dea5358510a8807346115e28afce816736f # v2.7.1
         with:
+          image: ghcr.io/hxmbl/minesweep:v2.7.1
           sarif: minesweep-results.sarif
           args: ${{ github.event_name == 'pull_request' && format('--diff --diff-base {0} --config .minesweep.yml --fail-on high .', github.base_ref) || '--config .minesweep.yml --fail-on high .' }}
 
