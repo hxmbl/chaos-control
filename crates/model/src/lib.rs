@@ -77,6 +77,12 @@ pub struct ChatEntry {
     pub unread: bool,
     /// The local human was mentioned in unread messages.
     pub unread_mentions: bool,
+    /// Agents in this room.
+    pub agents: Vec<Brand>,
+    /// Seconds since the Unix epoch when the room last moved.
+    pub last_moved: Option<u64>,
+    /// Whether this room or its project is archived.
+    pub archived: bool,
 }
 
 /// A project's chats in the sidebar, in the order its channels were created.
@@ -383,6 +389,9 @@ mod tests {
                 ordinal: Some(1),
                 unread: false,
                 unread_mentions: false,
+                agents: Vec::new(),
+                last_moved: None,
+                archived: false,
             }],
         };
         assert_eq!(project.chat(Id(7)).map(|c| c.name.as_ref()), Some("main"));

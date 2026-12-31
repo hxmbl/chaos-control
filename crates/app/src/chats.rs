@@ -8,7 +8,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use model::{ChatEntry, ChatProject, Id};
+use model::{Brand, ChatEntry, ChatProject, Id};
 
 /// One chat as core reported it, before app ids and unread marks are applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +16,9 @@ pub struct CatalogChat {
     pub channel: Id,
     pub name: Arc<str>,
     pub ordinal: Option<u32>,
+    pub agents: Vec<Brand>,
+    pub last_moved: Option<u64>,
+    pub archived: bool,
 }
 
 /// One project as core reported it, plus the recency the sidebar orders by.
@@ -84,6 +87,9 @@ pub fn build(
                         unread: current && unread.get(&chat.channel).copied().unwrap_or(false),
                         unread_mentions: current
                             && unread_mentions.get(&chat.channel).copied().unwrap_or(false),
+                        agents: chat.agents,
+                        last_moved: chat.last_moved,
+                        archived: chat.archived,
                     })
                     .collect(),
             }
@@ -106,6 +112,9 @@ mod tests {
                     channel: Id(*id),
                     name: Arc::from(*name),
                     ordinal: Some(*id),
+                    agents: Vec::new(),
+                    last_moved: None,
+                    archived: false,
                 })
                 .collect(),
             last_opened,
