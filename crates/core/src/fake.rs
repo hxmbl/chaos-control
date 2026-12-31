@@ -456,7 +456,8 @@ impl FakeAgent {
     }
 
     fn v2_component(self, mcp: McpEndpoint) -> impl ConnectTo<Client> {
-        let (me1, me2, me3, me4) = (self.clone(), self.clone(), self.clone(), self);
+        let (me1, me2, me3, me4, me5) =
+            (self.clone(), self.clone(), self.clone(), self.clone(), self);
         Agent
             .v2()
             .name("fake-acp-agent")
@@ -532,6 +533,19 @@ impl FakeAgent {
                             Err(msg) => responder.respond_with_error(acp::Error::new(-32000, msg)),
                         }
                     }
+                },
+                acp::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v2::CloseSessionRequest,
+                            responder: acp::v2::Responder<v2::CloseSessionResponse>,
+                            _cx: V2ConnectionTo<Client>| {
+                    me5.observed
+                        .lock()
+                        .expect("lock")
+                        .closed
+                        .push(req.session_id.to_string());
+                    responder.respond(v2::CloseSessionResponse::new())
                 },
                 acp::on_receive_request!(),
             )
