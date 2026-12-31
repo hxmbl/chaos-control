@@ -1197,13 +1197,44 @@ impl ChatStore {
                 .and_then(|(_, chans)| chans.iter().find(|c| c.id == target.channel))
                 .map(|c| (c.name.clone(), Some(c.ordinal)))
                 .unwrap_or_else(|| (chat.title.clone(), None));
+            let cid = channel_id(target.channel);
+            let last_moved = self
+                .logs
+                .get(&cid)
+                .and_then(|log| {
+                    (0..log.len())
+                        .rev()
+                        .find_map(|i| log.get(i).map(|m| m.sent_at))
+                })
+                .or(Some(chat.created_at / 1000));
+            let agents: Vec<model::Brand> = self
+                .logs
+                .get(&cid)
+                .map(|log| {
+                    let mut brands = Vec::new();
+                    for msg in log.snapshot().iter() {
+                        if let model::Author::Agent(id) = msg.author
+                            && let Some(agent) = self.workspace.agent(id)
+                            && !brands.contains(&agent.brand)
+                        {
+                            brands.push(agent.brand);
+                        }
+                    }
+                    brands
+                })
+                .unwrap_or_default();
+            // Archived grouping is per-room (chat.archived_at), not project-level.
+            let is_archived = chat.archived_at.is_some();
             project_chats
                 .entry(pid)
                 .or_default()
                 .push(chats::CatalogChat {
-                    channel: channel_id(target.channel),
+                    channel: cid,
                     name,
                     ordinal,
+                    agents,
+                    last_moved,
+                    archived: is_archived,
                 });
         }
         for (pid, (project, _channels)) in by_project.drain() {

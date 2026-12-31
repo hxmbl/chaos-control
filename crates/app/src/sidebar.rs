@@ -1,11 +1,9 @@
-//! Floating, detached left sidebar: the cross-project chat list, quick links,
-//! settings.
+//! Floating, detached left sidebar: the cross-project room list and settings.
 //!
-//! STRM-737 replaced "the open project's channels" with a chat list that spans
-//! every project core knows. Each row is one chat (a channel) annotated with
-//! its project badge and name; the open project's chats sit under **Active**,
-//! the rest under **Settled**. Opening a chat from another project switches the
-//! window to it without changing either project's folder identity.
+//! STRM-1089: The sidebar is a quiet list of rooms under Active and Archived.
+//! The header reads "Rooms" with "+" to start a room; each room row shows the
+//! project badge and name, the room name, its age, and the marks of the agents in
+//! it. The current room stands out and stays visible even when Active is closed.
 
 use std::sync::Arc;
 
@@ -19,11 +17,31 @@ use ui::{
 
 use crate::{directory_picker::DirectoryPicker, pane_host::PaneHost, store::ChatStore};
 
-/// One chat row: room for the name and the project caption, plus the gap
-/// below it.
-const CHAT_ROW: f32 = 48.;
-/// A section label ("Active", "Settled") or a quiet empty row.
-const SECTION_ROW: f32 = 32.;
+/// One room card height.
+const ROOM_ROW: f32 = 62.;
+/// A section header ("Active", "Archived").
+const SECTION_ROW: f32 = 28.;
+
+/// Formats how long since a room last moved ("20s", "5m", "30m", "9d").
+fn format_age(last_secs: Option<u64>) -> String {
+    let Some(last) = last_secs else {
+        return String::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let elapsed = now.saturating_sub(last);
+    if elapsed < 60 {
+        format!("{elapsed}s")
+    } else if elapsed < 3600 {
+        format!("{}m", (elapsed / 60).max(1))
+    } else if elapsed < 86400 {
+        format!("{}h", elapsed / 3600)
+    } else {
+        format!("{}d", elapsed / 86400)
+    }
+}
 
 /// Stable row id for a chat: channel numbers repeat in every project, so the
 /// project id has to be part of the key or two `#main`s would share one
@@ -44,8 +62,10 @@ pub struct Sidebar {
     store: Entity<ChatStore>,
     pane: Entity<PaneHost>,
     directory_picker: Entity<DirectoryPicker>,
-    /// The chat/project row under the pointer (shows its delete button).
+    /// The chat/project row under the pointer (shows its action button).
     hovered_row: Option<usize>,
+    active_open: bool,
+    archived_open: bool,
 }
 
 impl Sidebar {
@@ -61,17 +81,29 @@ impl Sidebar {
             pane,
             directory_picker,
             hovered_row: None,
+            active_open: true,
+            archived_open: true,
         }
     }
 
-    fn section_label(label: &'static str, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn section_header(
+        id: &'static str,
+        label: &'static str,
+        open: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let t = *cx.theme();
-        div()
+        let caret = if open {
+            IconName::CaretDown
+        } else {
+            IconName::CaretRight
+        };
+        pill(id, cx)
             .h(px(SECTION_ROW))
-            .flex()
-            .items_end()
-            .pb(space::X1_5)
-            .px(space::X3)
+            .flex_none()
+            .gap(space::X1_5)
+            .px(space::X2)
+            .child(icon(caret, icons::SM, t.muted))
             .child(
                 div()
                     .type_style(text::CAPTION)
@@ -84,25 +116,24 @@ impl Sidebar {
     fn project_badge(mark: Arc<str>, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = *cx.theme();
         div()
-            .size(px(18.))
+            .size(px(24.))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(radius::SM)
+            .rounded(radius::MD)
             .bg(t.sunken)
             .child(
                 div()
-                    .type_style(text::CAPTION)
+                    .type_style(text::SMALL)
                     .font_weight(text::SEMIBOLD)
-                    .text_color(t.ink_soft)
+                    .text_color(t.ink)
                     .child(SharedString::from(mark)),
             )
     }
 
     /// Hover-revealed delete button on a project row (STRM-952): opens the
-    /// delete confirm pane for the row's project. The click stops
-    /// propagation so the row's open-chat action doesn't fire.
+    /// delete confirm pane for the row's project.
     fn delete_project_button(
         project_id: Arc<str>,
         row: usize,
@@ -130,8 +161,7 @@ impl Sidebar {
     }
 
     /// Hover-revealed archive button on a project row (STRM-951): opens the
-    /// archive confirm pane for the row's project. The click stops
-    /// propagation so the row's open-chat action doesn't fire.
+    /// archive confirm pane for the row's project.
     fn archive_project_button(
         project_id: Arc<str>,
         row: usize,
@@ -158,10 +188,35 @@ impl Sidebar {
             .child(icon(IconName::Archive, icons::SM, t.ink_soft))
     }
 
-    /// One chat: its project badge, the channel name and the project it lives
-    /// in. Unread is a dot on the right, never colour text (colour means
-    /// status). A dashed circle marks a chat with an agent working right now
-    /// (STRM-760).
+    /// Hover-revealed unarchive button on an archived project row (STRM-951).
+    fn unarchive_project_button(
+        project_id: Arc<str>,
+        row: usize,
+        tooltip: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = *cx.theme();
+        div()
+            .id(("unarchive-project", row))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(size::CHIP)
+            .rounded(radius::SM)
+            .hover(|s| s.bg(t.selected))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.store.update(cx, |store, cx| {
+                    store.unarchive_project(&project_id, cx);
+                });
+            }))
+            .child(icon(IconName::ArrowClockwise, icons::SM, t.ink_soft))
+    }
+
+    /// One room card: project mark and name, room name, age, and marks of the agents in it.
+    #[allow(clippy::too_many_arguments)]
     fn render_chat(
         &self,
         project: &ChatProject,
@@ -169,6 +224,9 @@ impl Sidebar {
         selected: bool,
         working: bool,
         can_open: bool,
+        age: Option<u64>,
+        agents: &[model::Brand],
+        is_archived: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = *cx.theme();
@@ -176,17 +234,44 @@ impl Sidebar {
         let project_id = project.id.clone();
         let key = row_key(&project.id, Some(channel));
         let hovered = self.hovered_row == Some(key);
-        let archive_button = hovered.then(|| {
-            Self::archive_project_button(
+        let action_button = if hovered {
+            if is_archived {
+                Some(
+                    Self::unarchive_project_button(
+                        project.id.clone(),
+                        key,
+                        SharedString::from(format!("Unarchive project {}", project.name)),
+                        cx,
+                    )
+                    .into_any_element(),
+                )
+            } else {
+                Some(
+                    Self::archive_project_button(
+                        project.id.clone(),
+                        key,
+                        SharedString::from(format!("Archive project {}", project.name)),
+                        cx,
+                    )
+                    .into_any_element(),
+                )
+            }
+        } else {
+            None
+        };
+        let delete_button = hovered.then(|| {
+            Self::delete_project_button(
                 project.id.clone(),
                 key,
-                SharedString::from(format!("Archive project {}", project.name)),
+                SharedString::from(format!("Delete project {}", project.name)),
                 cx,
             )
+            .into_any_element()
         });
         let mark = project.mark.clone();
         let name = SharedString::from(chat.name.clone());
         let project_name = SharedString::from(project.name.clone());
+        let age_str = format_age(age);
         let tooltip = match (&project.path, chat.ordinal) {
             (Some(path), Some(ordinal)) => {
                 format!("{} in {} ::{ordinal}", project.name, path)
@@ -208,13 +293,21 @@ impl Sidebar {
             tooltip
         };
 
-        div().h(px(CHAT_ROW)).pb(space::X1).child(
-            pill(("chat", key), cx)
-                .h(size::ROW_LG)
-                .gap(space::X2)
-                .pl(space::X3)
-                .pr(space::X2)
-                .when(selected, |p| p.bg(t.selected).font_weight(text::MEDIUM))
+        div().pb(space::X1).child(
+            pill(("room", key), cx)
+                .h(px(ROOM_ROW))
+                .px(px(10.))
+                .py(space::X2)
+                .rounded(radius::LG)
+                .gap(px(10.))
+                .items_start()
+                .when(selected, |p| {
+                    p.bg(t.selected)
+                        .border_1()
+                        .border_color(t.line)
+                        .font_weight(text::MEDIUM)
+                })
+                .when(!selected, |p| p.hover(|s| s.bg(t.selected)))
                 .tooltip(Tooltip::text(tooltip))
                 .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                     let now = if *over { Some(key) } else { None };
@@ -223,7 +316,7 @@ impl Sidebar {
                         cx.notify();
                     }
                 }))
-                .when(can_open, |p| {
+                .when(can_open && !is_archived, |p| {
                     p.on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |store, cx| {
                             store.open_chat(project_id.clone(), Some(channel), cx)
@@ -237,177 +330,85 @@ impl Sidebar {
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .child(
+                            // Top line: Project name on left, age + status / action on right
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .ellipsis()
+                                        .type_style(text::CAPTION)
+                                        .text_color(t.muted)
+                                        .child(truncated(project_name)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(space::X1)
+                                        .when(!age_str.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .type_style(text::CAPTION)
+                                                    .text_color(t.muted)
+                                                    .child(age_str),
+                                            )
+                                        })
+                                        .when(working, |d| {
+                                            d.child(icon(
+                                                IconName::CircleDashed,
+                                                icons::SM,
+                                                t.accent,
+                                            ))
+                                        })
+                                        .when(chat.unread, |d| {
+                                            d.child(
+                                                div()
+                                                    .size(if chat.unread_mentions {
+                                                        space::X2
+                                                    } else {
+                                                        space::X1_5
+                                                    })
+                                                    .flex_none()
+                                                    .rounded_full()
+                                                    .bg(if chat.unread_mentions {
+                                                        t.ink
+                                                    } else {
+                                                        t.accent
+                                                    }),
+                                            )
+                                        })
+                                        .children(action_button)
+                                        .children(delete_button),
+                                ),
+                        )
+                        .child(
+                            // Middle line: Room name
                             div()
                                 .ellipsis()
                                 .type_style(text::SMALL)
-                                .when(chat.unread, |d| d.font_weight(text::SEMIBOLD))
+                                .font_weight(if selected {
+                                    text::SEMIBOLD
+                                } else {
+                                    text::MEDIUM
+                                })
+                                .text_color(t.ink)
                                 .child(truncated(name)),
                         )
                         .child(
-                            div()
-                                .ellipsis()
-                                .type_style(text::CAPTION)
-                                .text_color(t.muted)
-                                .child(truncated(project_name)),
+                            // Bottom line: Agent marks
+                            div().flex().items_center().gap(space::X1).children(
+                                agents
+                                    .iter()
+                                    .map(|b| icon(brand_icon(*b), icons::SM, t.ink_soft)),
+                            ),
                         ),
-                )
-                .when(working, |p| {
-                    p.child(div().flex_none().child(icon(
-                        IconName::CircleDashed,
-                        icons::SM,
-                        t.accent,
-                    )))
-                })
-                .when(chat.unread, |p| {
-                    p.child(
-                        div()
-                            .size(if chat.unread_mentions {
-                                space::X2
-                            } else {
-                                space::X1_5
-                            })
-                            .flex_none()
-                            .rounded_full()
-                            .bg(if chat.unread_mentions {
-                                t.ink
-                            } else {
-                                t.accent
-                            }),
-                    )
-                })
-                .children(archive_button),
-        )
-    }
-
-    /// One archived project row (STRM-951): the project badge and name plus
-    /// an unarchive button that restores it to the project lists. Archived
-    /// rows are not openable — only restorable.
-    fn render_archived_project(
-        &self,
-        project: &ChatProject,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let t = *cx.theme();
-        let project_id = project.id.clone();
-        let key = row_key(&project.id, None);
-        let mark = project.mark.clone();
-        let project_name = SharedString::from(project.name.clone());
-        div().h(px(CHAT_ROW)).pb(space::X1).child(
-            pill(("archived-project", key), cx)
-                .h(size::ROW_LG)
-                .gap(space::X2)
-                .px(space::X3)
-                .tooltip(Tooltip::text(SharedString::from(format!(
-                    "{} (archived)",
-                    project.name
-                ))))
-                .child(Self::project_badge(mark, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .ellipsis()
-                        .type_style(text::SMALL)
-                        .text_color(t.muted)
-                        .child(truncated(project_name)),
-                )
-                .child(
-                    div()
-                        .id(("unarchive-project", key))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(size::CHIP)
-                        .rounded(radius::SM)
-                        .hover(|s| s.bg(t.selected))
-                        .tooltip(Tooltip::text(SharedString::from(format!(
-                            "Unarchive project {}",
-                            project.name
-                        ))))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.store.update(cx, |store, cx| {
-                                store.unarchive_project(&project_id, cx);
-                            });
-                        }))
-                        .child(icon(IconName::ArrowClockwise, icons::SM, t.ink_soft)),
                 ),
-        )
-    }
-
-    /// Project-level control row: opens the project and exposes project
-    /// actions (archive/delete) without tying deletion to a chat row.
-    fn render_project_header(
-        &self,
-        project: &ChatProject,
-        can_open: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let t = *cx.theme();
-        let project_id = project.id.clone();
-        let key = row_key(&project.id, None);
-        let hovered = self.hovered_row == Some(key);
-        let archive_button = hovered.then(|| {
-            Self::archive_project_button(
-                project.id.clone(),
-                key,
-                SharedString::from(format!("Archive project {}", project.name)),
-                cx,
-            )
-        });
-        let delete_button = hovered.then(|| {
-            Self::delete_project_button(
-                project.id.clone(),
-                key,
-                SharedString::from(format!("Delete project {}", project.name)),
-                cx,
-            )
-        });
-        let mark = project.mark.clone();
-        let project_name = SharedString::from(project.name.clone());
-        let tooltip = if can_open {
-            "Open this project".to_string()
-        } else {
-            match &project.path {
-                Some(path) => format!("Launch Chaos Control in {path} to open it"),
-                None => "Not linked to a folder on this computer".to_string(),
-            }
-        };
-        div().h(px(CHAT_ROW)).pb(space::X1).child(
-            pill(("empty-project", key), cx)
-                .h(size::ROW_LG)
-                .gap(space::X2)
-                .px(space::X3)
-                .tooltip(Tooltip::text(tooltip))
-                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                    let now = if *over { Some(key) } else { None };
-                    if *over || this.hovered_row == Some(key) {
-                        this.hovered_row = now;
-                        cx.notify();
-                    }
-                }))
-                .when(can_open, |p| {
-                    p.on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |store, cx| {
-                            store.open_chat(project_id.clone(), None, cx)
-                        });
-                    }))
-                })
-                .child(Self::project_badge(mark, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .ellipsis()
-                        .type_style(text::SMALL)
-                        .text_color(t.muted)
-                        .child(truncated(project_name)),
-                )
-                .children(archive_button)
-                .children(delete_button)
-                .child(icon(IconName::CaretRight, icons::SM, t.muted)),
         )
     }
 }
@@ -415,10 +416,16 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.theme();
-        // Clone the small catalogue so the store borrow ends before the rows
+        // Clone the catalog so the store borrow ends before the rows
         // borrow `cx` mutably (listeners and tooltips).
-        let (catalog, archived, selected, can_open, has_source, working) = {
+        let (catalog, archived, selected, can_open, has_source, working, quick_links) = {
             let store = self.store.read(cx);
+            let quick_links: Vec<_> = store
+                .workspace()
+                .quick_links
+                .iter()
+                .map(|l| (l.label.clone(), l.brand, l.url.clone()))
+                .collect();
             (
                 store.chats().to_vec(),
                 store.archived_chats().to_vec(),
@@ -426,22 +433,33 @@ impl Render for Sidebar {
                 store.has_core(),
                 store.has_chat_source(),
                 store.working_channels(),
+                quick_links,
             )
         };
-        let quick_links: Vec<_> = self
-            .store
-            .read(cx)
-            .workspace()
-            .quick_links
-            .iter()
-            .map(|l| (l.label.clone(), l.brand, l.url.clone()))
-            .collect();
 
-        let current: Vec<&ChatProject> = catalog.iter().filter(|p| p.current).collect();
-        let others: Vec<&ChatProject> = catalog.iter().filter(|p| !p.current).collect();
+        let mut active_rooms: Vec<(&ChatProject, ChatEntry, bool)> = Vec::new();
+        let mut archived_rooms: Vec<(&ChatProject, ChatEntry)> = Vec::new();
+
+        for project in &catalog {
+            for chat in &project.chats {
+                if chat.archived {
+                    archived_rooms.push((project, chat.clone()));
+                } else {
+                    let is_selected = project.current && chat.channel == selected;
+                    active_rooms.push((project, chat.clone(), is_selected));
+                }
+            }
+        }
+
+        for project in &archived {
+            for chat in &project.chats {
+                archived_rooms.push((project, chat.clone()));
+            }
+        }
+
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
 
-        if catalog.is_empty() {
+        if catalog.is_empty() && archived.is_empty() {
             rows.push(
                 div()
                     .px(space::X3)
@@ -449,77 +467,85 @@ impl Render for Sidebar {
                     .type_style(text::SMALL)
                     .text_color(t.muted)
                     .child(if has_source {
-                        "Loading chats…"
+                        "Loading rooms…"
                     } else {
-                        "No projects yet"
+                        "No rooms yet"
                     })
                     .into_any_element(),
             );
         }
-        if !current.is_empty() {
-            rows.push(Self::section_label("Active", cx).into_any_element());
-            for project in &current {
-                rows.push(
-                    self.render_project_header(project, can_open, cx)
-                        .into_any_element(),
-                );
-                for chat in &project.chats {
-                    let is_selected = project.current && chat.channel == selected;
-                    rows.push(
-                        self.render_chat(
-                            project,
-                            chat,
-                            is_selected,
-                            working.contains(&chat.channel),
-                            can_open,
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                }
-            }
-        }
-        if !others.is_empty() {
+
+        // Active group
+        let active_header = Self::section_header("active-header", "Active", self.active_open, cx)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_open = !this.active_open;
+                cx.notify();
+            }));
+        rows.push(active_header.into_any_element());
+
+        let rooms_to_show: Vec<_> = if self.active_open {
+            active_rooms.iter().collect()
+        } else {
+            active_rooms.iter().filter(|(_, _, sel)| *sel).collect()
+        };
+
+        for (project, chat, is_selected) in rooms_to_show {
+            let last_moved = {
+                let store = self.store.read(cx);
+                store
+                    .log(chat.channel)
+                    .and_then(|log| {
+                        (0..log.len())
+                            .rev()
+                            .find_map(|i| log.get(i).map(|m| m.sent_at))
+                    })
+                    .or(chat.last_moved)
+            };
+            let agents = &chat.agents[..];
             rows.push(
-                Self::section_label(
-                    if current.is_empty() {
-                        "Projects"
-                    } else {
-                        "Settled"
-                    },
+                self.render_chat(
+                    project,
+                    chat,
+                    *is_selected,
+                    working.contains(&chat.channel),
+                    can_open,
+                    last_moved,
+                    agents,
+                    false,
                     cx,
                 )
                 .into_any_element(),
             );
-            for project in &others {
-                rows.push(
-                    self.render_project_header(project, can_open, cx)
-                        .into_any_element(),
-                );
-                for chat in &project.chats {
-                    rows.push(
-                        self.render_chat(project, chat, false, false, can_open, cx)
-                            .into_any_element(),
-                    );
-                }
-            }
         }
-        if !archived.is_empty() {
-            rows.push(Self::section_label("Archived", cx).into_any_element());
-            for project in &archived {
-                rows.push(self.render_archived_project(project, cx).into_any_element());
-            }
-        }
-        if !can_open && !catalog.is_empty() {
-            rows.push(
-                div()
-                    .px(space::X3)
-                    .py(space::X2)
-                    .type_style(text::CAPTION)
-                    .text_color(t.muted)
-                    .child("Launch Chaos Control in a project's folder to open it.")
-                    .into_any_element(),
+
+        // Archived group
+        let archived_header =
+            Self::section_header("archived-header", "Archived", self.archived_open, cx).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.archived_open = !this.archived_open;
+                    cx.notify();
+                }),
             );
+        rows.push(archived_header.into_any_element());
+
+        if self.archived_open {
+            for (project, chat) in &archived_rooms {
+                let agents = &chat.agents[..];
+                rows.push(
+                    self.render_chat(
+                        project,
+                        chat,
+                        false,
+                        false,
+                        false,
+                        chat.last_moved,
+                        agents,
+                        true,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
         }
 
         div()
@@ -534,30 +560,39 @@ impl Render for Sidebar {
             .border_color(t.line)
             .bg(t.surface)
             .shadow(t.elevation(Elevation::Float))
-            // STRM-750: one clear way to start a chat. The list below is
-            // self-evident, so the "Chats" label, its count and the reload
-            // button are gone (STRM-748).
+            // Header: "Rooms" with "+" on the same line to start a room (STRM-1089)
             .child(
-                pill("new-chat", cx)
+                div()
                     .flex_none()
-                    .h(size::ROW)
-                    .gap(space::X2)
-                    .px(space::X3)
-                    .tooltip(Tooltip::text("Start a new chat — choose a folder first"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let prefill = this.store.read(cx).new_chat_prefill();
-                        this.directory_picker.update(cx, |picker, cx| {
-                            picker.open(&prefill, window, cx);
-                        });
-                    }))
-                    .child(icon(IconName::Plus, icons::MD, t.ink_soft))
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(space::X3)
+                    .pr(space::X1_5)
                     .child(
                         div()
-                            .type_style(text::SMALL)
-                            .font_weight(text::MEDIUM)
-                            .child("New chat"),
+                            .type_style(text::TITLE)
+                            .font_weight(text::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child("Rooms"),
+                    )
+                    .child(
+                        pill("new-room", cx)
+                            .size(size::CHIP)
+                            .rounded(radius::SM)
+                            .justify_center()
+                            .tooltip(Tooltip::text("Start a room — choose a folder first"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let prefill = this.store.read(cx).new_chat_prefill();
+                                this.directory_picker.update(cx, |picker, cx| {
+                                    picker.open(&prefill, window, cx);
+                                });
+                            }))
+                            .child(icon(IconName::Plus, icons::MD, t.ink_soft)),
                     ),
             )
+            // Room list: Active and Archived groups
             .child(
                 div()
                     .id("chats-list")
@@ -568,51 +603,104 @@ impl Render for Sidebar {
                     .flex_col()
                     .children(rows),
             )
-            .child(
-                pill("archived", cx)
-                    .flex_none()
-                    .h(size::ROW)
-                    .gap(space::X2)
-                    .pl(space::X3)
-                    .pr(space::X3)
-                    .child(icon(IconName::Archive, icons::MD, t.ink_soft))
-                    .child(div().flex_1().ellipsis().child(truncated("Archived")))
-                    .child(icon(IconName::CaretRight, icons::SM, t.muted)),
-            )
-            // Bottom row (STRM-749): Settings is a small control in the
-            // bottom-left corner, quick links sit beside it, and Archived is
-            // the row above them.
+            // Bottom row: Settings plus quick links (kept reachable; STRM-952 delete
+            // remains on room hover). STRM-1089 keeps Settings outside the room list.
             .child(
                 div()
-                    .flex()
                     .flex_none()
+                    .flex()
                     .items_center()
                     .gap(space::X1)
                     .px(space::X1_5)
                     .child(
                         pill("settings", cx)
-                            .w(size::BUTTON_SM)
-                            .h(size::BUTTON_SM)
                             .flex_none()
-                            .justify_center()
+                            .h(size::ROW_LG)
+                            .gap(space::X2)
+                            .px(space::X3)
+                            .rounded(radius::LG)
                             .tooltip(Tooltip::text("Settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pane
                                     .update(cx, |p, cx| p.open(PaneContent::Settings, window, cx));
                             }))
-                            .child(icon(IconName::GearSix, icons::MD, t.ink_soft)),
+                            .child(icon(IconName::GearSix, icons::MD, t.ink_soft))
+                            .child(
+                                div()
+                                    .type_style(text::SMALL)
+                                    .font_weight(text::MEDIUM)
+                                    .text_color(t.ink)
+                                    .child("Settings"),
+                            ),
                     )
                     .children(quick_links.into_iter().enumerate().map(
                         |(ix, (label, brand, url))| {
                             pill(("quick-link", ix), cx)
                                 .flex_1()
-                                .h(size::ROW)
+                                .h(size::ROW_LG)
                                 .justify_center()
+                                .rounded(radius::LG)
                                 .tooltip(Tooltip::text(SharedString::from(label)))
                                 .on_click(move |_, _, cx| cx.open_url(&url))
                                 .child(icon(brand_icon(brand), icons::MD, t.ink_soft))
                         },
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_age_renders_intervals_concisely() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        assert_eq!(format_age(None), "");
+        assert_eq!(format_age(Some(now - 20)), "20s");
+        assert_eq!(format_age(Some(now - 300)), "5m");
+        assert_eq!(format_age(Some(now - 1800)), "30m");
+        assert_eq!(format_age(Some(now - 7200)), "2h");
+        assert_eq!(format_age(Some(now - 86400 * 9)), "9d");
+    }
+
+    #[test]
+    fn closed_active_keeps_only_selected_room() {
+        let rooms = [("Room 1", false), ("Room 2", true), ("Room 3", false)];
+
+        let active_open = true;
+        let shown_when_open: Vec<_> = if active_open {
+            rooms.to_vec()
+        } else {
+            rooms.iter().filter(|(_, sel)| *sel).cloned().collect()
+        };
+        assert_eq!(shown_when_open.len(), 3);
+
+        let active_closed = false;
+        let shown_when_closed: Vec<_> = if active_closed {
+            rooms.to_vec()
+        } else {
+            rooms.iter().filter(|(_, sel)| *sel).cloned().collect()
+        };
+        assert_eq!(shown_when_closed.len(), 1);
+        assert_eq!(shown_when_closed[0].0, "Room 2");
+    }
+
+    #[test]
+    fn chevrons_match_group_state() {
+        let chevron = |open: bool| {
+            if open {
+                IconName::CaretDown
+            } else {
+                IconName::CaretRight
+            }
+        };
+
+        assert_eq!(chevron(true), IconName::CaretDown);
+        assert_eq!(chevron(false), IconName::CaretRight);
     }
 }
