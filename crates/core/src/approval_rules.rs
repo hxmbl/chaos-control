@@ -183,10 +183,18 @@ impl ApprovalRule {
             {
                 return false;
             }
-            if let Some(pattern) = &self.command_pattern
-                && !command_matches_pattern(pattern, &command)
-            {
-                return false;
+            if let Some(pattern) = &self.command_pattern {
+                let matched = match self.action {
+                    // Allow rules must cover every segment; deny/ask must trigger
+                    // if any segment matches (STRM-1038).
+                    RuleAction::Allow => command_matches_pattern(pattern, &command),
+                    RuleAction::Ask | RuleAction::Deny => {
+                        command_matches_pattern_any(pattern, &command)
+                    }
+                };
+                if !matched {
+                    return false;
+                }
             }
         }
         true
@@ -582,6 +590,16 @@ pub fn command_matches_exact(exact: &str, command: &str) -> bool {
 /// so `cargo test *` cannot approve `cargo test > ~/.zshrc`.
 /// Unparseable commands never match.
 pub fn command_matches_pattern(pattern: &str, command: &str) -> bool {
+    command_matches_pattern_mode(pattern, command, true)
+}
+
+/// Pattern match where any single shell segment matching is enough (used for
+/// deny/ask rules so a dangerous segment can't hide behind chaining).
+pub fn command_matches_pattern_any(pattern: &str, command: &str) -> bool {
+    command_matches_pattern_mode(pattern, command, false)
+}
+
+fn command_matches_pattern_mode(pattern: &str, command: &str, require_all: bool) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return false;
@@ -592,9 +610,15 @@ pub fn command_matches_pattern(pattern: &str, command: &str) -> bool {
     if segments.is_empty() {
         return false;
     }
-    segments
-        .iter()
-        .all(|segment| command_segment_matches(pattern, segment))
+    if require_all {
+        segments
+            .iter()
+            .all(|segment| command_segment_matches(pattern, segment, true))
+    } else {
+        segments
+            .iter()
+            .any(|segment| command_segment_matches(pattern, segment, false))
+    }
 }
 
 /// Splits a shell command into segments at `&&`, `||`, `;`, `|`, `&`,
@@ -900,7 +924,7 @@ fn parse_redirects(text: &str) -> Option<(String, Vec<Redirect>)> {
     Some((base.trim().to_string(), redirects))
 }
 
-fn command_segment_matches(pattern: &str, segment: &str) -> bool {
+fn command_segment_matches(pattern: &str, segment: &str, strict_redirects: bool) -> bool {
     let Some((seg_base, seg_redirects)) = parse_redirects(segment) else {
         return false;
     };
@@ -910,7 +934,12 @@ fn command_segment_matches(pattern: &str, segment: &str) -> bool {
     if seg_redirects.is_empty() {
         return pat_redirects.is_empty() && glob_match(pattern, segment);
     }
-    if pat_redirects.is_empty() || pat_redirects.len() != seg_redirects.len() {
+    if pat_redirects.is_empty() {
+        // For deny/ask rules we still want to catch the command even when it
+        // gained redirects. Allow rules require redirects to be named.
+        return !strict_redirects && glob_match(&pat_base, &seg_base);
+    }
+    if pat_redirects.len() != seg_redirects.len() {
         return false;
     }
     if !glob_match(&pat_base, &seg_base) {
@@ -1345,6 +1374,26 @@ mod tests {
             evaluate(&[allow], &command),
             RuleDecision::Allow(r) if r.id == "allow"
         ));
+    }
+
+    #[test]
+    fn deny_or_ask_rule_matches_any_segment() {
+        let deny = spec(RuleAction::Deny, RuleScope::Agent, "rm -rf *").into_rule(1);
+        let ask = spec(RuleAction::Ask, RuleScope::Agent, "rm -rf *").into_rule(2);
+        let base = |cmd: &str| {
+            request(
+                "acp_permission",
+                Some(cmd),
+                Some(PathApprovalReason::UnclassifiedOperation),
+            )
+        };
+        for rule in [&deny, &ask] {
+            assert!(rule.matches(&base("rm -rf ~/Documents")));
+            assert!(rule.matches(&base("rm -rf ~/Documents && true")));
+            assert!(rule.matches(&base("rm -rf ~/Documents; echo ok")));
+            assert!(rule.matches(&base("rm -rf ~/Documents > /dev/null 2>&1")));
+            assert!(rule.matches(&base("true && rm -rf ~/Documents")));
+        }
     }
 
     #[test]
