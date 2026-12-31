@@ -459,8 +459,16 @@ async fn first_party_side_effect_gates_always_ask_even_with_rules() {
     let mut h = Harness::new().await;
     let root = temp_root("chat-gate");
     give_project_a_folder(&h, &root).await;
-    let bot = h.agent("bot", script(json!({"turns": []}))).await;
-    let bot_scope = scope(&h, bot.id);
+    let author = h.agent("author", script(json!({"turns": []}))).await;
+    let reviewer = h.agent("reviewer", script(json!({"turns": []}))).await;
+    let author_scope = scope(&h, author.id);
+    let reviewer_scope = scope(&h, reviewer.id);
+    let task = h.say("task: gated review").await;
+    h.core
+        .tool(author_scope, "chat_claim", json!({"message_id": task.id.0}))
+        .await
+        .unwrap();
+    h.quiesce().await;
     h.core
         .apply_approval_rule_input("allow cargo test *")
         .await
@@ -471,18 +479,16 @@ async fn first_party_side_effect_gates_always_ask_even_with_rules() {
         .unwrap_err();
 
     let core = h.core.clone();
-    let write = tokio::spawn(async move {
+    let review = tokio::spawn(async move {
         core.tool(
-            bot_scope,
-            "chat_knowledge",
-            json!({"op": "write", "topic": "strm-925", "body": "# Note\nbody\n"}),
+            reviewer_scope,
+            "chat_review",
+            json!({"message_id": task.id.0, "outcome": "approve", "note": "ok"}),
         )
         .await
     });
     let event = h
-        .wait_for("knowledge write approval", |e| {
-            approval_request(e).is_some()
-        })
+        .wait_for("review approval", |e| approval_request(e).is_some())
         .await;
     let request = approval_request(&event).unwrap().clone();
     assert!(!request.grantable, "chat_mcp gates always ask");
@@ -499,6 +505,6 @@ async fn first_party_side_effect_gates_always_ask_even_with_rules() {
     h.core
         .resolve_approval(&request.cc_request_id, "once")
         .unwrap();
-    write.await.unwrap().unwrap();
+    review.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
