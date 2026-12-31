@@ -1,34 +1,9 @@
 {
   "version": "1",
   "findings": {
-    "148ac4b7de57e9f53b9e590926cea79b698d88ae795f58067470e685cc00eb7b": {
-      "file": "crates/core/src/host.rs",
-      "line": 1453,
-      "rule_id": ""
-    },
-    "21fbd1f3e200b1d344f2a8d24ba17c43fb29709810d42805469b6e61690dff07": {
-      "file": "crates/core/src/host.rs",
-      "line": 1431,
-      "rule_id": ""
-    },
     "2fc37941c219dd73c4e008f01f0ad8b5cc20468ee054179003f436f2407a17ae": {
       "file": "crates/logging/src/tests.rs",
       "line": 175,
-      "rule_id": ""
-    },
-    "3f39d47760c948579a0ccd8e49d48c90994b8fc57db9d9cc8139201b1a5fed1e": {
-      "file": "crates/core/src/host.rs",
-      "line": 1444,
-      "rule_id": ""
-    },
-    "43425684c3c252cd1d2d6121a8ab6099f2db1e06c6689909d90b9e13a46bc763": {
-      "file": "crates/core/src/store.rs",
-      "line": 887,
-      "rule_id": ""
-    },
-    "52945e5fa22b091fcb97245343ee59ef71f0e29ffcc7e585851991d5e5c9af21": {
-      "file": "assets/app/AppIcon.icns",
-      "line": 1,
       "rule_id": ""
     },
     "5fd451076f396493227998a8b9f35264362c3b871b62c2ccca6dad14c7a1c4ff": {
@@ -56,11 +31,6 @@
       "line": 189,
       "rule_id": ""
     },
-    "800a23f789fac215963e9d19eba658c28b65e7d50b146a3bfd4eaaad6dfb8ba8": {
-      "file": "crates/core/src/host.rs",
-      "line": 1555,
-      "rule_id": ""
-    },
     "866f48a35568cee49b5f0e1b3a8c9142f9ec5307ac042ab81a102a969ffbea4b": {
       "file": "crates/logging/src/tests.rs",
       "line": 226,
@@ -81,16 +51,11 @@
       "line": 176,
       "rule_id": ""
     },
-    "b0e5c012e32fb8cf74c5253de78e9103ce8529cb1967ba8749ae8ef1d103c8c6": {
-      "file": "crates/core/src/host.rs",
-      "line": 1285,
-      "rule_id": ""
-    },
-    "b3:0167e0135f8101211040cabb69ad79571a068b388c02d152e098fc3ec90d6f9e": {
-      "file": "crates/core/src/store.rs",
-      "line": 979,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437"
+    "b3:25e09675773b304434ad8acf108c4e8ae02184ac405595706014ce2c94e7146c": {
+      "file": "crates/logging/src/tests.rs",
+      "line": 197,
+      "rule_id": "ssh-private-key",
+      "value_token": "sha256:49bc76d7eae4"
     },
     "b3:2e03bec292f4d40e9c552ccb05f5eafcbf1d992e331d7416bd7e8550a31e8f9d": {
       "file": "crates/core/src/acp.rs",
@@ -116,22 +81,11 @@
       "rule_id": "gcp-project-id",
       "value_token": "sha256:ea7792a26f40"
     },
-    "b3:b7fb7bb9bd82f70f74a03cad202afee86da6935008aec9f8942898120c4c713c": {
-      "file": "crates/core/src/store.rs",
-      "line": 968,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:244210e48437"
-    },
-    "b3:cd4f7a5c5fdda77a72e1632158e84f024c642ba9f9f3affa3dafa8eb0a11b2ff": {
-      "file": "assets/app/AppIcon-dev.icns",
-      "line": 1,
-      "rule_id": "binary-file-detected"
-    },
-    "b3:e390c98b3a7ae23efd99ec113dab63441c9ba8b97ecbf0396a96fe42caee8f63": {
-      "file": "crates/app/src/store.rs",
-      "line": 3571,
-      "rule_id": "gcp-project-id",
-      "value_token": "sha256:55d9067ef2bf"
+    "b3:c02580b69ab922ab79996d77bcff479cb2b40dbd5292f3e7f39af748af6544f3": {
+      "file": "crates/logging/src/tests.rs",
+      "line": 189,
+      "rule_id": "generic-slack-token",
+      "value_token": "sha256:6b8aab8b520d"
     },
     "b3:e8d57aec020ddb102be279f5a77324994e4b63b1aac720f11a16d910014e88f2": {
       "file": "scripts/dev-app",
@@ -153,11 +107,6 @@
     "ce7ae3b49aa6fbeafad3b3f9b38f1e55dcff6242c0fbee4fd584fc923bc1d6a9": {
       "file": "crates/logging/src/tests.rs",
       "line": 193,
-      "rule_id": ""
-    },
-    "cee9d7f91916a52108c08cb78bdcb0372d1f538b3f76a799e5fc4c03d3f25f83": {
-      "file": "crates/logging/src/tests.rs",
-      "line": 197,
       "rule_id": ""
     },
     "ee61fbfe98a224c657752ee57382530fd8872cd279bf4d135645e675e8f87415": {
