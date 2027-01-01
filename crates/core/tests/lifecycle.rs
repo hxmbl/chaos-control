@@ -109,6 +109,7 @@ async fn unresponsive_notifies_nothing_until_pinged() {
         WakeReason::Mention,
         WakeReason::ReplyToMe,
         WakeReason::Everyone,
+        WakeReason::ReviewRequest,
     ] {
         assert_eq!(
             h.core

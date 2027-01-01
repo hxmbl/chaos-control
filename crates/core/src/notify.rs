@@ -164,6 +164,7 @@ pub fn compose(
                 WakeReason::ReplyToMe => "replied to you",
                 WakeReason::Everyone => "pinged @everyone/@all",
                 WakeReason::Broadcast => "posted a message",
+                WakeReason::ReviewRequest => "asked you for a review",
             };
             format!("{} {how}", author_label(store, m))
         })

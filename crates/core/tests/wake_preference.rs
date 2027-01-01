@@ -113,6 +113,7 @@ async fn the_preference_gates_broadcasts_but_not_pings() {
         WakeReason::Mention,
         WakeReason::ReplyToMe,
         WakeReason::Everyone,
+        WakeReason::ReviewRequest,
     ] {
         assert_eq!(
             h.core
@@ -132,6 +133,7 @@ async fn the_preference_gates_broadcasts_but_not_pings() {
         WakeReason::Mention,
         WakeReason::ReplyToMe,
         WakeReason::Everyone,
+        WakeReason::ReviewRequest,
     ] {
         assert_eq!(
             h.core

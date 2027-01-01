@@ -228,6 +228,11 @@ pub enum WakeReason {
     Everyone,
     /// A new message in the channel. Wakes, but creates no reply obligation.
     Broadcast,
+    /// A blocked claim asked an eligible different-model agent for review
+    /// (STRM-1019). Like a ping it wakes a sleeping agent and retries an
+    /// unresponsive one, but it creates no reply obligation: the review
+    /// itself is the answer.
+    ReviewRequest,
 }
 
 impl WakeReason {
@@ -237,6 +242,7 @@ impl WakeReason {
             WakeReason::ReplyToMe => "reply",
             WakeReason::Everyone => "everyone",
             WakeReason::Broadcast => "broadcast",
+            WakeReason::ReviewRequest => "review",
         }
     }
 
@@ -247,6 +253,7 @@ impl WakeReason {
             // "permission": they woke without a reply obligation, like this.
             "everyone" | "permission" => WakeReason::Everyone,
             "broadcast" => WakeReason::Broadcast,
+            "review" => WakeReason::ReviewRequest,
             _ => WakeReason::Mention,
         }
     }
@@ -257,13 +264,16 @@ impl WakeReason {
     }
 
     /// An explicit ping: the message is addressed at this agent (or at the
-    /// whole room on a human's word). A ping wakes a sleeping agent and, in
-    /// error mode, is what makes the harness try again; plain broadcasts
-    /// never do.
+    /// whole room on a human's word), or the room is asking it for a review
+    /// (STRM-1019). A ping wakes a sleeping agent and, in error mode, is what
+    /// makes the harness try again; plain broadcasts never do.
     pub fn is_ping(self) -> bool {
         matches!(
             self,
-            WakeReason::Mention | WakeReason::ReplyToMe | WakeReason::Everyone
+            WakeReason::Mention
+                | WakeReason::ReplyToMe
+                | WakeReason::Everyone
+                | WakeReason::ReviewRequest
         )
     }
 }

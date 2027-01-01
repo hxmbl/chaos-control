@@ -457,7 +457,12 @@ never wake anyone, like claims.
   room (who is asking, why the gate is blocked, eligible different-model
   reviewers, or the no-reviewer / unidentified-model case) and publishes
   `CoreEvent::ReviewRequested` for the app's claim panel; the request is
-  runtime state cleared when the claim episode ends (STRM-1019).
+  runtime state cleared when the claim episode ends (STRM-1019). Each
+  eligible reviewer is woken like an explicit ping (a sleeping or idle
+  agent starts a turn, an unresponsive one retries; `WakeReason::ReviewRequest`
+  creates no reply obligation — the review itself is the answer). A repeat
+  blocked attempt for the same claim with the same eligible set posts and
+  wakes nothing again; a changed eligible set or claim episode does.
 - **Seen again.** Message views carry `reviews` with the model pair
   (`reviewer_model`, `author_model`, `model_pair` and in the summary);
   `chat_context` lists the channel's 10 newest with summaries
@@ -1057,7 +1062,9 @@ precedence is `Unresponsive > global Sleeping > chat Sleeping`
   also failing reports `Unresponsive`.
 - New agents start globally `Sleeping` (STRM-670); a first ping wakes them.
 - **Reactions never wake anyone** (see Reactions); a sleeping agent sees
-  them next time it reads.
+  them next time it reads. A blocked claim's review request is the other
+  explicit wake: it reaches eligible different-model reviewers like a ping
+  (STRM-1019), without creating a reply obligation.
 
 Presence is one line for the Agent Status tooltip. A red agent's reason wins;
 otherwise a busy agent shows `chat_status`, then `working: <activity>`, then
