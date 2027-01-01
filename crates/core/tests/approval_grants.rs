@@ -419,3 +419,87 @@ async fn card_always_grant_is_agent_scoped_revocable_and_protected_still_asks() 
         .unwrap();
     wait_outcomes(&h, "bot", 3).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_grant_on_one_file_does_not_auto_allow_another_file() {
+    // STRM-1095: "Always allow" on one file edit must stay scoped to that
+    // file. Before the fix the stored rule matched every grantable ACP
+    // operation for the agent (action_kind = acp_permission, no target).
+    let mut h = Harness::new().await;
+    let edit_a = permission_kind(
+        "Edit a",
+        "edit",
+        "Write",
+        json!({"path": "src/grant_scope_a.rs"}),
+    );
+    let edit_b = permission_kind(
+        "Edit b",
+        "edit",
+        "Write",
+        json!({"path": "src/grant_scope_b.rs"}),
+    );
+    let edit_a_again = edit_a.clone();
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                {"steps": [edit_a, {"text": "a1"}]},
+                {"steps": [edit_b, {"text": "b"}]},
+                {"steps": [edit_a_again, {"text": "a2"}]}
+            ]})),
+        )
+        .await;
+
+    // Turn 1: edit A asks; Always stores a path-scoped rule.
+    h.say("@bot edit file a").await;
+    let asked = h
+        .wait_for(
+            "edit A asks",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    let request_a = approval_request(&asked).unwrap().clone();
+    assert!(request_a.grantable, "unprotected file edit is grantable");
+    h.core
+        .resolve_approval(&request_a.cc_request_id, "grant:always")
+        .unwrap();
+    wait_outcomes(&h, "bot", 1).await;
+
+    let rules = h.core.approval_rules().unwrap();
+    assert_eq!(rules.len(), 1);
+    let targets = rules[0]
+        .path_targets
+        .clone()
+        .expect("file-op Always grant stores path targets");
+    assert!(
+        targets.iter().any(|t| t.ends_with("grant_scope_a.rs")),
+        "rule must name the granted file, got {targets:?}"
+    );
+
+    // Turn 2: a different file still raises a card.
+    h.say("@bot edit file b").await;
+    let asked_b = h
+        .wait_for(
+            "edit B asks",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    let request_b = approval_request(&asked_b).unwrap().clone();
+    assert!(request_b.grantable);
+    h.core
+        .resolve_approval(&request_b.cc_request_id, "grant:once")
+        .unwrap();
+    wait_outcomes(&h, "bot", 2).await;
+
+    // Turn 3: the granted file is answered by the stored rule with no card.
+    h.say("@bot edit file a again").await;
+    let outcomes = wait_outcomes(&h, "bot", 3).await;
+    assert_eq!(outcomes.len(), 3, "every permission ask got a reply");
+    let hits = h.core.approval_rule_hits().await.unwrap();
+    let rule_id = rules[0].id.clone();
+    assert_eq!(
+        hits.iter().filter(|hit| hit.rule_id == rule_id).count(),
+        1,
+        "the repeat A edit was auto-allowed by the path-scoped rule, and B was not"
+    );
+}
