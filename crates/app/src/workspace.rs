@@ -519,6 +519,10 @@ impl Render for Workspace {
                     );
                 }
             }))
+            .on_action(cx.listener(|this, _: &crate::OpenSettings, window, cx| {
+                this.pane
+                    .update(cx, |p, cx| p.open(model::PaneContent::Settings, window, cx));
+            }))
             .size_full()
             .relative()
             .flex()
@@ -1138,6 +1142,14 @@ fn resize_handles() -> impl Iterator<Item = gpui::AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_settings_action_is_named() {
+        use gpui::Action as _;
+        // STRM-1027: settings shortcut is wired as a menu item + cmd-,
+        // The action must be discoverable by name for GPUI to dispatch it.
+        assert_eq!(crate::OpenSettings.name(), "chaos_control::OpenSettings",);
+    }
 
     #[test]
     fn tab_accepts_a_suggestion_before_traversing_focus() {
