@@ -64,5 +64,15 @@ fn always_writes_file_and_captures_recent_lines() {
     let state = std::fs::read_to_string(dir.join("session.state")).unwrap();
     assert_eq!(state.trim(), "clean");
 
+    // STRM-1095: log dir/files are owner-private on unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700, "log dir mode");
+        assert_eq!(mode(&path), 0o600, "log file mode");
+        assert_eq!(mode(&dir.join("session.state")), 0o600, "marker mode");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
