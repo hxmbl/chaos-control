@@ -61,6 +61,9 @@ struct AgentRow {
     /// static `working` text is replaced by the cycling working-word
     /// animation (STRM-1115).
     working_now: bool,
+    /// When the harness last reported in for this agent in this channel
+    /// (STRM-1120): the working line counts quiet time from here.
+    last_activity: Option<Instant>,
     /// The tooltip: identity, state, aliases and unread counts.
     label: String,
     removable: bool,
@@ -545,6 +548,7 @@ impl Render for RightSidebar {
                     .map(SharedString::from)
                     .collect();
                 let working = working_line(&activity, a.presence.as_deref(), a.state);
+                let last_activity = self.store.read(cx).agent_activity_at(channel, a.id);
                 let mut label = a.status_line();
                 let nicks = self.store.read(cx).agent_nicknames(a.id);
                 if !nicks.is_empty() {
@@ -571,6 +575,7 @@ impl Render for RightSidebar {
                     state: a.state,
                     working,
                     working_now: working_ids.contains(&a.id),
+                    last_activity,
                     label,
                     removable: a.removable,
                 };
@@ -1155,6 +1160,7 @@ impl Render for RightSidebar {
                                                                         word_style.clone(),
                                                                         t.muted,
                                                                         t.ink,
+                                                                        row.last_activity,
                                                                     ))
                                                                 },
                                                             )
@@ -1298,6 +1304,7 @@ mod tests {
                     style,
                     theme.muted,
                     theme.ink,
+                    None,
                 ))
         }
     }
