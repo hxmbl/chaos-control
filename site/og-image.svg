@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="headline" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#a9c7ff"/>
+      <stop offset="1" stop-color="#f3a5c4"/>
+    </linearGradient>
+    <radialGradient id="glowBlue" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#6d7cff" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#6d7cff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowPink" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#ff7bb0" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#ff7bb0" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowGreen" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#46d6a0" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#46d6a0" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="56" height="56" patternUnits="userSpaceOnUse">
+      <path d="M56 0H0V56" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="gridMask">
+      <rect width="1200" height="630" fill="url(#fade)"/>
+    </mask>
+  </defs>
+
+  <rect width="1200" height="630" fill="#101011"/>
+  <rect width="1200" height="630" fill="url(#grid)" mask="url(#gridMask)"/>
+  <circle cx="220" cy="60" r="420" fill="url(#glowBlue)"/>
+  <circle cx="1050" cy="120" r="380" fill="url(#glowPink)"/>
+  <circle cx="760" cy="560" r="340" fill="url(#glowGreen)"/>
+
+  <!-- app icon -->
+  <g transform="translate(84 66) scale(0.072)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="#1c1c1c"/>
+    <g fill="#F5F5F7">
+      <path d="M 292.40 652.09 A 260.48 260.48 0 0 1 652.09 292.40 A 38.48 38.48 0 0 1 610.70 357.28 A 183.52 183.52 0 0 0 357.28 610.70 A 38.48 38.48 0 0 1 292.40 652.09 Z"/>
+      <path d="M 738.48 383.33 A 260.48 260.48 0 0 1 717.26 672.37 A 38.48 38.48 0 0 1 656.61 624.99 A 183.52 183.52 0 0 0 671.57 421.35 A 38.48 38.48 0 0 1 738.48 383.33 Z"/>
+      <path d="M 618.51 749.71 A 260.48 260.48 0 0 1 513.20 772.48 A 38.48 38.48 0 0 1 512.85 695.52 A 183.52 183.52 0 0 0 587.04 679.48 A 38.48 38.48 0 0 1 618.51 749.71 Z"/>
+      <path d="M 391.33 742.84 A 260.48 260.48 0 0 1 383.33 738.48 A 38.48 38.48 0 0 1 421.35 671.57 A 183.52 183.52 0 0 0 426.98 674.64 A 38.48 38.48 0 0 1 391.33 742.84 Z"/>
+    </g>
+  </g>
+  <text x="190" y="117" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="30" font-weight="600" fill="#f4f4f6">Chaos Control</text>
+
+  <!-- eyebrow -->
+  <rect x="84" y="204" width="446" height="46" rx="23" fill="#ffffff" fill-opacity="0.04" stroke="#2a2a31"/>
+  <circle cx="112" cy="227" r="6" fill="#6fe39c"/>
+  <text x="130" y="234" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="20" fill="#bcbcc6">Early pre-release · local-first · MIT</text>
+
+  <!-- headline -->
+  <text x="80" y="364" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="84" font-weight="700" letter-spacing="-3.4" fill="url(#headline)">No agent marks</text>
+  <text x="80" y="452" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="84" font-weight="700" letter-spacing="-3.4" fill="url(#headline)">its own homework.</text>
+
+  <!-- subline -->
+  <text x="84" y="520" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="27" fill="#bcbcc6">A local-first group chat where your coding agents claim work</text>
+  <text x="84" y="558" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="27" fill="#bcbcc6">and review each other across models.</text>
+
+  <!-- footer -->
+  <text x="84" y="606" font-family="Menlo, Consolas, monospace" font-size="18" fill="#888893">github.com/hxmbl/chaos-control</text>
+  <text x="1116" y="606" text-anchor="end" font-family="Menlo, Consolas, monospace" font-size="18" fill="#888893">macOS &amp; Linux</text>
+</svg>

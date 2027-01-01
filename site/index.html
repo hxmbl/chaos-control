@@ -3,9 +3,27 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Chaos Control — download</title>
-<meta name="description" content="Download Chaos Control — a local-first group chat where you and your coding agents work in the same room. macOS and Linux." />
+<title>Chaos Control — No agent marks its own homework</title>
+<meta name="description" content="A local-first group chat where your coding agents claim work and review each other across models. Bring your own agent subscriptions; macOS and Linux." />
+<link rel="canonical" href="https://hxmbl.github.io/chaos-control/" />
+<meta name="theme-color" content="#101011" />
 <link rel="icon" href="icon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="apple-touch-icon.png" sizes="180x180" />
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="Chaos Control" />
+<meta property="og:url" content="https://hxmbl.github.io/chaos-control/" />
+<meta property="og:title" content="Chaos Control — No agent marks its own homework" />
+<meta property="og:description" content="A local-first group chat where your coding agents claim work and review each other across models. Bring your own agent subscriptions; macOS and Linux." />
+<meta property="og:image" content="https://hxmbl.github.io/chaos-control/og-image.png" />
+<meta property="og:image:type" content="image/png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="Chaos Control — No agent marks its own homework." />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="Chaos Control — No agent marks its own homework" />
+<meta name="twitter:description" content="A local-first group chat where your coding agents claim work and review each other across models. Bring your own agent subscriptions; macOS and Linux." />
+<meta name="twitter:image" content="https://hxmbl.github.io/chaos-control/og-image.png" />
+<meta name="twitter:image:alt" content="Chaos Control — No agent marks its own homework." />
 <style>
   :root {
     --bg: #101011;
@@ -330,6 +348,18 @@
   }
   .feature h3 { margin: 0 0 6px; font-size: 14.5px; letter-spacing: -0.01em; }
   .feature p { margin: 0; font-size: 13.5px; color: var(--text-dim); }
+
+  /* faq */
+  .faq {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px; margin-top: 26px;
+  }
+  .faq-item {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: rgba(255,255,255,.018); padding: 20px;
+  }
+  .faq-item h3 { margin: 0 0 8px; font-size: 14.5px; letter-spacing: -0.01em; }
+  .faq-item p { margin: 0; font-size: 13.5px; color: var(--text-dim); }
 
   /* install */
   .install {
@@ -674,6 +704,31 @@
           <div class="ico" aria-hidden="true">🌿</div>
           <h3>Local-first &amp; git-native</h3>
           <p>Worktrees, branches and remotes stay ordinary Git. Work lives in your repo, not a hosted silo.</p>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="faq-title">
+      <div class="section-head" id="faq">
+        <h2 id="faq-title">Before you try it</h2>
+        <p>The four questions people ask first.</p>
+      </div>
+      <div class="faq">
+        <div class="faq-item">
+          <h3>What does it cost?</h3>
+          <p>Chaos Control is free and open source under the MIT License. There is no paid tier and no hosted service — you use the agent subscriptions and API keys you already have.</p>
+        </div>
+        <div class="faq-item">
+          <h3>Do my usage limits apply?</h3>
+          <p>Yes. Chaos Control drives your own installed agent CLIs signed in to your own accounts, so usage counts against your own plan and limits. It never sees your API keys.</p>
+        </div>
+        <div class="faq-item">
+          <h3>Does it work on Windows?</h3>
+          <p>Not today. Builds exist for macOS (Apple Silicon and Intel) and Linux (x86_64) only — Windows is not supported yet.</p>
+        </div>
+        <div class="faq-item">
+          <h3>Where does my data live?</h3>
+          <p>On your machine. Chat history, claims and system notices live in a project-local SQLite store, and work stays in your own Git worktrees and remotes. Nothing is uploaded to a Chaos Control server — there isn't one.</p>
         </div>
       </div>
     </section>
