@@ -475,6 +475,11 @@ async fn always_grant_on_one_file_does_not_auto_allow_another_file() {
         targets.iter().any(|t| t.ends_with("grant_scope_a.rs")),
         "rule must name the granted file, got {targets:?}"
     );
+    assert_eq!(
+        rules[0].operation_kind.as_deref(),
+        Some("edit"),
+        "the grant also remembers the file operation kind"
+    );
 
     // Turn 2: a different file still raises a card.
     h.say("@bot edit file b").await;

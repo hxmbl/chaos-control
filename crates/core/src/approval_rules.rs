@@ -124,6 +124,12 @@ pub struct ApprovalRule {
     /// rules, settings patterns and legacy rows); `Some([])` matches nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_targets: Option<Vec<String>>,
+    /// The file operation kind (`edit`/`delete`/`move`/…) a card file-op grant
+    /// is scoped to, from the request context's `operation_kind`. `None` means
+    /// no operation constraint (command rules and adapters that don't report
+    /// one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_kind: Option<String>,
     pub created_at: Millis,
     /// `card` for a grant chosen on the approval card, `settings` for a rule
     /// typed in Settings or added through the API.
@@ -218,6 +224,18 @@ impl ApprovalRule {
                 return false;
             }
         }
+        // A file-op grant also remembers the operation the card showed: an
+        // Always-allow for an edit on a.rs must not license deleting it.
+        if let Some(kind) = &self.operation_kind {
+            let candidate = request
+                .context
+                .as_ref()
+                .and_then(|c| c.get("operation_kind"))
+                .and_then(Value::as_str);
+            if candidate != Some(kind.as_str()) {
+                return false;
+            }
+        }
         true
     }
 
@@ -268,6 +286,7 @@ pub struct RuleSpec {
     pub command_exact: Option<String>,
     pub command_pattern: Option<String>,
     pub path_targets: Option<Vec<String>>,
+    pub operation_kind: Option<String>,
     pub source: String,
     pub source_request_id: Option<String>,
 }
@@ -287,6 +306,7 @@ impl RuleSpec {
             command_exact: self.command_exact,
             command_pattern: self.command_pattern,
             path_targets: self.path_targets,
+            operation_kind: self.operation_kind,
             created_at: now,
             source: self.source,
             source_request_id: self.source_request_id,
@@ -513,11 +533,12 @@ pub fn rule_spec_from_request(
     }
     let command_exact = extract_command(request);
     // File operations carry no command: bind the grant to the exact exposed
-    // target paths so "Always allow" remembers this step, not every later
-    // edit/delete/move (STRM-1095). `grants_apply_to` guarantees targets are
-    // present when there is no command; fail closed anyway.
-    let path_targets = match &command_exact {
-        Some(_) => None,
+    // target paths AND the operation kind so "Always allow" remembers this
+    // step, not every later edit/delete/move on the same file (STRM-1095).
+    // `grants_apply_to` guarantees targets are present when there is no
+    // command; fail closed anyway.
+    let (path_targets, operation_kind) = match &command_exact {
+        Some(_) => (None, None),
         None => {
             let targets = path_classification(request)
                 .map(|c| c.targets)
@@ -528,7 +549,13 @@ pub fn rule_spec_from_request(
                         .into(),
                 );
             }
-            Some(targets)
+            let kind = request
+                .context
+                .as_ref()
+                .and_then(|c| c.get("operation_kind"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            (Some(targets), kind)
         }
     };
     let spec = RuleSpec {
@@ -547,6 +574,7 @@ pub fn rule_spec_from_request(
         command_exact,
         command_pattern: None,
         path_targets,
+        operation_kind,
         source: "card".into(),
         source_request_id: Some(request.cc_request_id.as_str().to_string()),
     };
@@ -1120,6 +1148,9 @@ pub fn display_rule(rule: &ApprovalRule) -> String {
     if let Some(pattern) = &rule.command_pattern {
         parts.push(format!("pattern `{pattern}`"));
     }
+    if let Some(kind) = &rule.operation_kind {
+        parts.push(format!("file-op {kind}"));
+    }
     if let Some(paths) = &rule.path_targets {
         let shown: Vec<&str> = paths.iter().map(String::as_str).take(3).collect();
         let more = paths.len().saturating_sub(shown.len());
@@ -1196,6 +1227,7 @@ mod tests {
             command_exact: None,
             command_pattern: Some(pattern.to_string()),
             path_targets: None,
+            operation_kind: None,
             source: "settings".into(),
             source_request_id: None,
         }
@@ -1483,8 +1515,8 @@ mod tests {
     }
 
     #[test]
-    fn card_file_grant_binds_to_exact_targets() {
-        let file_request = |targets: &[&str]| {
+    fn card_file_grant_binds_to_exact_targets_and_operation() {
+        let file_request = |targets: &[&str], op: &str| {
             let mut req = request("acp_permission", None, None);
             let classification = PathClassification {
                 decision: crate::protected_paths::PathDecision::Allow,
@@ -1492,11 +1524,14 @@ mod tests {
                 targets: targets.iter().map(|s| s.to_string()).collect(),
                 matched: vec![],
             };
-            req.context = Some(serde_json::json!({ "path_policy": classification }));
+            req.context = Some(serde_json::json!({
+                "path_policy": classification,
+                "operation_kind": op,
+            }));
             req
         };
 
-        let a = file_request(&["/work/src/a.rs"]);
+        let a = file_request(&["/work/src/a.rs"], "edit");
         assert!(grants_apply_to(&a), "an exposed file target is grantable");
         let spec = rule_spec_from_request(RuleAction::Allow, RuleScope::Agent, &a).unwrap();
         assert_eq!(
@@ -1504,19 +1539,23 @@ mod tests {
             Some(vec!["/work/src/a.rs".to_string()]),
             "file grants remember the exact target"
         );
+        assert_eq!(spec.operation_kind.as_deref(), Some("edit"));
         assert_eq!(spec.command_exact, None);
         let rule = spec.into_rule(1);
 
-        // The same target is covered; any other path asks again.
-        assert!(rule.matches(&file_request(&["/work/src/a.rs"])));
-        assert!(!rule.matches(&file_request(&["/work/src/b.rs"])));
+        // The same target and operation are covered.
+        assert!(rule.matches(&file_request(&["/work/src/a.rs"], "edit")));
+        // Another operation on the same path asks again (edit ≠ delete).
+        assert!(!rule.matches(&file_request(&["/work/src/a.rs"], "delete")));
+        // Any other path asks again.
+        assert!(!rule.matches(&file_request(&["/work/src/b.rs"], "edit")));
         // A later multi-target ask that adds a new path is not covered.
-        assert!(!rule.matches(&file_request(&["/work/src/a.rs", "/work/src/b.rs"])));
+        assert!(!rule.matches(&file_request(&["/work/src/a.rs", "/work/src/b.rs"], "edit")));
         // A request exposing no target cannot be matched by a path-scoped rule.
-        assert!(!rule.matches(&file_request(&[])));
+        assert!(!rule.matches(&file_request(&[], "edit")));
         // And a file request with no exposed target is not grantable at all, so
         // no broad kind-only rule can be remembered for it.
-        assert!(!grants_apply_to(&file_request(&[])));
+        assert!(!grants_apply_to(&file_request(&[], "edit")));
     }
 
     #[test]
