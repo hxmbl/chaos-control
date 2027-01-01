@@ -327,6 +327,19 @@ pub struct ChatStore {
     /// Increments per catalogue request, so a slow answer cannot overwrite a
     /// newer one after a project switch.
     chat_catalog_seq: u64,
+    /// Per-channel brand scan cache (STRM-1107): how many leading messages
+    /// were scanned and the distinct brands seen. Reset when the log shrinks.
+    brand_cache: HashMap<Id, BrandScan>,
+}
+
+/// Cached result of scanning one channel log for agent brands.
+#[derive(Clone, Debug, Default)]
+struct BrandScan {
+    scanned: usize,
+    brands: Vec<model::Brand>,
+    /// An agent author was not in the workspace yet when scanned; rescan from
+    /// the start next time so its brand is picked up once known.
+    unresolved: bool,
 }
 
 /// One emoji under a message: how many put it there and who.
@@ -909,6 +922,7 @@ impl ChatStore {
             chat_catalog: Vec::new(),
             archived_catalog: Vec::new(),
             chat_catalog_seq: 0,
+            brand_cache: HashMap::new(),
         }
     }
 
@@ -1191,6 +1205,46 @@ impl ChatStore {
         .detach();
     }
 
+    /// Distinct agent brands in a channel, reusing the previous scan and only
+    /// looking at messages that arrived since (STRM-1107). A cached scan is
+    /// discarded when the log shrinks (project switch) or an agent author was
+    /// not resolvable yet.
+    fn channel_brands(&mut self, cid: Id) -> Vec<model::Brand> {
+        let Some(log) = self.logs.get(&cid) else {
+            return Vec::new();
+        };
+        let len = log.len();
+        let (scanned, mut brands, mut unresolved) = match self.brand_cache.get(&cid) {
+            Some(cache) if cache.scanned <= len && !cache.unresolved => {
+                (cache.scanned, cache.brands.clone(), false)
+            }
+            _ => (0, Vec::new(), false),
+        };
+        for i in scanned..len {
+            if let Some(msg) = log.get(i)
+                && let model::Author::Agent(id) = msg.author
+            {
+                match self.workspace.agent(id) {
+                    Some(agent) => {
+                        if !brands.contains(&agent.brand) {
+                            brands.push(agent.brand);
+                        }
+                    }
+                    None => unresolved = true,
+                }
+            }
+        }
+        self.brand_cache.insert(
+            cid,
+            BrandScan {
+                scanned: len,
+                brands: brands.clone(),
+                unresolved,
+            },
+        );
+        brands
+    }
+
     /// Folds workspace chats into sidebar groups. v1 maps one chat to one
     /// channel target; unread marks are only known for the open project.
     fn apply_chat_catalog(
@@ -1246,22 +1300,7 @@ impl ChatStore {
                         .find_map(|i| log.get(i).map(|m| m.sent_at))
                 })
                 .or(Some(chat.created_at / 1000));
-            let agents: Vec<model::Brand> = self
-                .logs
-                .get(&cid)
-                .map(|log| {
-                    let mut brands = Vec::new();
-                    for msg in log.snapshot().iter() {
-                        if let model::Author::Agent(id) = msg.author
-                            && let Some(agent) = self.workspace.agent(id)
-                            && !brands.contains(&agent.brand)
-                        {
-                            brands.push(agent.brand);
-                        }
-                    }
-                    brands
-                })
-                .unwrap_or_default();
+            let agents = self.channel_brands(cid);
             // Archived grouping is per-room (chat.archived_at), not project-level.
             let is_archived = chat.archived_at.is_some();
             project_chats
@@ -4723,6 +4762,36 @@ impl ChatStore {
         .detach();
     }
 
+    /// Unarchives one individually archived room (STRM-1106): clears the
+    /// chat's `archived_at` without touching the project. Called from the
+    /// Archived section of the sidebar; no confirm needed.
+    pub fn unarchive_chat(&mut self, project_id: &str, channel: Id, cx: &mut Context<Self>) {
+        let Some(link) = self
+            .core
+            .as_ref()
+            .map(|a| &a.link)
+            .or(self.no_project_core.as_ref())
+        else {
+            return;
+        };
+        let core = link.core.clone();
+        let Some(project_id_owned) = ct::ProjectId::parse(project_id) else {
+            return;
+        };
+        let channel_owned = ct::ChannelId(channel.0.into());
+        cx.spawn(async move |this, cx| {
+            let result = core.unarchive_chat(project_id_owned, channel_owned).await;
+            this.update(cx, |store, cx| {
+                if let Ok(true) = result {
+                    store.refresh_chats(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Unarchives a project (STRM-951): restores it to the project lists.
     /// Called from the Archived section of the sidebar; no confirm needed.
     pub fn unarchive_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -7566,6 +7635,85 @@ mod apply_core_event_tests {
             matches!(sink.events.as_slice(), [StoreEvent::Reactions { channel, rows }] if *channel == app_channel && rows == &vec![0])
         );
         assert_eq!(sink.notifies, 1);
+    }
+
+    #[test]
+    fn channel_brands_are_cached_and_rescanned_when_needed() {
+        let app_channel = Id(10);
+        let mut store = store_with_main(app_channel);
+        let agent = |id: u32, brand: model::Brand| model::Agent {
+            id: Id(id),
+            name: Arc::from("bot"),
+            brand,
+            state: AgentState::Sleeping,
+            presence: None,
+            harness: None,
+            model: None,
+            removable: false,
+        };
+        let msg = |id: u32, author: Id| model::Message {
+            id: Id(id),
+            author: Author::Agent(author),
+            sent_at: 1,
+            body: Arc::from("hi"),
+            reply_to: None,
+            stance: None,
+        };
+        store.workspace.agents.push(agent(5, model::Brand::Claude));
+
+        store
+            .logs
+            .get_mut(&app_channel)
+            .unwrap()
+            .extend([msg(1, Id(5))]);
+        assert_eq!(
+            store.channel_brands(app_channel),
+            vec![model::Brand::Claude]
+        );
+        assert_eq!(store.brand_cache[&app_channel].scanned, 1);
+
+        // A new message by a known agent only scans the new tail.
+        store
+            .logs
+            .get_mut(&app_channel)
+            .unwrap()
+            .extend([msg(2, Id(5))]);
+        assert_eq!(
+            store.channel_brands(app_channel),
+            vec![model::Brand::Claude]
+        );
+        assert_eq!(store.brand_cache[&app_channel].scanned, 2);
+
+        // An unknown agent leaves the cache unresolved so it is picked up
+        // once the workspace knows the agent.
+        store
+            .logs
+            .get_mut(&app_channel)
+            .unwrap()
+            .extend([msg(3, Id(7))]);
+        assert_eq!(
+            store.channel_brands(app_channel),
+            vec![model::Brand::Claude]
+        );
+        assert!(store.brand_cache[&app_channel].unresolved);
+        store.workspace.agents.push(agent(7, model::Brand::OpenAi));
+        assert_eq!(
+            store.channel_brands(app_channel),
+            vec![model::Brand::Claude, model::Brand::OpenAi]
+        );
+        assert!(!store.brand_cache[&app_channel].unresolved);
+
+        // A shorter log (project switch) invalidates the scan.
+        store.logs.insert(app_channel, model::ChannelLog::default());
+        store
+            .logs
+            .get_mut(&app_channel)
+            .unwrap()
+            .extend([msg(4, Id(7))]);
+        assert_eq!(
+            store.channel_brands(app_channel),
+            vec![model::Brand::OpenAi]
+        );
     }
 
     #[test]

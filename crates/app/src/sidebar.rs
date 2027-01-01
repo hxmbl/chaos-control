@@ -22,6 +22,14 @@ const ROOM_ROW: f32 = 62.;
 /// A section header ("Active", "Archived").
 const SECTION_ROW: f32 = 28.;
 
+/// What put a row in the Archived section: the room itself (STRM-1106), or
+/// its whole project (STRM-951). The row's unarchive action matches the scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveScope {
+    Room,
+    Project,
+}
+
 /// Formats how long since a room last moved ("20s", "5m", "30m", "9d").
 fn format_age(last_secs: Option<u64>) -> String {
     let Some(last) = last_secs else {
@@ -41,6 +49,20 @@ fn format_age(last_secs: Option<u64>) -> String {
     } else {
         format!("{}d", elapsed / 86400)
     }
+}
+
+/// Latest timestamp for a room's age: the loaded log's last message when
+/// there is one, else the catalog's `last_moved` (STRM-1107). Reading only the
+/// tail keeps the row O(1) while staying live as messages arrive, instead of
+/// freezing at the catalog build (Hx #2189).
+fn last_moved_from_log(log: Option<&model::ChannelLog>, fallback: Option<u64>) -> Option<u64> {
+    log.and_then(|log| {
+        log.len()
+            .checked_sub(1)
+            .and_then(|ix| log.get(ix))
+            .map(|message| message.sent_at)
+    })
+    .or(fallback)
 }
 
 /// Stable row id for a chat: channel numbers repeat in every project, so the
@@ -217,6 +239,35 @@ impl Sidebar {
             .child(icon(IconName::Archive, icons::SM, t.ink_soft))
     }
 
+    /// Hover-revealed unarchive button on an individually archived room row
+    /// (STRM-1106): clears that room's archive without touching the project.
+    fn unarchive_chat_button(
+        project_id: Arc<str>,
+        channel: model::Id,
+        row: usize,
+        tooltip: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = *cx.theme();
+        div()
+            .id(("unarchive-chat", row))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(size::CHIP)
+            .rounded(radius::SM)
+            .hover(|s| s.bg(t.selected))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.store.update(cx, |store, cx| {
+                    store.unarchive_chat(&project_id, channel, cx);
+                });
+            }))
+            .child(icon(IconName::ArrowClockwise, icons::SM, t.ink_soft))
+    }
+
     /// Hover-revealed unarchive button on an archived project row (STRM-951).
     fn unarchive_project_button(
         project_id: Arc<str>,
@@ -326,7 +377,7 @@ impl Sidebar {
         can_open: bool,
         age: Option<u64>,
         agents: &[model::Brand],
-        is_archived: bool,
+        archive: Option<ArchiveScope>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = *cx.theme();
@@ -334,28 +385,32 @@ impl Sidebar {
         let project_id = project.id.clone();
         let key = row_key(&project.id, Some(channel));
         let hovered = self.hovered_row == Some(key);
+        let is_archived = archive.is_some();
         let action_button = if hovered {
-            if is_archived {
-                Some(
-                    Self::unarchive_project_button(
-                        project.id.clone(),
-                        key,
-                        SharedString::from(format!("Unarchive project {}", project.name)),
-                        cx,
-                    )
-                    .into_any_element(),
+            Some(match archive {
+                Some(ArchiveScope::Project) => Self::unarchive_project_button(
+                    project.id.clone(),
+                    key,
+                    SharedString::from(format!("Unarchive project {}", project.name)),
+                    cx,
                 )
-            } else {
-                Some(
-                    Self::archive_project_button(
-                        project.id.clone(),
-                        key,
-                        SharedString::from(format!("Archive project {}", project.name)),
-                        cx,
-                    )
-                    .into_any_element(),
+                .into_any_element(),
+                Some(ArchiveScope::Room) => Self::unarchive_chat_button(
+                    project.id.clone(),
+                    channel,
+                    key,
+                    SharedString::from(format!("Unarchive room {}", chat.name)),
+                    cx,
                 )
-            }
+                .into_any_element(),
+                None => Self::archive_project_button(
+                    project.id.clone(),
+                    key,
+                    SharedString::from(format!("Archive project {}", project.name)),
+                    cx,
+                )
+                .into_any_element(),
+            })
         } else {
             None
         };
@@ -538,12 +593,12 @@ impl Render for Sidebar {
         };
 
         let mut active_rooms: Vec<(&ChatProject, ChatEntry, bool)> = Vec::new();
-        let mut archived_rooms: Vec<(&ChatProject, ChatEntry)> = Vec::new();
+        let mut archived_rooms: Vec<(&ChatProject, ChatEntry, ArchiveScope)> = Vec::new();
 
         for project in &catalog {
             for chat in &project.chats {
                 if chat.archived {
-                    archived_rooms.push((project, chat.clone()));
+                    archived_rooms.push((project, chat.clone(), ArchiveScope::Room));
                 } else {
                     let is_selected = project.current && chat.channel == selected;
                     active_rooms.push((project, chat.clone(), is_selected));
@@ -553,7 +608,7 @@ impl Render for Sidebar {
 
         for project in &archived {
             for chat in &project.chats {
-                archived_rooms.push((project, chat.clone()));
+                archived_rooms.push((project, chat.clone(), ArchiveScope::Project));
             }
         }
 
@@ -584,16 +639,11 @@ impl Render for Sidebar {
         rows.push(active_header.into_any_element());
 
         for (project, chat, is_selected) in rooms_to_show(&active_rooms, self.active_open) {
+            // Read just the log tail, not the whole log (STRM-1107): ages stay
+            // live as messages arrive and cost O(1) per row.
             let last_moved = {
                 let store = self.store.read(cx);
-                store
-                    .log(chat.channel)
-                    .and_then(|log| {
-                        (0..log.len())
-                            .rev()
-                            .find_map(|i| log.get(i).map(|m| m.sent_at))
-                    })
-                    .or(chat.last_moved)
+                last_moved_from_log(store.log(chat.channel), chat.last_moved)
             };
             let agents = &chat.agents[..];
             rows.push(
@@ -605,7 +655,7 @@ impl Render for Sidebar {
                     can_open,
                     last_moved,
                     agents,
-                    false,
+                    None,
                     cx,
                 )
                 .into_any_element(),
@@ -623,7 +673,7 @@ impl Render for Sidebar {
         rows.push(archived_header.into_any_element());
 
         if self.archived_open {
-            for (project, chat) in &archived_rooms {
+            for (project, chat, scope) in &archived_rooms {
                 let agents = &chat.agents[..];
                 rows.push(
                     self.render_chat(
@@ -634,7 +684,7 @@ impl Render for Sidebar {
                         false,
                         chat.last_moved,
                         agents,
-                        true,
+                        Some(*scope),
                         cx,
                     )
                     .into_any_element(),
@@ -766,6 +816,37 @@ mod tests {
         assert_eq!(format_age(Some(now - 1800)), "30m");
         assert_eq!(format_age(Some(now - 7200)), "2h");
         assert_eq!(format_age(Some(now - 86400 * 9)), "9d");
+    }
+
+    #[test]
+    fn room_age_reads_the_live_log_tail_and_falls_back_to_the_catalog() {
+        use model::{Author, ChannelLog, Id, Message};
+
+        let message = |sent_at: u64| Message {
+            id: Id(1),
+            author: Author::Human,
+            sent_at,
+            body: "hi".into(),
+            reply_to: None,
+            stance: None,
+        };
+
+        // No loaded log: the catalog's last_moved is the fallback.
+        assert_eq!(last_moved_from_log(None, Some(100)), Some(100));
+        assert_eq!(last_moved_from_log(None, None), None);
+
+        // An empty loaded log also falls back.
+        let empty = ChannelLog::default();
+        assert_eq!(last_moved_from_log(Some(&empty), Some(100)), Some(100));
+
+        // A loaded log's tail wins over the catalog value, keeping the age
+        // live even when the catalog was built earlier and is stale.
+        let mut log = ChannelLog::default();
+        log.extend([message(100), message(500)]);
+        assert_eq!(last_moved_from_log(Some(&log), Some(100)), Some(500));
+        // Once a longer log arrives, the newest tail timestamp wins.
+        log.extend([message(900)]);
+        assert_eq!(last_moved_from_log(Some(&log), Some(500)), Some(900));
     }
 
     fn room(id: u32, name: &str) -> ChatEntry {

@@ -5433,6 +5433,20 @@ pub fn unarchive_project_row(c: &Connection, id: &ProjectId) -> Result<bool> {
     Ok(changed > 0)
 }
 
+/// Restores an individually archived room in an active project (STRM-1106):
+/// clears the chat's `archived_at` without touching the project. Returns
+/// whether a row changed.
+pub fn unarchive_chat_row(c: &Connection, project: &ProjectId, channel: ChannelId) -> Result<bool> {
+    let changed = c.execute(
+        "UPDATE chats SET archived_at = NULL
+         WHERE archived_at IS NOT NULL
+           AND id IN (SELECT chat_id FROM chat_members
+                      WHERE project_id = ?1 AND channel_id = ?2)",
+        params![project.as_str(), channel.0],
+    )?;
+    Ok(changed > 0)
+}
+
 pub fn project_by_root_row(c: &Connection, root: &str) -> Result<Option<Project>> {
     c.query_row(
         &format!("SELECT {PROJECT_COLS} FROM projects WHERE root_path = ?1"),
@@ -8309,6 +8323,50 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn unarchiving_one_room_leaves_the_project_and_other_rooms_alone() {
+        let (mut s, main, _, _) = setup();
+        let p = pid(P1);
+        let other = s.ensure_channel(&p, "side", 1).unwrap();
+        // Mark both rooms archived individually.
+        s.tx::<_, rusqlite::Error>(|c| {
+            c.execute("UPDATE chats SET archived_at = 50", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let archived_at = |channel: ChannelId, chats: &[Chat]| {
+            chats
+                .iter()
+                .find(|chat| {
+                    chat.targets
+                        .first()
+                        .is_some_and(|t| t.project == p && t.channel == channel)
+                })
+                .unwrap()
+                .archived_at
+        };
+
+        assert!(
+            s.tx::<_, rusqlite::Error>(|c| unarchive_chat_row(c, &p, other.id))
+                .unwrap()
+        );
+        let chats = s.chats().unwrap();
+        assert_eq!(archived_at(other.id, &chats), None);
+        assert_eq!(archived_at(main.id, &chats), Some(50));
+        // The project itself was never archived.
+        assert!(s.project(&p).unwrap().unwrap().archived_at.is_none());
+        // Already active rooms and unknown channels are no-ops.
+        assert!(
+            !s.tx::<_, rusqlite::Error>(|c| unarchive_chat_row(c, &p, other.id))
+                .unwrap()
+        );
+        let unknown = ChannelId(9999);
+        assert!(
+            !s.tx::<_, rusqlite::Error>(|c| unarchive_chat_row(c, &p, unknown))
+                .unwrap()
+        );
     }
 
     #[test]
