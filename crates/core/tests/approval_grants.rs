@@ -1,53 +1,19 @@
 //! STRM-925 / STRM-1012: CC-owned approval grants, stored rules and the card
 //! choices. A card grant answers the harness once and remembers the rule in
-//! Chaos Control; protected paths and side-effect chat gates always ask and
-//! never accept a grant; command patterns must match every shell segment.
+//! Chaos Control; protected paths and delegated work always ask and never
+//! accept a grant; command patterns must match every shell segment.
 
 mod common;
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chaos_core::{
     approval::{ApprovalRequest, card_choices, exact_step},
     approval_rules::{RuleAction, RuleScope},
     engine::CoreEvent,
-    mcp::Scope,
-    types::MemberId,
 };
 use common::*;
 use serde_json::{Value, json};
-
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("cc-strm925-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let _ = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["init", "-q"])
-        .status();
-    root
-}
-
-async fn give_project_a_folder(h: &Harness, root: &Path) {
-    h.core
-        .ensure_project(project_id(), "Test", Some(root.to_str().unwrap()))
-        .await
-        .unwrap();
-}
-
-fn scope(h: &Harness, agent: MemberId) -> Scope {
-    Scope {
-        agent,
-        channel: h.main,
-        epoch: 0,
-    }
-}
 
 fn approval_request(event: &CoreEvent) -> Option<&ApprovalRequest> {
     match event {
@@ -452,59 +418,4 @@ async fn card_always_grant_is_agent_scoped_revocable_and_protected_still_asks() 
         .resolve_approval(&request.cc_request_id, "grant:once")
         .unwrap();
     wait_outcomes(&h, "bot", 3).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_party_side_effect_gates_always_ask_even_with_rules() {
-    let mut h = Harness::new().await;
-    let root = temp_root("chat-gate");
-    give_project_a_folder(&h, &root).await;
-    let author = h.agent("author", script(json!({"turns": []}))).await;
-    let reviewer = h.agent("reviewer", script(json!({"turns": []}))).await;
-    let author_scope = scope(&h, author.id);
-    let reviewer_scope = scope(&h, reviewer.id);
-    let task = h.say("task: gated review").await;
-    h.core
-        .tool(author_scope, "chat_claim", json!({"message_id": task.id.0}))
-        .await
-        .unwrap();
-    h.quiesce().await;
-    h.core
-        .apply_approval_rule_input("allow cargo test *")
-        .await
-        .unwrap();
-    h.core
-        .apply_approval_rule_input("deny *")
-        .await
-        .unwrap_err();
-
-    let core = h.core.clone();
-    let review = tokio::spawn(async move {
-        core.tool(
-            reviewer_scope,
-            "chat_review",
-            json!({"message_id": task.id.0, "outcome": "approve", "note": "ok"}),
-        )
-        .await
-    });
-    let event = h
-        .wait_for("review approval", |e| approval_request(e).is_some())
-        .await;
-    let request = approval_request(&event).unwrap().clone();
-    assert!(!request.grantable, "chat_mcp gates always ask");
-    let ids: Vec<String> = card_choices(&request)
-        .into_iter()
-        .map(|c| c.id.to_string())
-        .collect();
-    assert!(ids.iter().all(|id| !id.starts_with("grant:")), "{ids:?}");
-    assert!(
-        h.core
-            .resolve_approval(&request.cc_request_id, "grant:session")
-            .is_err()
-    );
-    h.core
-        .resolve_approval(&request.cc_request_id, "once")
-        .unwrap();
-    review.await.unwrap().unwrap();
-    let _ = std::fs::remove_dir_all(&root);
 }

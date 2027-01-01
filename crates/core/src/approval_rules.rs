@@ -5,9 +5,8 @@
 //! only ever receives a one-time answer. Rules are visible and revocable.
 //!
 //! Hard edges:
-//! - Protected paths (STRM-922) and first-party side-effect chat gates
-//!   (STRM-923) always ask. No rule or grant applies to them, even an explicit
-//!   allow rule.
+//! - Protected paths (STRM-922) always ask. No rule or grant applies to them,
+//!   even an explicit allow rule.
 //! - Grants never carry across a delegation (STRM-744): a request whose
 //!   context names a delegator is never auto-allowed and cannot be remembered.
 //! - Command patterns must match every shell segment (`&&`, `;`, pipes,
@@ -131,10 +130,10 @@ pub struct ApprovalRule {
 
 impl ApprovalRule {
     pub fn matches(&self, request: &ApprovalRequest) -> bool {
-        // Allow rules never apply to protected paths, side-effect gates or
-        // delegated requests. Deny/ask rules are restrictions and may match
-        // here; the broker only evaluates stored rules when `grants_apply_to`
-        // holds, so protected/chat/delegated gates always surface and ask.
+        // Allow rules never apply to protected paths or delegated requests.
+        // Deny/ask rules are restrictions and may match here; the broker only
+        // evaluates stored rules when `grants_apply_to` holds, so
+        // protected/delegated requests always surface and ask.
         if self.action == RuleAction::Allow && !grants_apply_to(request) {
             return false;
         }
@@ -396,10 +395,6 @@ pub(crate) fn path_classification(request: &ApprovalRequest) -> Option<PathClass
     serde_json::from_value(value.clone()).ok()
 }
 
-fn is_chat_mcp(request: &ApprovalRequest) -> bool {
-    request.provider.as_str() == "chat_mcp"
-}
-
 /// Whether a request's context says it belongs to delegated work (STRM-744).
 /// Grants never carry across a delegation: such requests always ask.
 pub fn is_delegated(request: &ApprovalRequest) -> bool {
@@ -419,9 +414,8 @@ pub fn is_delegated(request: &ApprovalRequest) -> bool {
 }
 
 /// The hard edges every mode and every grant must respect (STRM-921 principles,
-/// 922 protected paths, 923 side-effect chat gates, 744 delegation): the
-/// request is a first-party side-effect chat gate, delegated work, carries no
-/// path classification, has a protected/secret/unknown-path reason, or has any
+/// 922 protected paths, 744 delegation): the request is delegated work, carries
+/// no path classification, has a protected/secret/unknown-path reason, or has any
 /// exposed target matching a protected entry. When this is false the request
 /// always asks, in every execution mode.
 ///
@@ -431,9 +425,6 @@ pub fn is_delegated(request: &ApprovalRequest) -> bool {
 /// proof of exposure must check `targets` themselves (the STRM-920 mode gate
 /// does).
 pub fn hard_edges_clear(request: &ApprovalRequest) -> bool {
-    if is_chat_mcp(request) {
-        return false;
-    }
     if is_delegated(request) {
         return false;
     }
@@ -458,8 +449,8 @@ pub fn hard_edges_clear(request: &ApprovalRequest) -> bool {
 }
 
 /// Whether grants and stored allow rules may apply to this request at all.
-/// Protected paths (STRM-922), first-party side-effect gates (STRM-923),
-/// delegated work (STRM-744) and anything unclassified always ask.
+/// Protected paths (STRM-922), delegated work (STRM-744) and anything
+/// unclassified always ask.
 pub fn grants_apply_to(request: &ApprovalRequest) -> bool {
     if !hard_edges_clear(request) {
         return false;
@@ -1292,18 +1283,13 @@ mod tests {
     }
 
     #[test]
-    fn protected_and_chat_requests_are_never_grantable() {
+    fn protected_and_delegated_requests_are_never_grantable() {
         let protected = request(
             "acp_permission",
             Some("rm -rf .env"),
             Some(PathApprovalReason::ProtectedPath),
         );
         assert!(!grants_apply_to(&protected));
-        let chat = ApprovalRequest {
-            provider: ApprovalProvider::Other(Arc::from("chat_mcp")),
-            ..protected.clone()
-        };
-        assert!(!grants_apply_to(&chat));
         let command = request(
             "acp_permission",
             Some("cargo test --all"),

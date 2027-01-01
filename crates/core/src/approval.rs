@@ -273,8 +273,8 @@ pub struct CardChoice {
 /// A grantable request offers allow once / session / always plus the
 /// provider's reject choice: session and always are remembered by Chaos
 /// Control and the harness gets a one-time answer. Everything else (protected
-/// paths, side-effect chat gates, delegated work) shows only the provider's
-/// one-time choices, so it asks every time.
+/// paths, delegated work) shows only the provider's one-time choices, so it
+/// asks every time.
 pub fn card_choices(request: &ApprovalRequest) -> Vec<CardChoice> {
     if request.grantable {
         let mut choices = vec![
@@ -389,8 +389,8 @@ pub struct ApprovalRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
     /// Set by the broker when this request may be remembered as a CC-owned
-    /// grant (STRM-925). Protected paths, first-party side-effect gates and
-    /// delegated work leave this false and always ask.
+    /// grant (STRM-925). Protected paths and delegated work leave this false
+    /// and always ask.
     #[serde(default)]
     pub grantable: bool,
 }

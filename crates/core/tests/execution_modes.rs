@@ -1,6 +1,6 @@
 //! STRM-920 slice 1 + STRM-1010: execution modes wired into the ACP adapter
 //! through the approval broker. Modes only loosen the baseline for operations
-//! the 922/923/925 hard edges already consider safe — a hard edge always asks
+//! the STRM-922/744 hard edges already consider safe — a hard edge always asks
 //! in every mode, rules win in every mode, and unknown kinds fail closed.
 //! Tests pin the verified `(ACP v1, codex)` harness key through the same host
 //! config startup uses.

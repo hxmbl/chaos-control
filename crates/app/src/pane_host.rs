@@ -840,8 +840,8 @@ impl PaneHost {
 
     /// "Approval rules": CC-owned grants remembered from the approval card
     /// and command-pattern rules typed here (STRM-925). Visible and
-    /// revocable; protected paths and side-effect chat gates always ask no
-    /// matter what is listed here.
+    /// revocable; protected paths and delegated work always ask no matter
+    /// what is listed here.
     fn approval_rules_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.theme();
         let well = t.glass().well;
@@ -867,10 +867,11 @@ impl PaneHost {
                     })
                     .collect();
                 let now = if listed.is_empty() {
-                    "No stored grants or rules. Protected paths and side-effect chat tools always ask.".to_string()
+                    "No stored grants or rules. Protected paths and delegated work always ask."
+                        .to_string()
                 } else {
                     format!(
-                        "{}. Protected paths and side-effect chat tools still ask every time.",
+                        "{}. Protected paths and delegated work still ask every time.",
                         listed.join(" · ")
                     )
                 };
@@ -937,7 +938,7 @@ impl PaneHost {
     /// YOLO) mapped to the project scope override (STRM-920 slice 1). Only a
     /// human can change a mode — this pane is the app's surface, no MCP tool
     /// or agent path exists — and every change is audited. Protected paths,
-    /// side-effect chat gates and stored rules still ask in every mode.
+    /// delegated work and stored rules still ask in every mode.
     fn mode_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.theme();
         let well = t.glass().well;
@@ -970,7 +971,7 @@ impl PaneHost {
                     format!("{} mode change(s) audited", s.changes.len())
                 };
                 format!(
-                    "{current}; {changes}. Type `mode ask-all`, `mode accept-edits`, `mode yolo`, or `mode default` to clear. Only live-verified harnesses and protocol versions enforce these modes; unsupported harnesses have no verified mode enforcement and may use their native approval policy, so these settings (including Ask all) do not block their operations. For verified harnesses, protected paths, side-effect chat tools and stored rules still ask in every mode."
+                    "{current}; {changes}. Type `mode ask-all`, `mode accept-edits`, `mode yolo`, or `mode default` to clear. Only live-verified harnesses and protocol versions enforce these modes; unsupported harnesses have no verified mode enforcement and may use their native approval policy, so these settings (including Ask all) do not block their operations. For verified harnesses, protected paths, delegated work and stored rules still ask in every mode."
                 )
                 .into()
             }
@@ -1480,7 +1481,7 @@ fn approval_text(q: &model::ApprovalQuestion) -> String {
         );
     } else {
         text.push_str(
-            "\n\nThis always asks: protected paths, first-party side-effect chat tools and delegated work cannot be remembered as grants. Cancel sends no reply.",
+            "\n\nThis always asks: protected paths and delegated work cannot be remembered as grants. Cancel sends no reply.",
         );
     }
     text
