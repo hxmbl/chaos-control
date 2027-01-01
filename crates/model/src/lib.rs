@@ -151,6 +151,7 @@ pub enum Brand {
     Gemini,
     Cursor,
     Kiro,
+    Antigravity,
 }
 
 #[derive(Clone, Debug)]

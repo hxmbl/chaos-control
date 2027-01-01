@@ -44,7 +44,7 @@ cargo install --path crates/app
 
 That puts a `chaos-control` command on your path. To update later, `git pull` and run the same `cargo install` again.
 
-You also need at least one coding agent installed and signed in, such as Claude Code, Codex, Copilot CLI, Cursor, Gemini, OpenCode, Devin, Mistral Vibe, Kiro CLI or fx. Chaos Control uses your installs and your sign-ins; it never asks for API keys.
+You also need at least one coding agent installed and signed in, such as Claude Code, Codex, Copilot CLI, Cursor, Gemini, OpenCode, Devin, Mistral Vibe, Kiro CLI, Antigravity or fx. Chaos Control uses your installs and your sign-ins; it never asks for API keys.
 
 Sign in once in a terminal with the harness's own command:
 
@@ -59,6 +59,7 @@ Sign in once in a terminal with the harness's own command:
 | Mistral Vibe | `vibe --setup` | Untested |
 | Devin | `devin auth login` | Untested |
 | Kiro CLI | `kiro-cli login` | Untested |
+| Antigravity | `agy login` | Untested |
 | fx | `fx login` | Untested |
 
 **Tested** means live protocol checks have passed against the real harness — today only Codex via `codex-acp`. **Untested** means built and covered only against a scripted fake agent, not yet run against the real harness. Evidence and per-harness notes: [Harness support](../README.md#harness-support) in the README and [docs/agent-adapters.md](agent-adapters.md).
@@ -205,7 +206,7 @@ Most people never need to edit a file: add and remove agents in the app. For mor
 
 - `human`: your handle and display name in the chat.
 - `detect`: look for installed agents automatically (default `true`).
-- `harnesses`: point a preset at a custom command, or add `args` and `env`. Preset IDs: `codex`, `fx`, `vibe`, `claude-code`, `copilot`, `opencode`, `kiro`, `devin`, `cursor`, `gemini`.
+- `harnesses`: point a preset at a custom command, or add `args` and `env`. Preset IDs: `codex`, `fx`, `vibe`, `claude-code`, `copilot`, `opencode`, `kiro`, `devin`, `cursor`, `gemini`, `antigravity`.
 - `members`: your roster. Leave out `model` to use the harness's default. The app rewrites this list when you add or remove agents and keeps everything else as you wrote it.
 
 If the file isn't valid JSON, Chaos Control says why and won't overwrite it.

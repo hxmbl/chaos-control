@@ -41,6 +41,7 @@ static FILES: &[(&str, &[u8])] = embed![
     "icons/phosphor/warning.svg",
     "icons/phosphor/x-circle.svg",
     "icons/phosphor/x.svg",
+    "icons/brands/antigravity.svg",
     "icons/brands/claude.svg",
     "icons/brands/cursor.svg",
     "icons/brands/kiro.svg",

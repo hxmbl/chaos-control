@@ -333,6 +333,25 @@ pub static PRESETS: &[HarnessPreset] = &[
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
     },
+    HarnessPreset {
+        id: "antigravity",
+        name: "Antigravity",
+        display_name: "Antigravity",
+        icon: "antigravity",
+        transport: Transport::Acp,
+        detect: &["agy"],
+        // `agy` is the Antigravity CLI; `agy acp` starts its ACP stdio server.
+        // Launched without `--dangerously-skip-permissions` so tool permission
+        // asks reach the approval broker (STRM-1041).
+        launch: Launch {
+            command: BIN,
+            args: &["acp"],
+        },
+        env: &[],
+        adapter: None,
+        model_select: ModelSelect::AcpConfigOption,
+        models: DEFAULT_ONLY,
+    },
 ];
 
 pub fn preset(id: &str) -> Option<&'static HarnessPreset> {
@@ -930,7 +949,13 @@ mod tests {
         for p in PRESETS {
             for arg in p.launch.args {
                 assert!(
-                    !matches!(*arg, "--yolo" | "--trust-all-tools" | "--auto-approve"),
+                    !matches!(
+                        *arg,
+                        "--yolo"
+                            | "--trust-all-tools"
+                            | "--auto-approve"
+                            | "--dangerously-skip-permissions"
+                    ),
                     "{} launches with self-approving arg {arg}",
                     p.id
                 );
@@ -1024,6 +1049,16 @@ mod tests {
         let env = env_with(&files, &["/usr/local/bin"], &exists);
         let d = detect_one(preset("kiro").unwrap(), &env).unwrap();
         assert_eq!(d.command, PathBuf::from("/usr/local/bin/kiro-cli"));
+        assert_eq!(d.args, ["acp"]);
+    }
+
+    #[test]
+    fn antigravity_cli_detects_and_launches_acp() {
+        let files: HashSet<PathBuf> = ["/usr/local/bin/agy"].iter().map(PathBuf::from).collect();
+        let exists = |p: &Path| files.contains(p);
+        let env = env_with(&files, &["/usr/local/bin"], &exists);
+        let d = detect_one(preset("antigravity").unwrap(), &env).unwrap();
+        assert_eq!(d.command, PathBuf::from("/usr/local/bin/agy"));
         assert_eq!(d.args, ["acp"]);
     }
 

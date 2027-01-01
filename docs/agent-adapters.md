@@ -54,6 +54,7 @@ setup (see below). Launch commands come from the official ACP agent registry.
 | 8 | `devin` | Devin | `devin` | `<bin> acp` | ACP model config option |
 | 9 | `cursor` | Cursor Agent | `cursor-agent` | `<bin> acp` | ACP model config option |
 | 10 | `gemini` | Gemini CLI | `gemini` | `<bin> --acp` | ACP model config option |
+| 11 | `antigravity` | Antigravity | `agy` | `<bin> acp` | ACP model config option |
 
 `<bin>` is the detected binary itself. Claude Code doesn't speak ACP itself;
 the `claude-agent-acp` adapter binary is used when installed, else it runs
@@ -71,7 +72,11 @@ replaces the preset arguments.
 Kiro CLI's ACP preset launches with `acp` only (no `--trust-all-tools`), so
 tool permission requests reach the approval broker. An explicit `args` override
 in `agents.json` replaces the preset arguments.
-All three presets must launch with asks enabled (STRM-1041); an override in
+Antigravity's ACP preset launches `agy acp` only (no
+`--dangerously-skip-permissions`), so tool permission requests reach the
+approval broker. `agy login` signs in. An explicit `args` override in
+`agents.json` replaces the preset arguments.
+All these presets must launch with asks enabled (STRM-1041); an override in
 `agents.json` that turns auto-approval back on opts that member out of CC's
 approval card and protected-path gate.
 
