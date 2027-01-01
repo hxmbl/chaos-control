@@ -293,7 +293,7 @@ pub fn evaluate(folder: &Path, inputs: Inputs) -> Report {
             vec![
                 "Install at least one coding agent and sign in with your own account: \
                  Claude Code, Codex, OpenCode, Mistral Vibe, Copilot CLI, Cursor, Gemini CLI, \
-                 Devin, Kiro CLI, Antigravity or fx."
+                 Devin, Kiro CLI, Antigravity, Grok Build or fx."
                     .into(),
                 "Harness commands and detection are listed in docs/agent-adapters.md.".into(),
                 "Then run `chaos-control init` again.".into(),

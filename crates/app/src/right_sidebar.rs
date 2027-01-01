@@ -151,6 +151,7 @@ fn provider_name(brand: model::Brand) -> &'static str {
         model::Brand::Cursor => "Cursor",
         model::Brand::Kiro => "Kiro",
         model::Brand::Antigravity => "Google",
+        model::Brand::Grok => "xAI",
         model::Brand::Pi => "Pi",
         model::Brand::GitHub => "GitHub",
         model::Brand::Linear => "Linear",

@@ -55,6 +55,7 @@ setup (see below). Launch commands come from the official ACP agent registry.
 | 9 | `cursor` | Cursor Agent | `cursor-agent` | `<bin> acp` | ACP model config option |
 | 10 | `gemini` | Gemini CLI | `gemini` | `<bin> --acp` | ACP model config option |
 | 11 | `antigravity` | Antigravity | `agy` | `<bin> acp` | ACP model config option |
+| 12 | `grok` | Grok Build | `grok` | `<bin> agent stdio` | ACP model config option |
 
 `<bin>` is the detected binary itself. Claude Code doesn't speak ACP itself;
 the `claude-agent-acp` adapter binary is used when installed, else it runs
@@ -76,6 +77,11 @@ Antigravity's ACP preset launches `agy acp` only (no
 `--dangerously-skip-permissions`), so tool permission requests reach the
 approval broker. `agy login` signs in. An explicit `args` override in
 `agents.json` replaces the preset arguments.
+Grok Build's ACP preset launches `grok agent stdio` only (no
+`--always-approve`/`--yolo`); with no mode set an agent session starts in ask
+mode, so tool permission requests reach the approval broker. `grok login`
+signs in (browser; `--device-auth` on a remote machine). An explicit `args`
+override in `agents.json` replaces the preset arguments.
 All these presets must launch with asks enabled (STRM-1041); an override in
 `agents.json` that turns auto-approval back on opts that member out of CC's
 approval card and protected-path gate.
@@ -93,8 +99,8 @@ own settings alone unless a preset explicitly sets launch defaults.
 2. then the usual install directories (`harness::USUAL_DIRS`):
    `~/.local/bin`, `~/.vite-plus/bin`, `~/.fx/bin`, `~/.opencode/bin`,
    `~/.bun/bin`, `~/.npm-global/bin`, `~/.volta/bin`, `~/.cargo/bin`,
-   `~/.cursor/bin`, `~/.devin/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
-   `/usr/bin`.
+   `~/.cursor/bin`, `~/.devin/bin`, `~/.grok/bin`, `/opt/homebrew/bin`,
+   `/usr/local/bin`, `/usr/bin`.
 
 The extra directories matter on macOS: an app launched from Finder gets a
 minimal `PATH` and would otherwise find nothing. The first executable match

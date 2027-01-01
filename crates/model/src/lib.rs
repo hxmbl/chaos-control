@@ -152,6 +152,7 @@ pub enum Brand {
     Cursor,
     Kiro,
     Antigravity,
+    Grok,
 }
 
 #[derive(Clone, Debug)]
