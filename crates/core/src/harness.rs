@@ -352,6 +352,26 @@ pub static PRESETS: &[HarnessPreset] = &[
         model_select: ModelSelect::AcpConfigOption,
         models: DEFAULT_ONLY,
     },
+    HarnessPreset {
+        id: "grok",
+        name: "Grok Build",
+        display_name: "Grok-Build",
+        icon: "grok",
+        transport: Transport::Acp,
+        detect: &["grok"],
+        // Grok Build CLI: `grok agent stdio` runs its ACP stdio server. With
+        // no mode set an agent session starts in ask mode, so the preset adds
+        // no `--always-approve`/`--yolo` args and permission asks reach the
+        // approval broker (STRM-1041).
+        launch: Launch {
+            command: BIN,
+            args: &["agent", "stdio"],
+        },
+        env: &[],
+        adapter: None,
+        model_select: ModelSelect::AcpConfigOption,
+        models: DEFAULT_ONLY,
+    },
 ];
 
 pub fn preset(id: &str) -> Option<&'static HarnessPreset> {
@@ -415,6 +435,7 @@ pub const USUAL_DIRS: &[&str] = &[
     ".cargo/bin",
     ".cursor/bin",
     ".devin/bin",
+    ".grok/bin",
     "/opt/homebrew/bin",
     "/usr/local/bin",
     "/usr/bin",
@@ -954,6 +975,7 @@ mod tests {
                         "--yolo"
                             | "--trust-all-tools"
                             | "--auto-approve"
+                            | "--always-approve"
                             | "--dangerously-skip-permissions"
                     ),
                     "{} launches with self-approving arg {arg}",
@@ -1060,6 +1082,28 @@ mod tests {
         let d = detect_one(preset("antigravity").unwrap(), &env).unwrap();
         assert_eq!(d.command, PathBuf::from("/usr/local/bin/agy"));
         assert_eq!(d.args, ["acp"]);
+    }
+
+    #[test]
+    fn grok_cli_detects_and_launches_agent_stdio() {
+        let files: HashSet<PathBuf> = ["/usr/local/bin/grok"].iter().map(PathBuf::from).collect();
+        let exists = |p: &Path| files.contains(p);
+        let env = env_with(&files, &["/usr/local/bin"], &exists);
+        let d = detect_one(preset("grok").unwrap(), &env).unwrap();
+        assert_eq!(d.command, PathBuf::from("/usr/local/bin/grok"));
+        assert_eq!(d.args, ["agent", "stdio"]);
+    }
+
+    #[test]
+    fn detects_grok_from_grok_bin_dir() {
+        let files: HashSet<PathBuf> = ["/home/hx/.grok/bin/grok"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let exists = |p: &Path| files.contains(p);
+        let env = env_with(&files, &["/usr/bin"], &exists);
+        let d = detect_one(preset("grok").unwrap(), &env).unwrap();
+        assert_eq!(d.command, PathBuf::from("/home/hx/.grok/bin/grok"));
     }
 
     #[test]

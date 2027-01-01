@@ -573,6 +573,7 @@ pub fn parse_brand(name: Option<&str>) -> Brand {
         Some("cursor") => Brand::Cursor,
         Some("kiro") => Brand::Kiro,
         Some("antigravity") => Brand::Antigravity,
+        Some("grok") | Some("grok-build") | Some("xai") => Brand::Grok,
         // A neutral mark for anything else.
         _ => Brand::Opencode,
     }
