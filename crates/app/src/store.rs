@@ -393,10 +393,6 @@ struct Attached {
     max_applied_seq: Option<ct::Seq>,
     /// Latest per-agent status by core channel, for authoritative working state.
     agent_statuses: HashMap<(ct::MemberId, ct::ChannelId), chaos_core::engine::AgentStatus>,
-    /// Recent presence notes per (member, channel), newest first (STRM-1090).
-    /// Core reports only the latest presence, so the panel keeps a short trail
-    /// of what it has seen for each agent.
-    agent_activity: HashMap<(ct::MemberId, ct::ChannelId), Vec<Arc<str>>>,
     /// When the app last heard from the harness about (member, channel): the
     /// arrival time of the newest status event, whether or not its note was a
     /// repeat. A working turn with no event since is quiet for that long
@@ -479,7 +475,6 @@ impl Attached {
     fn invalidate_member(&mut self, member: ct::MemberId) {
         *self.member_versions.entry(member).or_insert(0) += 1;
         self.agent_statuses.retain(|(m, _), _| *m != member);
-        self.agent_activity.retain(|(m, _), _| *m != member);
         self.agent_activity_at.retain(|(m, _), _| *m != member);
     }
 }
@@ -1753,24 +1748,14 @@ impl ChatStore {
         })
     }
 
-    /// Recent presence notes for `agent` in `channel`, newest first
-    /// (STRM-1090). Bounded by [`RECENT_ACTIVITY_MAX`]; empty when core has
-    /// not reported any activity for that agent in this channel.
-    pub fn agent_activity(&self, channel: Id, agent: Id) -> Vec<Arc<str>> {
-        let Some(attached) = self.core.as_ref() else {
-            return Vec::new();
-        };
-        let Some(member) = core_member(agent) else {
-            return Vec::new();
-        };
-        let Some(cc) = core_channel(channel) else {
-            return Vec::new();
-        };
-        attached
-            .agent_activity
-            .get(&(member, cc))
-            .cloned()
-            .unwrap_or_default()
+    /// The current core status for `agent` in `channel`, if core has reported
+    /// one (STRM-1119). The Agents panel's row reads the lifecycle, working
+    /// flag and current presence from here, never a trail of older notes.
+    pub fn agent_status(&self, channel: Id, agent: Id) -> Option<chaos_core::engine::AgentStatus> {
+        let attached = self.core.as_ref()?;
+        let member = core_member(agent)?;
+        let cc = core_channel(channel)?;
+        attached.agent_statuses.get(&(member, cc)).cloned()
     }
 
     /// When the app last heard from the harness about `agent` in `channel`
@@ -1784,9 +1769,8 @@ impl ChatStore {
     }
 
     /// Whether `agent` is actively working a turn in any channel of the open
-    /// project (STRM-802). Kept for tests of the status cache: the Agents
-    /// panel now shows state only through the dot and recent activity lines
-    /// (STRM-1090). Removed agents and statuses from other projects are ignored.
+    /// project (STRM-802/1119). Kept for tests of the status cache. Removed
+    /// agents and statuses from other projects are ignored.
     #[cfg(test)]
     pub fn agent_working(&self, agent: Id) -> bool {
         let Some(attached) = self.core.as_ref() else {
@@ -1911,8 +1895,7 @@ impl ChatStore {
         let mut out: Vec<(Arc<str>, &'static str)> = attached
             .agent_statuses
             .values()
-            .filter(|s| s.channel == main && s.glow == ct::Glow::Active)
-            .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
+            .filter(|s| s.channel == main && s.working)
             .filter_map(|s| {
                 let name = attached
                     .link
@@ -1950,8 +1933,7 @@ impl ChatStore {
         attached
             .agent_statuses
             .values()
-            .filter(|s| s.channel == main && s.glow == ct::Glow::Active)
-            .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
+            .filter(|s| s.channel == main && s.working)
             .map(|s| agent_id(s.agent))
             .collect()
     }
@@ -2849,7 +2831,6 @@ impl ChatStore {
             reactions_live: HashSet::new(),
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
-            agent_activity: HashMap::new(),
             agent_activity_at: HashMap::new(),
             member_versions: HashMap::new(),
             confirm,
@@ -5342,18 +5323,6 @@ impl ChatStore {
                     attached
                         .agent_activity_at
                         .insert((status.agent, status.channel), Instant::now());
-                    // Keep a short trail of presence notes for the Agents
-                    // panel, newest first, ignoring repeats (STRM-1090).
-                    if let Some(presence) = status.presence.as_ref().filter(|p| !p.is_empty()) {
-                        let notes = attached
-                            .agent_activity
-                            .entry((status.agent, status.channel))
-                            .or_default();
-                        if notes.first().map(|n| n.as_ref()) != Some(presence.as_ref()) {
-                            notes.insert(0, presence.clone());
-                            notes.truncate(RECENT_ACTIVITY_MAX);
-                        }
-                    }
                     attached
                         .agent_statuses
                         .insert((status.agent, status.channel), status.clone());
@@ -5368,12 +5337,10 @@ impl ChatStore {
                     aggregate_agent_status(&statuses)
                 });
                 let (state, presence) = aggregated.unwrap_or_else(|| {
-                    let state = match status.glow {
-                        ct::Glow::Active => AgentState::Active,
-                        ct::Glow::Sleeping => AgentState::Sleeping,
-                        ct::Glow::Unresponsive => AgentState::Unresponsive,
-                    };
-                    (state, status.presence.clone())
+                    (
+                        state_from_lifecycle(status.lifecycle),
+                        status.presence.clone(),
+                    )
                 });
                 let id = agent_id(status.agent);
                 if let Some(agent) = self.workspace.agents.iter_mut().find(|a| a.id == id) {
@@ -5893,33 +5860,23 @@ fn core_channel(channel: Id) -> Option<ct::ChannelId> {
     )))
 }
 
-/// How many recent activity notes the Agents panel keeps per agent and
-/// channel (STRM-1090).
-const RECENT_ACTIVITY_MAX: usize = 3;
-
-/// True when an agent's presence means a turn is in flight (`working`, the
-/// activity form `working: <label>`, or the no-activity form `working
-/// (no activity reported)`, STRM-797), as opposed to idle, retrying or red.
-fn is_working_presence(presence: &str) -> bool {
-    // Only the recognized forms count: an agent-set status that merely
-    // starts with the word (e.g. "working directory ready" while idle)
-    // is not a turn in flight (STRM-797 review).
-    presence == "working"
-        || presence == "working (no activity reported)"
-        || presence.starts_with("working:")
-}
-
-/// True when any status shows an Active agent with a working presence: the
-/// signal behind the per-agent working badge (STRM-802). Sleeping, red, retry
-/// and explicit idle presences do not count, so the badge means "a turn is
-/// actually in flight".
+/// True when any status shows a turn actually in flight (STRM-802/1119):
+/// `AgentStatus::working` is authoritative, so an arbitrary agent-set status
+/// line or a turn parked on an approval still counts.
 #[cfg(test)]
 fn agent_working_in<'a>(
     statuses: impl IntoIterator<Item = &'a chaos_core::engine::AgentStatus>,
 ) -> bool {
-    statuses.into_iter().any(|s| {
-        s.glow == ct::Glow::Active && s.presence.as_deref().is_some_and(is_working_presence)
-    })
+    statuses.into_iter().any(|s| s.working)
+}
+
+/// The row's dot state for a core lifecycle (STRM-1119).
+pub(crate) fn state_from_lifecycle(lifecycle: chaos_core::lifecycle::LifecycleState) -> AgentState {
+    match lifecycle {
+        chaos_core::lifecycle::LifecycleState::Active => AgentState::Active,
+        chaos_core::lifecycle::LifecycleState::Sleeping => AgentState::Sleeping,
+        chaos_core::lifecycle::LifecycleState::Unresponsive => AgentState::Unresponsive,
+    }
 }
 
 /// Whether an async status observation captured under `captured` is still
@@ -5947,8 +5904,7 @@ fn working_channel_ids<'a>(
     statuses
         .into_iter()
         .filter(|s| members.contains(&s.agent))
-        .filter(|s| s.glow == ct::Glow::Active)
-        .filter(|s| s.presence.as_deref().is_some_and(is_working_presence))
+        .filter(|s| s.working)
         .filter(|s| open.contains(&s.channel))
         .map(|s| channel_id(s.channel))
         .collect()
@@ -6054,17 +6010,18 @@ fn live_event_in_open_project(open: Option<&OpenProject>, event: &CoreEvent) -> 
 fn aggregate_agent_status(
     statuses: &[chaos_core::engine::AgentStatus],
 ) -> Option<(AgentState, Option<Arc<str>>)> {
-    fn rank(glow: ct::Glow) -> u8 {
-        match glow {
-            ct::Glow::Unresponsive => 2,
-            ct::Glow::Active => 1,
-            ct::Glow::Sleeping => 0,
+    use chaos_core::lifecycle::LifecycleState;
+    fn rank(lifecycle: LifecycleState) -> u8 {
+        match lifecycle {
+            LifecycleState::Unresponsive => 2,
+            LifecycleState::Active => 1,
+            LifecycleState::Sleeping => 0,
         }
     }
-    let best = statuses.iter().map(|s| rank(s.glow)).max()?;
+    let best = statuses.iter().map(|s| rank(s.lifecycle)).max()?;
     let presence = statuses
         .iter()
-        .filter(|s| rank(s.glow) == best)
+        .filter(|s| rank(s.lifecycle) == best)
         .find_map(|s| s.presence.clone());
     let state = match best {
         2 => AgentState::Unresponsive,
@@ -6187,31 +6144,48 @@ fn row_at(by_seq: &BTreeMap<ct::Seq, usize>, seq: ct::Seq) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chaos_core::lifecycle::LifecycleState;
+
+    fn lifecycle_from_glow(glow: ct::Glow) -> LifecycleState {
+        match glow {
+            ct::Glow::Active => LifecycleState::Active,
+            ct::Glow::Sleeping => LifecycleState::Sleeping,
+            ct::Glow::Unresponsive => LifecycleState::Unresponsive,
+        }
+    }
 
     fn status(glow: ct::Glow, presence: Option<&str>) -> chaos_core::engine::AgentStatus {
         chaos_core::engine::AgentStatus {
             agent: ct::MemberId(1),
             channel: ct::ChannelId(1),
             glow,
+            lifecycle: lifecycle_from_glow(glow),
+            working: false,
             presence: presence.map(Arc::from),
         }
     }
 
+    fn working_status(presence: Option<&str>) -> chaos_core::engine::AgentStatus {
+        chaos_core::engine::AgentStatus {
+            working: true,
+            ..status(ct::Glow::Active, presence)
+        }
+    }
+
     #[test]
-    fn agent_working_in_needs_active_glow_and_a_working_presence() {
-        // Only a turn actually in flight counts (STRM-802).
-        assert!(agent_working_in([&status(
-            ct::Glow::Active,
-            Some("working: Reading the CI logs")
-        )]));
-        assert!(agent_working_in([&status(
-            ct::Glow::Active,
-            Some("working (no activity reported)")
-        )]));
-        assert!(agent_working_in([&status(
-            ct::Glow::Active,
-            Some("working")
-        )]));
+    fn agent_working_in_uses_the_authoritative_working_flag() {
+        // Only a turn actually in flight counts (STRM-802/1119), whatever
+        // its presence says: a turn parked on an approval is still working.
+        assert!(agent_working_in([&working_status(Some(
+            "working: Reading the CI logs"
+        ))]));
+        assert!(agent_working_in([&working_status(Some(
+            "working (no activity reported)"
+        ))]));
+        assert!(agent_working_in([&working_status(None)]));
+        assert!(agent_working_in([&working_status(Some(
+            "waiting for approval"
+        ))]));
 
         // Ready-but-idle, sleeping and red are not "doing something".
         assert!(!agent_working_in([&status(ct::Glow::Active, None)]));
@@ -6232,7 +6206,7 @@ mod tests {
         // Any one channel working is enough across an agent's statuses.
         let statuses = [
             status(ct::Glow::Sleeping, None),
-            status(ct::Glow::Active, Some("working: thinking")),
+            working_status(Some("working: thinking")),
         ];
         assert!(agent_working_in(statuses.iter()));
     }
@@ -6620,9 +6594,18 @@ mod tests {
 mod apply_core_event_tests {
     use super::*;
     use chaos_core::engine::{AgentStatus, CoreEvent};
+    use chaos_core::lifecycle::LifecycleState;
     use chaos_core::types as ct;
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::Arc;
+
+    fn lifecycle_from_glow(glow: ct::Glow) -> LifecycleState {
+        match glow {
+            ct::Glow::Active => LifecycleState::Active,
+            ct::Glow::Sleeping => LifecycleState::Sleeping,
+            ct::Glow::Unresponsive => LifecycleState::Unresponsive,
+        }
+    }
 
     #[derive(Default)]
     struct Sink {
@@ -7521,6 +7504,8 @@ mod apply_core_event_tests {
                 agent: agent_core,
                 channel: main,
                 glow: ct::Glow::Active,
+                lifecycle: LifecycleState::Active,
+                working: false,
                 presence: Some(Arc::from("thinking")),
             }),
             &ctx,
@@ -7539,7 +7524,38 @@ mod apply_core_event_tests {
     }
 
     #[test]
-    fn agent_activity_keeps_recent_notes_newest_first() {
+    fn row_state_follows_lifecycle_not_the_session_glow() {
+        // STRM-1119: a sleeping agent keeps the sleeping state even when its
+        // session is still open, and an awake idle agent with a closed session
+        // is active, not sleeping.
+        let sleeping = AgentStatus {
+            agent: ct::MemberId(5),
+            channel: ct::ChannelId(1),
+            glow: ct::Glow::Active,
+            lifecycle: LifecycleState::Sleeping,
+            working: false,
+            presence: Some(Arc::from("working: an earlier turn")),
+        };
+        let awake_idle = AgentStatus {
+            agent: ct::MemberId(5),
+            channel: ct::ChannelId(1),
+            glow: ct::Glow::Sleeping,
+            lifecycle: LifecycleState::Active,
+            working: false,
+            presence: Some(Arc::from("turn ended without a reply")),
+        };
+        assert_eq!(
+            aggregate_agent_status(&[sleeping]).unwrap().0,
+            AgentState::Sleeping
+        );
+        assert_eq!(
+            aggregate_agent_status(&[awake_idle]).unwrap().0,
+            AgentState::Active
+        );
+    }
+
+    #[test]
+    fn agent_status_returns_the_current_channel_status() {
         let main = ct::ChannelId(1);
         let app_channel = channel_id(main);
         let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000003").unwrap();
@@ -7547,6 +7563,14 @@ mod apply_core_event_tests {
         attach_core_for_project(&mut store, 1, app_channel, project);
         let member = ct::MemberId(5);
         let agent = agent_id(member);
+        let status = AgentStatus {
+            agent: member,
+            channel: main,
+            glow: ct::Glow::Active,
+            lifecycle: LifecycleState::Active,
+            working: true,
+            presence: Some(Arc::from("waiting for approval")),
+        };
         let no_agents = HashSet::new();
         let ctx = ApplyCtx {
             main,
@@ -7557,45 +7581,21 @@ mod apply_core_event_tests {
         };
         let mut sink = Sink::default();
         let mut state = ApplyState::default();
-        let mut note = |presence: Option<&str>| {
-            apply(
-                &mut store,
-                &mut sink,
-                CoreEvent::Agent(AgentStatus {
-                    agent: member,
-                    channel: main,
-                    glow: ct::Glow::Active,
-                    presence: presence.map(Arc::from),
-                }),
-                &ctx,
-                &mut state,
-            );
-        };
-        note(Some("working: Reading the CI logs"));
-        note(Some("working: Reading the CI logs"));
-        note(None);
-        note(Some("read, chose not to reply"));
-        note(Some("working: Running tests"));
-        note(Some("out of usage"));
-
-        let notes = store.agent_activity(app_channel, agent);
-        let notes: Vec<&str> = notes.iter().map(|n| n.as_ref()).collect();
+        apply(
+            &mut store,
+            &mut sink,
+            CoreEvent::Agent(status.clone()),
+            &ctx,
+            &mut state,
+        );
+        let now = store.agent_status(app_channel, agent).unwrap();
+        assert_eq!(now.lifecycle, LifecycleState::Active);
+        assert!(now.working);
+        assert_eq!(now.presence.as_deref(), Some("waiting for approval"));
         assert_eq!(
-            notes,
-            [
-                "out of usage",
-                "working: Running tests",
-                "read, chose not to reply"
-            ]
+            store.agent_status(app_channel, agent_id(ct::MemberId(6))),
+            None
         );
-        assert!(
-            store
-                .agent_activity(channel_id(ct::ChannelId(2)), agent)
-                .is_empty()
-        );
-
-        store.core.as_mut().unwrap().invalidate_member(member);
-        assert!(store.agent_activity(app_channel, agent).is_empty());
     }
 
     #[test]
@@ -7631,6 +7631,8 @@ mod apply_core_event_tests {
                     agent: member,
                     channel: main,
                     glow: ct::Glow::Active,
+                    lifecycle: LifecycleState::Active,
+                    working: false,
                     presence: presence.map(Arc::from),
                 }),
                 &ctx,
@@ -7682,6 +7684,8 @@ mod apply_core_event_tests {
                 agent: ct::MemberId(5),
                 channel: ct::ChannelId(id),
                 glow: ct::Glow::Sleeping,
+                lifecycle: LifecycleState::Sleeping,
+                working: false,
                 presence: None,
             })
         };
@@ -7745,6 +7749,8 @@ mod apply_core_event_tests {
             agent: ct::MemberId(agent),
             channel: main,
             glow,
+            lifecycle: lifecycle_from_glow(glow),
+            working: false,
             presence: None,
         };
         let mut sink = Sink::default();
@@ -7766,12 +7772,22 @@ mod apply_core_event_tests {
     }
 
     #[test]
-    fn working_channels_are_active_working_channels_of_the_open_project() {
+    fn working_channels_are_in_flight_channels_of_the_open_project() {
         let status =
-            |agent: i64, channel: i64, glow: ct::Glow, presence: Option<&str>| AgentStatus {
+            |agent: i64, channel: i64, working: bool, presence: Option<&str>| AgentStatus {
                 agent: ct::MemberId(agent),
                 channel: ct::ChannelId(channel),
-                glow,
+                glow: if working {
+                    ct::Glow::Active
+                } else {
+                    ct::Glow::Sleeping
+                },
+                lifecycle: if working {
+                    LifecycleState::Active
+                } else {
+                    LifecycleState::Sleeping
+                },
+                working,
                 presence: presence.map(Arc::from),
             };
         // Each negative case has a channel of its own, so dropping any one
@@ -7779,40 +7795,29 @@ mod apply_core_event_tests {
         let open: Vec<ct::ChannelId> = (4..=9).map(ct::ChannelId).collect();
         let members: Vec<ct::MemberId> = (5..=10).map(ct::MemberId).collect();
         let statuses = [
-            status(5, 4, ct::Glow::Active, Some("working")),
-            // Active without a working presence is busy-but-idle/retrying, not
-            // a turn in flight.
-            status(
-                6,
-                5,
-                ct::Glow::Active,
-                Some("retrying delivery (2 failed 1m ago)"),
-            ),
-            status(7, 6, ct::Glow::Active, Some("working: running tests")),
-            // Not working, whatever the presence says.
-            status(8, 7, ct::Glow::Sleeping, Some("working")),
-            // No presence at all.
-            status(10, 8, ct::Glow::Active, None),
+            status(5, 4, true, Some("working")),
+            // Backing off, not a turn in flight.
+            status(6, 5, false, Some("retrying delivery (2 failed 1m ago)")),
+            status(7, 6, true, Some("working: running tests")),
+            // A status line that mentions working is not enough on its own.
+            status(8, 7, false, Some("working")),
+            // No presence at all: the working flag still counts.
+            status(10, 8, true, None),
             // Another project's channel number (ids repeat per project).
-            status(9, 1, ct::Glow::Active, Some("working")),
+            status(9, 1, true, Some("working")),
             // A removed agent's last cached status.
-            status(11, 9, ct::Glow::Active, Some("working")),
+            status(11, 9, true, Some("working")),
         ];
 
         let ids = working_channel_ids(statuses.iter(), &open, &members);
-        let expected: HashSet<Id> = [channel_id(ct::ChannelId(4)), channel_id(ct::ChannelId(6))]
-            .into_iter()
-            .collect();
+        let expected: HashSet<Id> = [
+            channel_id(ct::ChannelId(4)),
+            channel_id(ct::ChannelId(6)),
+            channel_id(ct::ChannelId(8)),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(ids, expected);
-    }
-
-    #[test]
-    fn working_presence_still_detects_a_turn_without_an_activity_label() {
-        // The no-activity form still reads as a turn in flight.
-        assert!(is_working_presence("working (no activity reported)"));
-        assert!(is_working_presence("working: running tests"));
-        assert!(!is_working_presence("retrying delivery (1 failed 1m ago)"));
-        assert!(!is_working_presence("working directory ready"));
     }
 
     #[test]
@@ -7824,12 +7829,16 @@ mod apply_core_event_tests {
             agent,
             channel: main,
             glow: ct::Glow::Unresponsive,
+            lifecycle: LifecycleState::Unresponsive,
+            working: false,
             presence: Some(Arc::from("needs sign-in: expired")),
         };
         let green = AgentStatus {
             agent,
             channel: other,
             glow: ct::Glow::Active,
+            lifecycle: LifecycleState::Active,
+            working: false,
             presence: Some(Arc::from("working")),
         };
 
@@ -7844,6 +7853,8 @@ mod apply_core_event_tests {
             agent,
             channel: main,
             glow: ct::Glow::Sleeping,
+            lifecycle: LifecycleState::Sleeping,
+            working: false,
             presence: None,
         };
         let (state, presence) = aggregate_agent_status(&[sleeping, green]).unwrap();
@@ -8025,7 +8036,6 @@ mod apply_core_event_tests {
             reactions_live: HashSet::new(),
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
-            agent_activity: HashMap::new(),
             agent_activity_at: HashMap::new(),
             member_versions: HashMap::new(),
             confirm: None,
@@ -8073,6 +8083,8 @@ mod apply_core_event_tests {
             agent: member,
             channel,
             glow: ct::Glow::Active,
+            lifecycle: LifecycleState::Active,
+            working: true,
             presence: Some(Arc::from("working: a turn that already ended")),
         };
         store

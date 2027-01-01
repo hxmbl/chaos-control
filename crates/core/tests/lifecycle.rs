@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use chaos_core::{
     acp::{AcpAdapter, FnTransport},
+    engine::CoreEvent,
     fake::{self, FakeAgent, Script},
     host::{AgentSpec, Core, HostConfig, ManualClock},
     lifecycle::{DeliveryDecision, LifecycleState, MembershipState},
@@ -410,5 +411,101 @@ async fn sleeping_agent_can_check_chat_but_is_not_notified() {
             .unwrap(),
         MembershipState::Sleeping,
         "reading chat does not wake it"
+    );
+}
+
+/// STRM-1119: the status the app draws the row from carries the effective
+/// lifecycle (not the session glow), and every lifecycle change publishes it
+/// so sleeping/waking visibly updates the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_lifecycle_follows_lifecycle_changes_and_is_published() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [{"steps": [send_reply("hi")]}]})),
+        )
+        .await;
+    let chat = h.core.chats().await.unwrap()[0].id;
+    let main = h.main;
+    let bot_id = bot.id;
+
+    // Active and idle: not sleeping just because no session is open.
+    let idle = h.core.status(bot_id, main).await.unwrap();
+    assert_eq!(idle.lifecycle, LifecycleState::Active);
+    assert!(!idle.working);
+
+    // Leave a completed turn's session open, then put the agent to sleep.
+    h.say("@bot hi").await;
+    h.wait_message("reply", Some(bot_id)).await;
+    h.quiesce().await;
+    h.core
+        .set_agent_lifecycle(bot_id, LifecycleState::Sleeping, true)
+        .await
+        .unwrap();
+    let event = h
+        .wait_for("global sleep status", |e| {
+            matches!(e, CoreEvent::Agent(s)
+                if s.agent == bot_id && s.channel == main && s.lifecycle == LifecycleState::Sleeping)
+        })
+        .await;
+    let CoreEvent::Agent(sleeping) = event else {
+        unreachable!()
+    };
+    assert_eq!(sleeping.lifecycle, LifecycleState::Sleeping);
+    assert!(!sleeping.working);
+    assert_eq!(
+        h.core.status(bot_id, main).await.unwrap().lifecycle,
+        LifecycleState::Sleeping
+    );
+
+    // Waking publishes Active again.
+    h.core
+        .set_agent_lifecycle(bot_id, LifecycleState::Active, false)
+        .await
+        .unwrap();
+    h.wait_for("global wake status", |e| {
+        matches!(e, CoreEvent::Agent(s)
+            if s.agent == bot_id && s.channel == main && s.lifecycle == LifecycleState::Active)
+    })
+    .await;
+
+    // A chat-scoped sleep is visible in that chat's status and published.
+    h.core
+        .set_chat_membership_lifecycle(chat, bot_id, MembershipState::Sleeping, true)
+        .await
+        .unwrap();
+    h.wait_for("chat sleep status", |e| {
+        matches!(e, CoreEvent::Agent(s)
+            if s.agent == bot_id && s.channel == main && s.lifecycle == LifecycleState::Sleeping)
+    })
+    .await;
+    assert_eq!(
+        h.core.status(bot_id, main).await.unwrap().lifecycle,
+        LifecycleState::Sleeping
+    );
+    h.core
+        .set_chat_membership_lifecycle(chat, bot_id, MembershipState::Active, false)
+        .await
+        .unwrap();
+    h.wait_for("chat wake status", |e| {
+        matches!(e, CoreEvent::Agent(s)
+            if s.agent == bot_id && s.channel == main && s.lifecycle == LifecycleState::Active)
+    })
+    .await;
+
+    // Persisted Unresponsive is also published and beats everything else.
+    h.core
+        .set_agent_lifecycle(bot_id, LifecycleState::Unresponsive, false)
+        .await
+        .unwrap();
+    h.wait_for("persisted unresponsive status", |e| {
+        matches!(e, CoreEvent::Agent(s)
+            if s.agent == bot_id && s.channel == main && s.lifecycle == LifecycleState::Unresponsive)
+    })
+    .await;
+    assert_eq!(
+        h.core.status(bot_id, main).await.unwrap().lifecycle,
+        LifecycleState::Unresponsive
     );
 }

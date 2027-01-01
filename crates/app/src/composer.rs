@@ -487,7 +487,9 @@ fn working_indicator_element(
 /// `last_activity` is when the harness last reported in for this turn. Once
 /// it is [`QUIET_AFTER`] old the cycling words give way to how long the turn
 /// has been quiet (STRM-1120): an early warning in text, with the same muted
-/// colour, while the turn stays in flight until its deadline.
+/// colour, while the turn stays in flight until its deadline. `note` is the
+/// harness's current activity label (STRM-1119): when present it is shown
+/// instead of the cycling verbs, still shimmering; `None` keeps the verbs.
 pub(crate) fn working_word_line(
     id: impl Into<ElementId>,
     epoch: Instant,
@@ -495,6 +497,7 @@ pub(crate) fn working_word_line(
     base: Hsla,
     bright: Hsla,
     last_activity: Option<Instant>,
+    note: Option<SharedString>,
 ) -> impl IntoElement {
     div().w_full().with_animation(
         id,
@@ -509,6 +512,20 @@ pub(crate) fn working_word_line(
                         .h(text::CAPTION.line)
                         .overflow_hidden()
                         .child(truncated(SharedString::from(quiet_phrase(quiet)))),
+                );
+            }
+            // What the harness is doing right now wins over the cycling
+            // fallback verbs, but still shimmers like them (STRM-1119).
+            if let Some(note) = note.as_deref().filter(|n| !n.is_empty()) {
+                let chars = note.chars().count();
+                let body = working_shimmer_text(note, shimmer, &base_style, base, bright, 0, chars);
+                return el.child(
+                    div()
+                        .relative()
+                        .h(text::CAPTION.line)
+                        .w_full()
+                        .overflow_hidden()
+                        .child(div().whitespace_nowrap().overflow_hidden().child(body)),
                 );
             }
             let elapsed = epoch.elapsed().as_secs_f32();

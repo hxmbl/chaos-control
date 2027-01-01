@@ -55,11 +55,16 @@ struct AgentRow {
     model: Option<Arc<str>>,
     brand: model::Brand,
     state: model::AgentState,
-    /// The single muted second line: latest channel presence, else state.
+    /// The single muted second line when no turn is in flight: the agent's
+    /// state now, or the unresponsive reason (STRM-1119).
     working: SharedString,
+    /// What the harness is doing during an in-flight turn, when it has
+    /// reported a concrete activity label (STRM-1119); `None` falls back to
+    /// the cycling working verbs.
+    in_flight_note: Option<SharedString>,
     /// Authoritative turn-in-flight signal for this channel; while true the
-    /// static `working` text is replaced by the cycling working-word
-    /// animation (STRM-1115).
+    /// static `working` text is replaced by the animated working line
+    /// (STRM-1115/1119).
     working_now: bool,
     /// When the harness last reported in for this agent in this channel
     /// (STRM-1120): the working line counts quiet time from here.
@@ -101,28 +106,36 @@ fn short_model(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
 
-/// The row's one muted status line (STRM-1115): the newest channel presence
-/// note, then the agent's aggregated presence, then a plain state word. The
-/// panel used to stack the whole recent-notes trail; the redesign keeps only
-/// the current line.
-fn working_line(
-    activity: &[SharedString],
-    presence: Option<&str>,
-    state: model::AgentState,
-) -> SharedString {
-    if let Some(note) = activity.first()
-        && !note.is_empty()
+/// The row's one muted status line while nothing is in flight (STRM-1119):
+/// the agent's state now, never a note left over from an earlier turn. An
+/// unresponsive agent shows why (billing/auth, missing harness, repeated
+/// failures, or the stopped-answering reason) instead of hiding it in the
+/// tooltip.
+fn idle_line(state: model::AgentState, presence: Option<&str>) -> SharedString {
+    match state {
+        model::AgentState::Active => SharedString::from("active"),
+        model::AgentState::Sleeping => SharedString::from("sleeping"),
+        model::AgentState::Unresponsive => presence
+            .filter(|p| !p.is_empty())
+            .map(|p| SharedString::from(p.to_string()))
+            .unwrap_or_else(|| SharedString::from("not responding")),
+    }
+}
+
+/// What the harness is doing during an in-flight turn (STRM-1119), from the
+/// current busy presence. The generic forms carry no activity and fall back
+/// to the cycling verbs; a concrete `working: <label>` keeps the label.
+fn in_flight_note(presence: Option<&str>) -> Option<SharedString> {
+    let presence = presence?.trim();
+    if presence.is_empty() || presence == "working" || presence == "working (no activity reported)"
     {
-        return note.clone();
+        return None;
     }
-    if let Some(presence) = presence.filter(|p| !p.is_empty()) {
-        return SharedString::from(presence.to_string());
-    }
-    SharedString::from(match state {
-        model::AgentState::Active => "active",
-        model::AgentState::Sleeping => "sleeping",
-        model::AgentState::Unresponsive => "not responding",
-    })
+    let note = presence
+        .strip_prefix("working: ")
+        .unwrap_or(presence)
+        .trim();
+    (!note.is_empty()).then(|| SharedString::from(note.to_string()))
 }
 
 /// The provider behind a mark, for rosters that do not record a harness.
@@ -540,14 +553,35 @@ impl Render for RightSidebar {
             .iter()
             .map(|a| {
                 let seen = self.store.read(cx).agent_seen(channel, a.id);
-                let activity: Vec<SharedString> = self
-                    .store
-                    .read(cx)
-                    .agent_activity(channel, a.id)
-                    .into_iter()
-                    .map(SharedString::from)
-                    .collect();
-                let working = working_line(&activity, a.presence.as_deref(), a.state);
+                let status = self.store.read(cx).agent_status(channel, a.id);
+                // A failure in any chat keeps the agent's dot red; otherwise
+                // this chat's effective lifecycle decides sleep vs active
+                // (STRM-1119).
+                let state = if a.state == model::AgentState::Unresponsive {
+                    model::AgentState::Unresponsive
+                } else {
+                    status
+                        .as_ref()
+                        .map(|s| crate::store::state_from_lifecycle(s.lifecycle))
+                        .unwrap_or(a.state)
+                };
+                let status_working = status.as_ref().is_some_and(|s| s.working)
+                    && state != model::AgentState::Unresponsive;
+                let working_now = status_working || working_ids.contains(&a.id);
+                let presence = if state == model::AgentState::Unresponsive {
+                    a.presence
+                        .clone()
+                        .or_else(|| status.as_ref().and_then(|s| s.presence.clone()))
+                } else {
+                    status
+                        .as_ref()
+                        .and_then(|s| s.presence.clone())
+                        .or_else(|| a.presence.clone())
+                };
+                let working = idle_line(state, presence.as_deref());
+                let in_flight_note = working_now
+                    .then(|| in_flight_note(presence.as_deref()))
+                    .flatten();
                 let last_activity = self.store.read(cx).agent_activity_at(channel, a.id);
                 let mut label = a.status_line();
                 let nicks = self.store.read(cx).agent_nicknames(a.id);
@@ -572,9 +606,10 @@ impl Render for RightSidebar {
                         .or_else(|| Some(Arc::from(provider_name(a.brand)))),
                     model: a.model.clone(),
                     brand: a.brand,
-                    state: a.state,
+                    state,
                     working,
-                    working_now: working_ids.contains(&a.id),
+                    in_flight_note,
+                    working_now,
                     last_activity,
                     label,
                     removable: a.removable,
@@ -1161,6 +1196,7 @@ impl Render for RightSidebar {
                                                                         t.muted,
                                                                         t.ink,
                                                                         row.last_activity,
+                                                                        row.in_flight_note.clone(),
                                                                     ))
                                                                 },
                                                             )
@@ -1230,43 +1266,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn working_line_prefers_latest_activity_then_presence_then_state_word() {
-        let activity = vec![
-            SharedString::from("working: running a command"),
-            SharedString::from("working: thinking"),
-        ];
+    fn idle_row_shows_state_now_never_an_earlier_note() {
+        // STRM-1119: an old note must not turn a sleeping or idle row into
+        // "working: running a command".
+        for stale in [
+            Some("working: running a command"),
+            Some("turn ended without a reply"),
+            Some("read, chose not to reply"),
+        ] {
+            assert_eq!(
+                idle_line(model::AgentState::Active, stale).as_str(),
+                "active"
+            );
+            assert_eq!(
+                idle_line(model::AgentState::Sleeping, stale).as_str(),
+                "sleeping"
+            );
+        }
         assert_eq!(
-            working_line(
-                &activity,
-                Some("working: older presence"),
-                model::AgentState::Active
-            )
-            .as_str(),
-            "working: running a command"
-        );
-
-        let no_activity: &[SharedString] = &[];
-        assert_eq!(
-            working_line(
-                no_activity,
-                Some("working: thinking"),
-                model::AgentState::Active
-            )
-            .as_str(),
-            "working: thinking"
-        );
-        assert_eq!(
-            working_line(no_activity, None, model::AgentState::Active).as_str(),
-            "active"
-        );
-        assert_eq!(
-            working_line(no_activity, None, model::AgentState::Sleeping).as_str(),
-            "sleeping"
-        );
-        assert_eq!(
-            working_line(no_activity, None, model::AgentState::Unresponsive).as_str(),
+            idle_line(model::AgentState::Unresponsive, None).as_str(),
             "not responding"
         );
+    }
+
+    #[test]
+    fn unresponsive_row_shows_its_reason() {
+        for reason in [
+            "out of usage",
+            "needs sign-in: expired",
+            "`codex` not found on PATH",
+            "not responding: 3 failed attempts",
+            "stopped answering after 20 minutes",
+        ] {
+            assert_eq!(
+                idle_line(model::AgentState::Unresponsive, Some(reason)).as_str(),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn in_flight_row_names_the_activity_and_falls_back_to_verbs() {
+        assert_eq!(
+            in_flight_note(Some("working: Reading the CI logs")).map(|s| s.to_string()),
+            Some("Reading the CI logs".to_string())
+        );
+        assert_eq!(
+            in_flight_note(Some("waiting for approval")).map(|s| s.to_string()),
+            Some("waiting for approval".to_string())
+        );
+        assert_eq!(in_flight_note(Some("working")), None);
+        assert_eq!(in_flight_note(Some("working (no activity reported)")), None);
+        assert_eq!(in_flight_note(None), None);
     }
 
     #[test]
@@ -1304,6 +1355,7 @@ mod tests {
                     style,
                     theme.muted,
                     theme.ink,
+                    None,
                     None,
                 ))
         }

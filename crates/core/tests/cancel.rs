@@ -103,6 +103,7 @@ async fn interrupt_cancels_the_in_flight_turn_and_settles_it_unmet() {
         _ => unreachable!(),
     };
     assert_eq!(st.glow, Glow::Active);
+    assert!(st.working, "a turn is in flight");
     assert_eq!(st.presence.as_deref(), Some("working: Reading the CI logs"));
 
     h.core.interrupt(bot.id, h.main);
@@ -119,6 +120,7 @@ async fn interrupt_cancels_the_in_flight_turn_and_settles_it_unmet() {
         unreachable!()
     };
     assert_eq!(status.glow, Glow::Active, "the session stays open");
+    assert!(!status.working, "the cancelled turn is no longer in flight");
 
     assert_eq!(
         outcomes(&h).await,
