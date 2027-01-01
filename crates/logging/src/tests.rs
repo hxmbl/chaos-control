@@ -331,3 +331,52 @@ fn no_secret_substrings_in_output() {
         assert!(!out.contains(needle), "{out}");
     }
 }
+
+// ---------- private file creation (STRM-1095) ----------
+
+#[cfg(unix)]
+#[test]
+fn private_dir_and_files_are_owner_only_and_tightened_on_open() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "chaos-log-private-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Pre-existing loose directory is tightened to 0700.
+    let dir = root.join("logs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_private_dir(&dir);
+    assert_eq!(mode(&dir), 0o700, "log dir tightened on open");
+
+    // New files are created 0600; pre-existing loose files are tightened.
+    let file = dir.join("chaos.log");
+    write_private(&file, "one").unwrap();
+    assert_eq!(mode(&file), 0o600);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    write_private(&file, "two").unwrap();
+    assert_eq!(mode(&file), 0o600, "write tightens pre-existing file");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    {
+        let mut f = open_private_append(&file).unwrap();
+        f.write_all(b"\nthree").unwrap();
+    }
+    assert_eq!(mode(&file), 0o600, "append tightens pre-existing file");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\nthree");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

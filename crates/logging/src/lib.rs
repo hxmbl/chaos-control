@@ -535,6 +535,58 @@ fn render_context(ctx: &Context) -> String {
     s
 }
 
+// ---------- private file creation ----------
+
+/// Create `path` (and parents) if needed and, on unix, tighten the directory
+/// itself to `0700` — including when it already existed with looser modes.
+/// Logs carry agent/channel ids, approval events and command strings, so they
+/// get the same private posture as the rest of the app's files (STRM-1095).
+/// Non-unix keeps the default behaviour.
+fn ensure_private_dir(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Open `path` for appending, creating it `0600` on unix and tightening a
+/// pre-existing file to `0600` on open.
+fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// Write `contents` to `path` (truncate/create), `0600` on unix, tightening a
+/// pre-existing file to `0600`.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(contents.as_bytes())
+}
+
 // ---------- init / logging ----------
 
 /// Start the logger. Safe to call once; later calls are ignored. Creates the
@@ -556,7 +608,7 @@ pub fn init(mut config: Config) -> PathBuf {
         .log_dir
         .clone()
         .unwrap_or_else(|| default_log_dir(&config.app_name));
-    let _ = std::fs::create_dir_all(&log_dir);
+    ensure_private_dir(&log_dir);
     let log_file = log_dir.join(&config.file_name);
 
     // Crash marker: a previous `running` state means unclean exit.
@@ -564,7 +616,7 @@ pub fn init(mut config: Config) -> PathBuf {
     let prev_unclean = std::fs::read_to_string(&marker)
         .map(|s| s.trim() == "running")
         .unwrap_or(false);
-    let _ = std::fs::write(&marker, "running");
+    let _ = write_private(&marker, "running");
 
     let queue = LogQueue::new(8192);
     let recent = Arc::new(Mutex::new(VecDeque::with_capacity(
@@ -810,7 +862,7 @@ pub fn shutdown() {
         g.queue.close();
         // Clean shutdown marker.
         let marker = g.log_dir.join("session.state");
-        let _ = std::fs::write(&marker, "clean");
+        let _ = write_private(&marker, "clean");
     }
 }
 
@@ -849,14 +901,10 @@ pub fn install_panic_hook() {
         let _ = writeln!(std::io::stderr(), "{line}");
         if let Some(g) = GLOBAL.get() {
             let path = g.log_file.clone();
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
+            if let Ok(mut f) = open_private_append(&path) {
                 let _ = writeln!(f, "{line}");
             }
-            let _ = std::fs::write(g.log_dir.join("session.state"), "running");
+            let _ = write_private(&g.log_dir.join("session.state"), "running");
         }
         previous(info);
     }));
@@ -1006,14 +1054,10 @@ impl RotatingFile {
         max_files: usize,
         total_cap_bytes: u64,
     ) -> Self {
-        let _ = std::fs::create_dir_all(&dir);
+        ensure_private_dir(&dir);
         let path = dir.join(&name);
         let current_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok();
+        let file = open_private_append(&path).ok();
         RotatingFile {
             dir,
             name,
@@ -1065,11 +1109,7 @@ impl RotatingFile {
             let _ = std::fs::rename(self.active_path(), self.rotated_path(1));
         }
         self.current_size = 0;
-        self.file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.active_path())
-            .ok();
+        self.file = open_private_append(&self.active_path()).ok();
         self.prune_total();
     }
 
