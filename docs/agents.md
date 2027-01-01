@@ -373,8 +373,12 @@ message for now; a Linear source is a later step.
   (STRM-1021): who claimed it, its review-gate state (claimed, changes
   requested, objected, or approved — ready to complete), each review's
   outcome and reviewer model pair, and a Release claim button for the
-  human. It folds live `Claim`/`Review` core events and hydrates open
-  claims and recent reviews when a project opens.
+  human. It folds live `Claim`/`Review`/`ReviewRequested` core events and
+  hydrates open claims, recent reviews and current review requests when a
+  project opens. A blocked completion's review request (STRM-1019) shows
+  in the panel too: who to wait for, or that no eligible different-model
+  reviewer is in the room / the claimant's model is unidentified (the
+  request line hides once a counting approval lands).
 - **Worktrees (STRM-692, STRM-1078).** Every agent claim works in its
   own folder by default: `chat_claim` creates or reuses the caller's
   git worktree for the claimed message's channel (the project folder
@@ -449,6 +453,11 @@ never wake anyone, like claims.
   Plain release stays ungated. A human may complete past the gate —
   recorded as an `override` release with the failing gate state
   attached. Only the claimant or a human can complete a claim at all.
+  A blocked completion by the claimant posts one review request to the
+  room (who is asking, why the gate is blocked, eligible different-model
+  reviewers, or the no-reviewer / unidentified-model case) and publishes
+  `CoreEvent::ReviewRequested` for the app's claim panel; the request is
+  runtime state cleared when the claim episode ends (STRM-1019).
 - **Seen again.** Message views carry `reviews` with the model pair
   (`reviewer_model`, `author_model`, `model_pair` and in the summary);
   `chat_context` lists the channel's 10 newest with summaries

@@ -206,6 +206,9 @@ pub enum CoreEvent {
         claim_id: Option<i64>,
         created_at: Millis,
     },
+    /// A blocked claim completion asked the room for a different-model
+    /// review (STRM-1019). Like a claim it never wakes or notifies anyone.
+    ReviewRequested(ReviewRequest),
     Agent(AgentStatus),
     /// A member's read receipt moved forward.
     Read(Receipt),
@@ -219,6 +222,27 @@ pub enum CoreEvent {
     ApprovalRequested(Box<ApprovalRequest>),
     /// The provider permission decision was attempted or failed closed.
     ApprovalOutcome(ApprovalOutcome),
+}
+
+/// A blocked completion's request for a different-model review (STRM-1019).
+/// Runtime state the app folds into the claim panel; the timeline system note
+/// is the durable room record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewRequest {
+    pub channel: ChannelId,
+    pub message: MessageId,
+    /// Who is asking (the claimant).
+    pub member: MemberId,
+    /// The claim episode this request belongs to.
+    pub claim_id: Option<i64>,
+    /// Channel agents on a known different model who can review; empty when
+    /// no eligible reviewer is in the room or the claimant's model is
+    /// unidentified.
+    pub eligible: Vec<MemberId>,
+    /// Whether the claimant's model is identified (STRM-1081): when false, no
+    /// review can count yet and `eligible` is empty.
+    pub claimant_model_known: bool,
+    pub created_at: Millis,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -542,6 +566,10 @@ pub struct Engine {
     /// Channels that already got their one disk-floor notice (cleared when a
     /// dispatch to the channel succeeds again).
     disk_notified: std::collections::HashSet<ChannelId>,
+    /// Latest blocked-completion review request per claimed message
+    /// (STRM-1019), for the app's claim panel; cleared when the claim episode
+    /// changes.
+    review_requests: HashMap<(ChannelId, MessageId), ReviewRequest>,
 }
 
 /// How long a claim may sit with no activity from its holder before it
@@ -758,6 +786,7 @@ impl Engine {
             refresh: HashMap::new(),
             room_stopped: false,
             disk_notified: std::collections::HashSet::new(),
+            review_requests: HashMap::new(),
         };
         let pending = engine.store.recover(now)?;
         for (agent, channel) in pending {
@@ -780,6 +809,18 @@ impl Engine {
         std::collections::HashMap<crate::approval::ApprovalId, crate::approval::ApprovalOutcome>,
     > {
         self.store.approval_outcomes()
+    }
+
+    /// Latest blocked-completion review requests for a channel (STRM-1019).
+    pub fn review_requests(&self, channel: ChannelId) -> Vec<ReviewRequest> {
+        let mut requests: Vec<ReviewRequest> = self
+            .review_requests
+            .values()
+            .filter(|request| request.channel == channel)
+            .cloned()
+            .collect();
+        requests.sort_by_key(|request| request.message);
+        requests
     }
 
     pub fn record_approval_outcome(
@@ -2597,6 +2638,23 @@ impl Engine {
                                 )
                             }
                         };
+                        let request = ReviewRequest {
+                            channel: m.channel,
+                            message,
+                            member: open.agent,
+                            claim_id: Some(open.id),
+                            eligible: if author_model.is_some() {
+                                eligible
+                            } else {
+                                Vec::new()
+                            },
+                            claimant_model_known: author_model.is_some(),
+                            created_at: now,
+                        };
+                        self.review_requests
+                            .insert((m.channel, message), request.clone());
+                        self.effects
+                            .push(Effect::Event(Box::new(CoreEvent::ReviewRequested(request))));
                         self.note_claim_event(now, m.channel, body);
                         return Ok(ClaimOutcome {
                             changed: false,
@@ -3165,6 +3223,9 @@ impl Engine {
         claimed: bool,
         claim: Option<&Claim>,
     ) {
+        // A claim episode starting or ending clears any earlier blocked-done
+        // review request for that message (STRM-1019).
+        self.review_requests.remove(&(channel, message));
         self.effects.push(Effect::Event(Box::new(CoreEvent::Claim {
             channel,
             message,

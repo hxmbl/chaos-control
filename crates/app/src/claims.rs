@@ -17,6 +17,16 @@ struct OpenClaim {
     claimed_at: ct::Millis,
 }
 
+/// A blocked completion's review request (STRM-1019), bound to its claim
+/// episode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredRequest {
+    claim_id: Option<i64>,
+    claimant: ct::MemberId,
+    eligible: Vec<ct::MemberId>,
+    claimant_model_known: bool,
+}
+
 /// A recorded review bound to its claim episode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoredReview {
@@ -64,6 +74,18 @@ pub struct ReviewView {
     pub note: Option<Arc<str>>,
 }
 
+/// A blocked completion's review request as the claim panel draws it
+/// (STRM-1019).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewRequestView {
+    /// Eligible different-model reviewers, by display name (empty in the
+    /// no-eligible-reviewer and unidentified-claimant cases).
+    pub eligible: Vec<Arc<str>>,
+    /// False when the claimant's model is unidentified, so no review can count
+    /// yet.
+    pub claimant_model_known: bool,
+}
+
 /// Everything a message row needs to show and act on its claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimView {
@@ -71,8 +93,34 @@ pub struct ClaimView {
     pub claimant: Arc<str>,
     pub claimed_at: ct::Millis,
     pub reviews: Vec<ReviewView>,
+    /// The latest blocked-completion request for a different-model review, if
+    /// the claimant has hit the gate on this episode (STRM-1019).
+    pub request: Option<ReviewRequestView>,
     /// The local human may force-release any open claim.
     pub can_release: bool,
+}
+
+impl ClaimView {
+    /// The claim panel's one-line review request, if one is outstanding
+    /// (STRM-1019). Hidden once a counting approval makes the gate ready.
+    pub fn request_line(&self) -> Option<String> {
+        if self.status == ClaimStatus::Approved {
+            return None;
+        }
+        let request = self.request.as_ref()?;
+        Some(if !request.claimant_model_known {
+            "Review requested — the claimant's model isn't identified yet, so no review can count."
+                .into()
+        } else if request.eligible.is_empty() {
+            "Review requested — no eligible different-model reviewer is in this room; a human can complete past the gate."
+                .into()
+        } else {
+            format!(
+                "Review requested — awaiting a different-model review from {}.",
+                request.eligible.join(", ")
+            )
+        })
+    }
 }
 
 /// Claim and review state for the open project's #main channel.
@@ -80,12 +128,14 @@ pub struct ClaimView {
 pub(crate) struct ClaimBoard {
     open: HashMap<ct::MessageId, OpenClaim>,
     reviews: HashMap<ct::MessageId, Vec<StoredReview>>,
+    requests: HashMap<ct::MessageId, StoredRequest>,
 }
 
 impl ClaimBoard {
     pub(crate) fn clear(&mut self) {
         self.open.clear();
         self.reviews.clear();
+        self.requests.clear();
     }
 
     /// Folds one live claim/review event. Returns the affected core message
@@ -170,6 +220,25 @@ impl ClaimBoard {
                 }
                 Some(*message)
             }
+            CoreEvent::ReviewRequested(request) => {
+                let open = self.open.get(&request.message)?;
+                if request.claim_id.is_some() && request.claim_id != Some(open.claim_id) {
+                    return None;
+                }
+                if request.member != open.claimant {
+                    return None;
+                }
+                self.requests.insert(
+                    request.message,
+                    StoredRequest {
+                        claim_id: request.claim_id,
+                        claimant: request.member,
+                        eligible: request.eligible.clone(),
+                        claimant_model_known: request.claimant_model_known,
+                    },
+                );
+                Some(request.message)
+            }
             _ => None,
         }
     }
@@ -180,6 +249,7 @@ impl ClaimBoard {
         &mut self,
         claims: Vec<ct::Claim>,
         reviews: Vec<ct::Review>,
+        requests: Vec<chaos_core::engine::ReviewRequest>,
     ) -> Vec<ct::MessageId> {
         self.clear();
         let mut affected = Vec::new();
@@ -191,6 +261,18 @@ impl ClaimBoard {
                     claim_id: claim.id,
                     claimant: claim.agent,
                     claimed_at: claim.claimed_at,
+                },
+            );
+        }
+        for request in requests {
+            affected.push(request.message);
+            self.requests.insert(
+                request.message,
+                StoredRequest {
+                    claim_id: request.claim_id,
+                    claimant: request.member,
+                    eligible: request.eligible,
+                    claimant_model_known: request.claimant_model_known,
                 },
             );
         }
@@ -245,11 +327,27 @@ impl ClaimBoard {
                 }
             })
             .collect();
+        let request = self
+            .requests
+            .get(&message)
+            .filter(|request| {
+                request.claimant == open.claimant
+                    && (request.claim_id.is_none() || request.claim_id == Some(open.claim_id))
+            })
+            .map(|request| ReviewRequestView {
+                eligible: request
+                    .eligible
+                    .iter()
+                    .map(|member| resolve_name(*member))
+                    .collect(),
+                claimant_model_known: request.claimant_model_known,
+            });
         Some(ClaimView {
             status,
             claimant: resolve_name(open.claimant),
             claimed_at: open.claimed_at,
             reviews: review_views,
+            request,
             can_release,
         })
     }
@@ -485,7 +583,7 @@ mod tests {
             created_at: 200,
             claim_id: Some(31),
         };
-        let affected = board.replace_snapshot(vec![claim], vec![review]);
+        let affected = board.replace_snapshot(vec![claim], vec![review], Vec::new());
         assert_eq!(affected, vec![ct::MessageId(4)]);
         let live = review_event(
             4,
@@ -501,5 +599,110 @@ mod tests {
         let view = board.view(ct::MessageId(4), name, true).unwrap();
         assert_eq!(view.status, ClaimStatus::Approved);
         assert_eq!(view.reviews.len(), 1, "duplicate replay is ignored");
+    }
+
+    fn request_event(
+        message: i64,
+        member: i64,
+        claim_id: i64,
+        eligible: Vec<i64>,
+        claimant_model_known: bool,
+    ) -> CoreEvent {
+        CoreEvent::ReviewRequested(chaos_core::engine::ReviewRequest {
+            channel: ct::ChannelId(1),
+            message: ct::MessageId(message),
+            member: ct::MemberId(member),
+            claim_id: Some(claim_id),
+            eligible: eligible.into_iter().map(ct::MemberId).collect(),
+            claimant_model_known,
+            created_at: 700,
+        })
+    }
+
+    #[test]
+    fn review_request_shows_in_the_claim_view_for_its_episode() {
+        let mut board = ClaimBoard::default();
+        board.apply_event(&claim_event(7, 2, 11));
+        let view = board.view(ct::MessageId(7), name, true).unwrap();
+        assert!(view.request.is_none());
+        assert!(view.request_line().is_none());
+
+        // A blocked completion names the eligible different-model reviewers.
+        let affected = board.apply_event(&request_event(7, 2, 11, vec![4, 5], true));
+        assert_eq!(affected, Some(ct::MessageId(7)));
+        let view = board.view(ct::MessageId(7), name, true).unwrap();
+        let request = view.request.as_ref().unwrap();
+        assert!(request.claimant_model_known);
+        assert_eq!(
+            request
+                .eligible
+                .iter()
+                .map(|n| n.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["member-4", "member-5"]
+        );
+        assert_eq!(
+            view.request_line().as_deref(),
+            Some("Review requested — awaiting a different-model review from member-4, member-5.")
+        );
+
+        // A request for another episode or claimant is ignored.
+        board.apply_event(&request_event(7, 3, 11, vec![4], true));
+        board.apply_event(&request_event(7, 2, 99, vec![4], true));
+        assert_eq!(
+            board
+                .view(ct::MessageId(7), name, true)
+                .unwrap()
+                .request
+                .unwrap()
+                .eligible
+                .len(),
+            2
+        );
+
+        // No eligible reviewer is spelled out; unidentified model too.
+        board.apply_event(&request_event(7, 2, 11, Vec::new(), true));
+        let line = board
+            .view(ct::MessageId(7), name, true)
+            .unwrap()
+            .request_line()
+            .unwrap();
+        assert!(
+            line.contains("no eligible different-model reviewer"),
+            "{line}"
+        );
+        assert!(
+            line.contains("a human can complete past the gate"),
+            "{line}"
+        );
+        board.apply_event(&request_event(7, 2, 11, Vec::new(), false));
+        let line = board
+            .view(ct::MessageId(7), name, true)
+            .unwrap()
+            .request_line()
+            .unwrap();
+        assert!(line.contains("model isn't identified"), "{line}");
+
+        // A counting approval hides the request line; releasing clears it.
+        board.apply_event(&review_event(
+            7,
+            4,
+            ct::ReviewOutcome::Approve,
+            Some("model-b"),
+            Some("model-a"),
+            None,
+            11,
+            800,
+        ));
+        let view = board.view(ct::MessageId(7), name, true).unwrap();
+        assert_eq!(view.status, ClaimStatus::Approved);
+        assert!(view.request_line().is_none());
+        board.apply_event(&release_event(7, 2, Some(11)));
+        board.apply_event(&claim_event(7, 2, 12));
+        let view = board.view(ct::MessageId(7), name, true).unwrap();
+        assert!(
+            view.request.is_none(),
+            "a new episode starts with no request"
+        );
     }
 }

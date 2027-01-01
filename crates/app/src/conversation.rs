@@ -236,6 +236,18 @@ fn claim_panel(
             );
         }
     }
+    // A blocked completion's request for a different-model review (STRM-1019)
+    // shows on the claimed message itself, naming who is eligible (or why no
+    // review can count yet).
+    if let Some(line) = claim.request_line() {
+        panel = panel.child(
+            div()
+                .type_style(text::CAPTION)
+                .font_weight(text::MEDIUM)
+                .text_color(t.ink_soft)
+                .child(SharedString::from(line)),
+        );
+    }
     panel.into_any_element()
 }
 

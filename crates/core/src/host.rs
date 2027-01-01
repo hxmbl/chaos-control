@@ -4076,6 +4076,16 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// The channel's current blocked-completion review requests (STRM-1019:
+    /// the app hydrates the claim panel with them).
+    pub async fn review_requests(
+        &self,
+        channel: ChannelId,
+    ) -> Result<Vec<crate::engine::ReviewRequest>, String> {
+        self.with_engine(move |e, _| Ok(e.review_requests(channel)))
+            .await?
+    }
+
     /// Gets (`remove` false) or removes (`remove` true) `member`'s git
     /// worktree for `channel`'s project (STRM-692). Removal refuses
     /// while the worktree is dirty (ignored files only with `force`);
