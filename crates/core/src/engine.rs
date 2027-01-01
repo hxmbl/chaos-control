@@ -226,6 +226,12 @@ pub struct AgentStatus {
     pub agent: MemberId,
     pub channel: ChannelId,
     pub glow: Glow,
+    /// Effective lifecycle for this channel: `Unresponsive > global Sleeping >
+    /// chat Sleeping > Active` (STRM-1119). Unlike `glow`, which describes the
+    /// harness session, this is the agent's own state.
+    pub lifecycle: LifecycleState,
+    /// Whether a turn is actually in flight for this agent in this channel.
+    pub working: bool,
     /// One line for the Agent Status tooltip.
     pub presence: Option<Arc<str>>,
 }
@@ -485,7 +491,7 @@ struct Rt {
     sent_in_turn: Vec<(MessageId, Arc<str>)>,
     /// What the agent runtime called itself in the last handshake.
     runtime: Option<Arc<str>>,
-    last_status: Option<(Glow, Option<Arc<str>>)>,
+    last_status: Option<(Glow, LifecycleState, bool, Option<Arc<str>>)>,
     /// Stop-and-check holds dispatch while its high-priority instruction is
     /// in flight, so a late cancel result cannot resume queued work first.
     /// Released (and pumped) by the caller; see [`Engine::set_dispatch_hold`].
@@ -1174,12 +1180,31 @@ impl Engine {
         let failing = rt.failures >= self.policy.max_failures;
         // Error mode is `Unresponsive > ...` in `lifecycle::delivery_decision`;
         // render red for both a runtime failure and a persisted lifecycle.
-        let unresponsive_lifecycle = self
+        let global_lifecycle = self
             .store
             .agent_lifecycle(agent)
-            .map(|s| s == LifecycleState::Unresponsive)
+            .unwrap_or_else(|_| LifecycleState::default_for_new_agent());
+        let unresponsive_lifecycle = global_lifecycle == LifecycleState::Unresponsive;
+        let failing_or_red = rt.red.is_some() || failing || unresponsive_lifecycle;
+        let chat_sleeping = self
+            .channel_memberships(agent, channel)
+            .map(|chats| {
+                chats
+                    .iter()
+                    .any(|(_, state)| *state == MembershipState::Sleeping)
+            })
             .unwrap_or(false);
-        let glow = if rt.red.is_some() || failing || unresponsive_lifecycle {
+        // STRM-1119: the agent-facing lifecycle, not the session phase. A
+        // sleeping agent is sleeping even with a session still open, and an
+        // awake agent is active even when its idle session has closed.
+        let lifecycle = if failing_or_red {
+            LifecycleState::Unresponsive
+        } else if global_lifecycle == LifecycleState::Sleeping || chat_sleeping {
+            LifecycleState::Sleeping
+        } else {
+            LifecycleState::Active
+        };
+        let glow = if failing_or_red {
             Glow::Unresponsive
         } else if rt.phase == Phase::Open || busy || rt.retry_at.is_some() {
             Glow::Active
@@ -1262,6 +1287,8 @@ impl Engine {
             agent,
             channel,
             glow,
+            lifecycle,
+            working: busy,
             presence,
         }
     }
@@ -1307,7 +1334,12 @@ impl Engine {
 
     pub(crate) fn publish_status(&mut self, agent: MemberId, channel: ChannelId) {
         let status = self.status(agent, channel);
-        let key = (status.glow, status.presence.clone());
+        let key = (
+            status.glow,
+            status.lifecycle,
+            status.working,
+            status.presence.clone(),
+        );
         let rt = self.rt.entry((agent, channel)).or_default();
         if rt.last_status.as_ref() != Some(&key) {
             rt.last_status = Some(key);
@@ -1891,10 +1923,8 @@ impl Engine {
                 // An explicit ping wakes a globally sleeping agent (and
                 // clears any user-forced sleep); ping wakes are not a
                 // user-set sleep.
-                self.store
-                    .set_agent_lifecycle(target.id, LifecycleState::Active, false)
+                self.set_agent_lifecycle(target.id, LifecycleState::Active, false)
                     .map_err(|e| PostError::Store(e.to_string()))?;
-                self.publish_status(target.id, channel);
             }
             if retry_unresponsive {
                 // Leave error mode to retry; a failed attempt re-enters it.
@@ -1904,8 +1934,7 @@ impl Engine {
                     .map_err(|e| PostError::Store(e.to_string()))?
                     != LifecycleState::Active
                 {
-                    self.store
-                        .set_agent_lifecycle(target.id, LifecycleState::Active, false)
+                    self.set_agent_lifecycle(target.id, LifecycleState::Active, false)
                         .map_err(|e| PostError::Store(e.to_string()))?;
                 }
                 let rt = self.rt.entry((target.id, channel)).or_default();
@@ -3811,7 +3840,28 @@ impl Engine {
     ) -> Result<(), SettingError> {
         self.store
             .set_agent_lifecycle(member, state, forced_sleep)
-            .map_err(Self::lifecycle_err)
+            .map_err(Self::lifecycle_err)?;
+        // Lifecycle is part of the published status now (STRM-1119): a global
+        // sleep/wake changes the row in every channel the agent belongs to.
+        for channel in self.agent_channels(member) {
+            self.publish_status(member, channel);
+        }
+        Ok(())
+    }
+
+    /// Every channel the agent is a member of, across all open projects.
+    fn agent_channels(&self, member: MemberId) -> Vec<ChannelId> {
+        let mut channels = Vec::new();
+        let Ok(projects) = self.store.projects() else {
+            return channels;
+        };
+        for project in projects {
+            let Ok(of_agent) = self.store.channels_of(member, &project.id) else {
+                continue;
+            };
+            channels.extend(of_agent.into_iter().map(|c| c.id));
+        }
+        channels
     }
 
     /// Whether this agent was put to sleep by an explicit user action.
@@ -3843,7 +3893,14 @@ impl Engine {
     ) -> Result<(), SettingError> {
         self.store
             .set_chat_membership_lifecycle(chat, member, state, forced_sleep)
-            .map_err(Self::lifecycle_err)
+            .map_err(Self::lifecycle_err)?;
+        // A chat-scoped sleep is visible in that chat's row (STRM-1119).
+        if let Ok(channels) = self.store.chat_channels(chat) {
+            for channel in channels {
+                self.publish_status(member, channel);
+            }
+        }
+        Ok(())
     }
 
     /// Whether this chat membership was explicitly force-slept by the user.
@@ -3892,9 +3949,7 @@ impl Engine {
     ) -> Result<(), SettingError> {
         for (chat, state) in self.channel_memberships(member, channel)? {
             if state == MembershipState::Sleeping {
-                self.store
-                    .set_chat_membership_lifecycle(chat, member, MembershipState::Active, false)
-                    .map_err(Self::lifecycle_err)?;
+                self.set_chat_membership_lifecycle(chat, member, MembershipState::Active, false)?;
             }
         }
         Ok(())

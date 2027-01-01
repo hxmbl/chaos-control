@@ -1060,6 +1060,16 @@ resolved `ignored` still shows "read, chose not to reply" (STRM-766) — the
 one presence note rebuilt from the store rather than engine memory.
 Never part of the chat log.
 
+The Agents panel row follows the agent's effective lifecycle, not the harness
+session (STRM-1119). `AgentStatus` carries `lifecycle` (`Unresponsive >
+global Sleeping > chat Sleeping > Active`) and `working` (a turn is actually
+in flight), and lifecycle changes publish a fresh status even while a
+session stays open. An idle row shows its state — or, when unresponsive, why
+(billing/auth, missing harness, repeated failures, stopped answering) instead
+of keeping the reason in the tooltip. A working row shows the current
+activity note with the same shimmer (falling back to the cycling verbs when
+the harness reported none), with the quiet-time phrase taking over after 90s.
+
 The CLI log (same sink as the engine's dispatch/turn-ended lines, which
 carry outcome and duration) announces agent state changes with channel
 (`Bot #main state sleeping -> Active`) and meaningful activity changes
