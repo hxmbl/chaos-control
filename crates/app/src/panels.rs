@@ -490,8 +490,14 @@ impl Panels {
                 Some(p) => {
                     let reach = SIDE_INSET + self.width(side) + PEEK_SLACK;
                     match side {
-                        Side::Left => (p.x < EDGE_ZONE, p.x < reach),
-                        Side::Right => (p.x >= width - EDGE_ZONE, p.x >= width - reach),
+                        Side::Left => (
+                            p.x >= px(0.) && p.x < EDGE_ZONE,
+                            p.x >= px(0.) && p.x < reach,
+                        ),
+                        Side::Right => (
+                            p.x < width && p.x >= width - EDGE_ZONE,
+                            p.x < width && p.x >= width - reach,
+                        ),
                     }
                 }
             };
@@ -785,6 +791,29 @@ mod tests {
         p.pointer(near_left(400.), false, now);
         p.pointer(None, false, now);
         assert!(p.poll(now + PEEK_GRACE));
+    }
+
+    #[test]
+    fn off_window_coordinates_do_not_open_or_hold_a_peek() {
+        let (mut p, now) = panels(800.);
+        // Farther left than the window: negative x must not count as the edge.
+        assert!(!p.pointer(Some(point(px(-5.), px(400.))), false, now));
+        assert!(!p.peeking(Side::Left));
+
+        // Open normally, then move outside the window to the left: that is a
+        // leave, not "inside the panel", so the grace closes it.
+        p.pointer(near_left(400.), false, now);
+        assert!(p.peeking(Side::Left));
+        let left = now + Duration::from_millis(50);
+        p.pointer(Some(point(px(-1.), px(400.))), false, left);
+        assert_eq!(p.next_deadline(), Some(left + PEEK_GRACE));
+        assert!(p.poll(left + PEEK_GRACE));
+        assert!(!p.peeking(Side::Left));
+
+        // Right side: past the window's right edge must not open the peek.
+        let (mut p, now) = panels(1000.);
+        assert!(!p.pointer(Some(point(px(1005.), px(300.))), false, now));
+        assert!(!p.peeking(Side::Right));
     }
 
     #[test]
