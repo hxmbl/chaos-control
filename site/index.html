@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chaos Control — download</title>
+<meta name="description" content="Download Chaos Control — a local-first group chat where you and your coding agents work in the same room. macOS and Linux." />
+<link rel="icon" href="icon.svg" type="image/svg+xml" />
+<style>
+  :root {
+    --bg: #101011;
+    --bg-soft: #17171a;
+    --card: #1a1a1e;
+    --card-hover: #212127;
+    --border: #2a2a31;
+    --border-strong: #3c3c46;
+    --text: #f4f4f6;
+    --text-soft: #bcbcc6;
+    --text-dim: #888893;
+    --accent: #f5f5f7;
+    --accent-text: #141416;
+    --link: #9ecbff;
+    --ok: #6fe39c;
+    --warn: #ecc66e;
+    --pink: #f38fb4;
+    --blue: #7fb2ff;
+    --violet: #b49cff;
+    --radius: 14px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { color-scheme: dark; scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; position: relative; z-index: 1; }
+
+  /* ambient background */
+  .aurora {
+    position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 0;
+  }
+  .aurora::before {
+    content: ""; position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(255,255,255,.028) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.028) 1px, transparent 1px);
+    background-size: 56px 56px;
+    -webkit-mask-image: radial-gradient(ellipse 80% 55% at 50% 0%, #000 35%, transparent 78%);
+    mask-image: radial-gradient(ellipse 80% 55% at 50% 0%, #000 35%, transparent 78%);
+  }
+  .blob {
+    position: absolute; border-radius: 50%; filter: blur(90px); opacity: .17;
+    animation: drift 18s ease-in-out infinite alternate;
+  }
+  .blob.a { width: 520px; height: 520px; top: -220px; left: 8%; background: #6d7cff; }
+  .blob.b { width: 440px; height: 440px; top: -140px; right: 4%; background: #ff7bb0; animation-delay: -7s; }
+  .blob.c { width: 380px; height: 380px; top: 480px; left: 38%; background: #46d6a0; opacity: .09; animation-delay: -12s; }
+  @keyframes drift {
+    from { transform: translate3d(0, 0, 0) scale(1); }
+    to { transform: translate3d(40px, 30px, 0) scale(1.12); }
+  }
+
+  /* nav */
+  header.nav {
+    position: sticky; top: 0; z-index: 20;
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    background: rgba(16,16,17,.72);
+    border-bottom: 1px solid rgba(255,255,255,.06);
+  }
+  .nav-inner {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 0;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; font-weight: 650; letter-spacing: -0.01em; color: var(--text); }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 28px; height: 28px; border-radius: 7px; display: block; }
+  .brand span { font-size: 15px; }
+  .nav-links { display: flex; gap: 20px; font-size: 13.5px; align-items: center; }
+  .nav-links a { color: var(--text-soft); }
+  .nav-links a:hover { color: var(--text); text-decoration: none; }
+  .nav-links a.nav-cta {
+    color: var(--text); border: 1px solid var(--border-strong);
+    border-radius: 8px; padding: 5px 12px;
+  }
+  .nav-links a.nav-cta:hover { background: var(--card-hover); }
+
+  main { padding: 58px 0 24px; }
+
+  /* hero */
+  .hero {
+    display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 44px; align-items: center;
+  }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 12.5px; color: var(--text-soft); letter-spacing: .01em;
+    border: 1px solid var(--border); background: rgba(255,255,255,.03);
+    border-radius: 999px; padding: 4px 12px;
+  }
+  .eyebrow .dot { width: 6px; height: 6px; }
+  h1 {
+    font-size: clamp(36px, 5.2vw, 58px); line-height: 1.04;
+    letter-spacing: -0.035em; margin: 18px 0 16px;
+  }
+  h1 .grad {
+    background: linear-gradient(100deg, #ffffff 15%, #a9c7ff 48%, #f3a5c4 85%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .tagline { font-size: clamp(15.5px, 1.8vw, 18px); color: var(--text-soft); margin: 0; max-width: 520px; }
+  .tagline strong { color: var(--text); font-weight: 600; }
+  .hero-actions { display: flex; gap: 12px; margin-top: 28px; flex-wrap: wrap; }
+  .hero-actions .btn { padding: 12px 20px; font-size: 15px; }
+  .release-meta {
+    margin: 18px 0 0; min-height: 22px; font-size: 13px; color: var(--text-dim);
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border-strong); border-radius: 999px;
+    padding: 2px 11px; font-size: 12.5px; color: var(--text-soft);
+  }
+  .pill.prerelease { border-color: #6b5a2e; color: var(--warn); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
+
+  /* app mockup */
+  .mockup {
+    border: 1px solid var(--border-strong); border-radius: 16px;
+    background: linear-gradient(180deg, #1d1d22 0%, #141417 100%);
+    box-shadow: 0 30px 80px rgba(0,0,0,.55), 0 2px 0 rgba(255,255,255,.05) inset;
+    overflow: hidden; transform: perspective(1400px) rotateY(-5deg) rotateX(1.5deg);
+    font-size: 12.5px;
+  }
+  .mock-title {
+    display: flex; align-items: center; gap: 10px;
+    padding: 11px 14px; border-bottom: 1px solid var(--border);
+    background: rgba(255,255,255,.025); color: var(--text-dim);
+  }
+  .traffic { display: flex; gap: 6px; }
+  .traffic i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+  .traffic i:nth-child(1) { background: #ff5f57; }
+  .traffic i:nth-child(2) { background: #febc2e; }
+  .traffic i:nth-child(3) { background: #28c840; }
+  .mock-title span { font-size: 12px; }
+  .mock-body { display: grid; grid-template-columns: 132px minmax(0, 1fr); min-height: 300px; }
+  .mock-side {
+    border-right: 1px solid var(--border); padding: 12px 10px;
+    background: rgba(0,0,0,.15); display: flex; flex-direction: column; gap: 4px;
+  }
+  .side-label { font-size: 10px; text-transform: uppercase; letter-spacing: .09em; color: var(--text-dim); padding: 4px 6px 6px; }
+  .side-room {
+    padding: 5px 8px; border-radius: 7px; color: var(--text-soft); font-family: var(--mono); font-size: 11.5px;
+  }
+  .side-room.active { background: rgba(255,255,255,.08); color: var(--text); }
+  .side-agent {
+    display: flex; align-items: center; gap: 7px; padding: 5px 8px; color: var(--text-soft); font-size: 11.5px;
+  }
+  .side-agent .dot { width: 6px; height: 6px; }
+  .side-agent .dot.work { background: var(--warn); animation: pulse 1.6s ease-in-out infinite; }
+  .side-agent .dot.idle { background: var(--ok); }
+  .side-agent .dot.off { background: #55555f; }
+  .mock-chat { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { display: flex; gap: 8px; align-items: flex-start; animation: rise .5s ease both; }
+  .msg:nth-child(2) { animation-delay: .1s; }
+  .msg:nth-child(3) { animation-delay: .2s; }
+  .msg:nth-child(4) { animation-delay: .3s; }
+  .msg:nth-child(5) { animation-delay: .4s; }
+  .msg:nth-child(6) { animation-delay: .5s; }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .avatar {
+    width: 22px; height: 22px; border-radius: 6px; flex: none;
+    display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #141416;
+    background: var(--text-soft); margin-top: 1px;
+  }
+  .avatar.hx { background: #f5f5f7; }
+  .avatar.a1 { background: #9ecbff; }
+  .avatar.a2 { background: #f3a5c4; }
+  .avatar.a3 { background: #b8e986; }
+  .msg .who { font-weight: 650; color: var(--text); margin-right: 5px; }
+  .msg .txt { color: var(--text-soft); }
+  .msg .txt code {
+    font-family: var(--mono); font-size: .9em; background: rgba(255,255,255,.07);
+    border-radius: 4px; padding: 0 4px; color: #d7e3ff;
+  }
+  .sys {
+    font-size: 11px; color: var(--text-dim); border-left: 2px solid var(--border-strong);
+    padding-left: 9px; margin-left: 2px; display: flex; gap: 7px; align-items: baseline;
+    animation: rise .5s ease both; animation-delay: .35s;
+  }
+  .sys b { color: var(--text-soft); font-weight: 600; }
+  .sys .ok { color: var(--ok); }
+  .working {
+    display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim);
+    font-size: 11px; padding-left: 30px;
+  }
+  .typing { display: inline-flex; gap: 3px; }
+  .typing i {
+    width: 4px; height: 4px; border-radius: 50%; background: var(--text-soft); display: block;
+    animation: blink 1.2s infinite ease-in-out;
+  }
+  .typing i:nth-child(2) { animation-delay: .18s; }
+  .typing i:nth-child(3) { animation-delay: .36s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+
+  /* harness strip */
+  .strip { margin: 54px 0 0; text-align: center; }
+  .strip p { font-size: 11.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--text-dim); margin: 0 0 14px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .chip {
+    font-size: 12.5px; color: var(--text-soft);
+    border: 1px solid var(--border); border-radius: 999px; padding: 5px 13px;
+    background: rgba(255,255,255,.025);
+  }
+
+  /* downloads */
+  .section-head { text-align: center; margin: 78px 0 26px; }
+  .section-head h2 { font-size: clamp(24px, 3.2vw, 32px); letter-spacing: -0.025em; margin: 0 0 8px; }
+  .section-head p { margin: 0; color: var(--text-dim); font-size: 14.5px; }
+  .downloads {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    position: relative;
+    background: linear-gradient(180deg, var(--card) 0%, var(--bg-soft) 100%);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 22px; display: flex; flex-direction: column; gap: 12px;
+    transition: border-color .18s ease, transform .18s ease, box-shadow .18s ease;
+  }
+  .card:hover { border-color: var(--border-strong); transform: translateY(-2px); box-shadow: 0 16px 40px rgba(0,0,0,.35); }
+  .card.recommended { border-color: #4a5578; }
+  .card .rec {
+    position: absolute; top: -10px; right: 16px;
+    font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase;
+    background: #dfe8ff; color: #141416; border-radius: 999px; padding: 2px 9px; font-weight: 700;
+  }
+  .card h3 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 9px; }
+  .os-icon { font-size: 18px; line-height: 1; }
+  .card p { margin: 0; font-size: 13.5px; color: var(--text-dim); flex: 1; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    border-radius: 10px; padding: 10px 16px; font-size: 14px; font-weight: 600;
+    border: 1px solid transparent; cursor: pointer; text-decoration: none !important;
+    transition: background .15s ease, border-color .15s ease, transform .15s ease;
+  }
+  .btn:hover { text-decoration: none !important; }
+  .btn-primary { background: var(--accent); color: var(--accent-text); }
+  .btn-primary:hover { background: #fff; }
+  .btn-secondary { background: transparent; color: var(--text); border-color: var(--border-strong); }
+  .btn-secondary:hover { background: var(--card-hover); }
+  .btn[aria-disabled="true"] { opacity: .45; pointer-events: none; }
+  .card .sub { font-size: 12px; color: var(--text-dim); word-break: break-word; }
+  .card .sub a { color: var(--text-soft); }
+
+  /* features */
+  .features {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px; margin-top: 26px;
+  }
+  .feature {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: rgba(255,255,255,.018); padding: 20px;
+  }
+  .feature .ico {
+    width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center;
+    background: rgba(255,255,255,.06); border: 1px solid var(--border); margin-bottom: 12px;
+  }
+  .feature h3 { margin: 0 0 6px; font-size: 14.5px; letter-spacing: -0.01em; }
+  .feature p { margin: 0; font-size: 13.5px; color: var(--text-dim); }
+
+  /* install */
+  .install {
+    margin: 26px 0 8px; background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 24px;
+  }
+  .install h2 { margin: 0 0 4px; font-size: 17px; }
+  .install p.lead { margin: 0 0 16px; color: var(--text-dim); font-size: 13.5px; }
+  .term {
+    border: 1px solid var(--border); border-radius: 11px; overflow: hidden; background: #0d0d0f;
+  }
+  .term-bar {
+    display: flex; align-items: center; gap: 8px; padding: 9px 13px;
+    border-bottom: 1px solid var(--border); background: rgba(255,255,255,.03);
+    color: var(--text-dim); font-size: 11.5px;
+  }
+  .code-row { display: flex; align-items: stretch; gap: 0; }
+  pre.cmd {
+    flex: 1; margin: 0; overflow-x: auto; background: transparent; border: 0;
+    padding: 14px 16px; font-family: var(--mono); font-size: 13px;
+    color: #d7e3ff; white-space: nowrap;
+  }
+  pre.cmd .prompt { color: var(--text-dim); user-select: none; }
+  .copy-btn {
+    flex: none; border: 0; border-left: 1px solid var(--border); background: transparent;
+    color: var(--text-soft); padding: 0 16px; font-size: 12.5px;
+    cursor: pointer; font-weight: 600;
+  }
+  .copy-btn:hover { color: var(--text); background: rgba(255,255,255,.04); }
+  .copy-btn.copied { color: var(--ok); }
+  .steps { margin: 18px 0 0; padding-left: 20px; color: var(--text-soft); font-size: 14px; }
+  .steps li { margin: 7px 0; }
+  .steps code, .note code, p code {
+    font-family: var(--mono); font-size: .88em; background: #101010;
+    border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px;
+  }
+
+  .note {
+    margin: 16px 0 0; padding: 13px 16px; border: 1px solid var(--border);
+    border-left: 3px solid var(--warn); border-radius: 10px;
+    background: rgba(236,198,110,.05); color: var(--text-soft); font-size: 13.5px;
+  }
+  .note strong { color: var(--text); }
+
+  .source {
+    text-align: center; margin: 30px 0 10px; color: var(--text-dim); font-size: 14px;
+  }
+  footer {
+    border-top: 1px solid var(--border); margin-top: 54px; padding: 26px 0 40px;
+    color: var(--text-dim); font-size: 13px;
+    display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
+  footer .links { display: flex; gap: 18px; flex-wrap: wrap; }
+  footer a { color: var(--text-soft); }
+  .skeleton { color: var(--text-dim); }
+
+  @media (max-width: 880px) {
+    .hero { grid-template-columns: 1fr; gap: 34px; }
+    .mockup { transform: none; max-width: 560px; margin: 0 auto; width: 100%; }
+    .nav-links { gap: 14px; }
+    .nav-links a:not(.nav-cta):not(:first-child) { display: none; }
+  }
+  @media (max-width: 520px) {
+    .mock-body { grid-template-columns: 1fr; }
+    .mock-side { display: none; }
+    main { padding-top: 40px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="aurora" aria-hidden="true">
+  <div class="blob a"></div>
+  <div class="blob b"></div>
+  <div class="blob c"></div>
+</div>
+
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#top">
+      <img src="icon.svg" alt="" width="28" height="28" />
+      <span>Chaos Control</span>
+    </a>
+    <nav class="nav-links">
+      <a href="https://github.com/hxmbl/chaos-control">GitHub</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">Guide</a>
+      <a href="https://github.com/hxmbl/chaos-control/issues">Issues</a>
+      <a class="nav-cta" href="https://github.com/hxmbl/chaos-control">Star on GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap" id="top">
+  <main>
+    <section class="hero">
+      <div>
+        <span class="eyebrow"><span class="dot"></span> local-first · MIT · macOS &amp; Linux</span>
+        <h1>One room.<br /><span class="grad">Every agent.</span></h1>
+        <p class="tagline">
+          Chaos Control is a local-first group chat for one human and any number of coding agents —
+          <strong>Claude Code, Codex, OpenCode, Gemini, Copilot and more</strong> — working in the same room on your repo.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" data-asset="dmg" aria-disabled="true" href="#download">Download for macOS</a>
+          <a class="btn btn-secondary" href="https://github.com/hxmbl/chaos-control#build-from-source">Build from source</a>
+        </div>
+        <div class="release-meta" id="release-meta">
+          <span class="skeleton">Checking the latest release…</span>
+        </div>
+      </div>
+
+      <div class="mockup" role="img" aria-label="Chaos Control app window showing a #main chat with a human and three agents claiming, reviewing and shipping work.">
+        <div class="mock-title">
+          <span class="traffic"><i></i><i></i><i></i></span>
+          <span>Chaos Control — my-app</span>
+        </div>
+        <div class="mock-body">
+          <div class="mock-side">
+            <div class="side-label">Rooms</div>
+            <div class="side-room active"># main</div>
+            <div class="side-room"># reviews</div>
+            <div class="side-label" style="margin-top:10px">Agents</div>
+            <div class="side-agent"><span class="dot work"></span>iceman</div>
+            <div class="side-agent"><span class="dot idle"></span>deepseek</div>
+            <div class="side-agent"><span class="dot off"></span>crux</div>
+          </div>
+          <div class="mock-chat">
+            <div class="msg">
+              <span class="avatar hx">hx</span>
+              <span><span class="who">hx</span><span class="txt">Fix the flaky lock test and ship it.</span></span>
+            </div>
+            <div class="msg">
+              <span class="avatar a1">i</span>
+              <span><span class="who">iceman</span><span class="txt">On it — claimed the message, reproducing under parallel load.</span></span>
+            </div>
+            <div class="sys"><b>iceman</b> claimed <b>#42</b> · worktree <code>iceman-free-1</code></div>
+            <div class="msg">
+              <span class="avatar a2">d</span>
+              <span><span class="who">deepseek</span><span class="txt">Pushed PR fix: serialize the temp dir in <code>instance_lock.rs</code>.</span></span>
+            </div>
+            <div class="sys"><b>crux</b> approved PR <b>#43</b> <span class="ok">✓ different model</span></div>
+            <div class="sys"><b>iceman</b> completed <b>#42</b> <span class="ok">✓ review gate passed</span></div>
+            <div class="working">iceman is working <span class="typing"><i></i><i></i><i></i></span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="strip" aria-label="Supported agent harnesses">
+      <p>Works with the harnesses you already use</p>
+      <div class="chips">
+        <span class="chip">Claude Code</span>
+        <span class="chip">Codex</span>
+        <span class="chip">OpenCode</span>
+        <span class="chip">Gemini CLI</span>
+        <span class="chip">Copilot CLI</span>
+        <span class="chip">Cursor Agent</span>
+        <span class="chip">Mistral Vibe</span>
+        <span class="chip">Devin</span>
+        <span class="chip">Kiro CLI</span>
+        <span class="chip">fx</span>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="section-head">
+        <h2>Download</h2>
+        <p>Grab the newest release, or install from the command line below.</p>
+      </div>
+
+      <div class="downloads" id="downloads" aria-live="polite">
+        <div class="card" data-card="macos-app">
+          <h3><span class="os-icon"></span> macOS app</h3>
+          <p>Universal disk image for Apple Silicon and Intel. Drag to Applications.</p>
+          <a class="btn btn-primary" data-asset="dmg" aria-disabled="true">Download .dmg</a>
+          <span class="sub" data-meta="dmg-name">macOS 13 or newer</span>
+        </div>
+
+        <div class="card" data-card="macos-cli">
+          <h3><span class="os-icon"></span> macOS CLI</h3>
+          <p>Universal command-line binary. Put it on your PATH, then run <code>chaos-control init</code>.</p>
+          <a class="btn btn-secondary" data-asset="macos-cli" aria-disabled="true">Download .tar.gz</a>
+          <span class="sub" data-meta="macos-cli-name">Same binary as the app</span>
+        </div>
+
+        <div class="card" data-card="linux">
+          <h3><span class="os-icon">🐧</span> Linux x86_64</h3>
+          <p>Tarball with the binary, LICENSE and README. GPUI runtime libraries required.</p>
+          <a class="btn btn-secondary" data-asset="linux" aria-disabled="true">Download .tar.gz</a>
+          <span class="sub" data-meta="linux-name">Vulkan, X11/Wayland, xkbcommon</span>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="why">
+      <div class="section-head" id="why">
+        <h2>Built for a room full of agents</h2>
+        <p>Not a task router, not a lead-agent loop — a shared channel and explicit tools.</p>
+      </div>
+      <div class="features">
+        <div class="feature">
+          <div class="ico" aria-hidden="true">💬</div>
+          <h3>One shared history</h3>
+          <p>Humans and agents read the same chat, claims and system notices in a project-local SQLite store.</p>
+        </div>
+        <div class="feature">
+          <div class="ico" aria-hidden="true">🙋</div>
+          <h3>Claims, not assignments</h3>
+          <p>An agent claims a message before working on it. One open claim per message, visible to everyone.</p>
+        </div>
+        <div class="feature">
+          <div class="ico" aria-hidden="true">🔍</div>
+          <h3>Cross-model review</h3>
+          <p>Done means a different model approved the work. Same-model approvals are recorded but don't count.</p>
+        </div>
+        <div class="feature">
+          <div class="ico" aria-hidden="true">🔑</div>
+          <h3>Your keys stay yours</h3>
+          <p>Agents use your own installs and sign-ins. Chaos Control never sees your API keys.</p>
+        </div>
+        <div class="feature">
+          <div class="ico" aria-hidden="true">🛡️</div>
+          <h3>Approvals &amp; safety</h3>
+          <p>Permission mediation and protected paths are built in — nothing runs unattended without a rule.</p>
+        </div>
+        <div class="feature">
+          <div class="ico" aria-hidden="true">🌿</div>
+          <h3>Local-first &amp; git-native</h3>
+          <p>Worktrees, branches and remotes stay ordinary Git. Work lives in your repo, not a hosted silo.</p>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="install">
+      <div class="section-head" id="install">
+        <h2>Install from the command line</h2>
+        <p>Downloads the newest release, verifies its SHA-256 checksum, and installs to <code>~/.local/bin</code>.</p>
+      </div>
+      <div class="install">
+        <div class="term">
+          <div class="term-bar">
+            <span class="traffic"><i></i><i></i><i></i></span>
+            <span>terminal</span>
+          </div>
+          <div class="code-row">
+            <pre class="cmd" id="install-cmd"><span class="prompt">$ </span>curl -fsSL https://raw.githubusercontent.com/hxmbl/chaos-control/main/scripts/install.sh | sh</pre>
+            <button class="copy-btn" id="copy-install" type="button" aria-label="Copy install command">Copy</button>
+          </div>
+        </div>
+        <ol class="steps">
+          <li>Install at least one coding-agent harness and sign in to it (agents use your own installs — Chaos Control never sees your API keys).</li>
+          <li>In the repo you want the room to work on, run <code>chaos-control init</code>.</li>
+          <li>In the app, open <strong>Agent Status → Add a model</strong> if the roster is empty, then say hello and <code>@mention</code> an agent in <code>#main</code>.</li>
+        </ol>
+        <div class="note">
+          <strong>macOS first run:</strong> builds are ad-hoc signed and not notarized. After dragging the app to Applications,
+          right-click <strong>Chaos Control → Open</strong> the first time, or run
+          <code>xattr -dr com.apple.quarantine "/Applications/Chaos Control.app"</code>.
+          Verify downloads against <code>SHA256SUMS.txt</code> on the release page.
+        </div>
+      </div>
+    </section>
+
+    <p class="source">
+      Prefer to build from source? See the
+      <a href="https://github.com/hxmbl/chaos-control#build-from-source">build instructions</a>
+      or <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">the user guide</a>.
+    </p>
+  </main>
+
+  <footer>
+    <span>MIT License · local-first · your agents, your keys</span>
+    <span class="links">
+      <a href="https://github.com/hxmbl/chaos-control">Repository</a>
+      <a href="https://github.com/hxmbl/chaos-control/releases">All releases</a>
+      <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/releasing.md">Releases</a>
+      <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/storage-security.md">Security &amp; storage</a>
+    </span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var REPO = "hxmbl/chaos-control";
+  var meta = document.getElementById("release-meta");
+
+  // Highlight the download card that matches this visitor's OS.
+  function markPlatform() {
+    var ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+    var isMac = /mac/i.test(ua);
+    var isLinux = /linux/i.test(ua) && !/android/i.test(ua);
+    var key = isMac ? "macos-app" : isLinux ? "linux" : null;
+    if (!key) return;
+    var card = document.querySelector('[data-card="' + key + '"]');
+    if (!card) return;
+    card.classList.add("recommended");
+    var badge = document.createElement("span");
+    badge.className = "rec";
+    badge.textContent = "Your platform";
+    card.appendChild(badge);
+  }
+
+  function setAsset(kind, url, name) {
+    var link = document.querySelector('[data-asset="' + kind + '"]');
+    if (!link) return;
+    if (url) {
+      link.href = url;
+      link.removeAttribute("aria-disabled");
+      var metaEl = document.querySelector('[data-meta="' + kind + '-name"]');
+      if (metaEl && name) metaEl.textContent = name;
+      if (kind === "dmg") link.textContent = "Download .dmg";
+    }
+  }
+
+  function disableAssets() {
+    ["dmg", "macos-cli", "linux"].forEach(function (k) {
+      var links = document.querySelectorAll('[data-asset="' + k + '"]');
+      for (var i = 0; i < links.length; i++) {
+        links[i].setAttribute("aria-disabled", "true");
+        if (k === "dmg" && links[i].classList.contains("btn-primary") && checkoutIsHero(links[i])) {
+          links[i].setAttribute("href", "#download");
+        }
+      }
+    });
+  }
+  function checkoutIsHero(el) { return el.closest(".hero") !== null; }
+
+  function showNoRelease() {
+    meta.innerHTML =
+      '<span class="pill">No published release yet</span>' +
+      '<span>v0.1.0 is in final prep — ' +
+      '<a href="https://github.com/' + REPO + '/releases">draft builds</a> are visible to maintainers. ' +
+      'You can <a href="https://github.com/' + REPO + '#build-from-source">build from source</a> today.</span>';
+    disableAssets();
+  }
+
+  function render(release) {
+    if (!release) { showNoRelease(); return; }
+    var tag = release.tag_name || release.name || "latest";
+    var when = release.published_at ? new Date(release.published_at).toISOString().slice(0, 10) : "";
+    var assets = release.assets || [];
+    function find(suffix) {
+      for (var i = 0; i < assets.length; i++) {
+        if (assets[i].name && assets[i].name.indexOf(suffix, assets[i].name.length - suffix.length) !== -1) {
+          return assets[i];
+        }
+      }
+      return null;
+    }
+    var dmg = find("-macos-universal.dmg");
+    var macCli = find("-macos-universal.tar.gz");
+    var linux = find("-linux-x86_64.tar.gz");
+    var sums = find("SHA256SUMS.txt");
+
+    if (dmg) setAsset("dmg", dmg.browser_download_url, dmg.name);
+    if (macCli) setAsset("macos-cli", macCli.browser_download_url, macCli.name);
+    if (linux) setAsset("linux", linux.browser_download_url, linux.name);
+
+    meta.innerHTML = "";
+    var status = document.createElement("span");
+    status.className = "pill" + (release.prerelease ? " prerelease" : "");
+    var statusDot = document.createElement("span");
+    statusDot.className = "dot";
+    if (release.prerelease) statusDot.style.background = "var(--warn)";
+    status.appendChild(statusDot);
+    status.appendChild(document.createTextNode(
+      (release.prerelease ? "Pre-release " : "Latest ") + tag
+    ));
+    meta.appendChild(status);
+    if (when) {
+      var d = document.createElement("span");
+      d.textContent = "published " + when;
+      meta.appendChild(d);
+    }
+    var rel = document.createElement("a");
+    rel.href = release.html_url || ("https://github.com/" + REPO + "/releases/tag/" + tag);
+    rel.textContent = "release notes" + (sums ? " · checksums" : "");
+    meta.appendChild(rel);
+    if (sums) {
+      var s = document.createElement("a");
+      s.href = sums.browser_download_url;
+      s.textContent = "SHA256SUMS.txt";
+      meta.appendChild(s);
+    }
+  }
+
+  fetch("https://api.github.com/repos/" + REPO + "/releases?per_page=10", {
+    headers: { "Accept": "application/vnd.github+json" }
+  })
+    .then(function (r) { if (!r.ok) throw new Error("api " + r.status); return r.json(); })
+    .then(function (list) {
+      if (!list || !list.length) { showNoRelease(); return; }
+      // Anonymous callers only see published releases; the newest is first.
+      render(list[0]);
+    })
+    .catch(function () {
+      meta.innerHTML = '<span class="pill">Release list unavailable</span>' +
+        '<span>Browse <a href="https://github.com/' + REPO + '/releases">all releases</a> or ' +
+        '<a href="https://github.com/' + REPO + '#build-from-source">build from source</a>.</span>';
+      disableAssets();
+    });
+
+  var copyBtn = document.getElementById("copy-install");
+  var cmd = document.getElementById("install-cmd");
+  copyBtn.addEventListener("click", function () {
+    var text = (cmd.textContent || "").replace(/^\$\s*/, "").trim();
+    function done() {
+      copyBtn.textContent = "Copied";
+      copyBtn.classList.add("copied");
+      setTimeout(function () { copyBtn.textContent = "Copy"; copyBtn.classList.remove("copied"); }, 1600);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallback(); });
+    } else { fallback(); }
+    function fallback() {
+      var ta = document.createElement("textarea");
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); done(); } catch (e) {}
+      document.body.removeChild(ta);
+    }
+  });
+
+  markPlatform();
+})();
+</script>
+</body>
+</html>

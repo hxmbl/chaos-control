@@ -31,7 +31,13 @@ Agents use your own installs and sign-ins; Chaos Control never sees your API key
 
 ### Install a prebuilt build
 
-Prebuilt builds for macOS (Apple Silicon + Intel) and Linux x86_64 are attached to [releases](https://github.com/hxmbl/chaos-control/releases), with a `SHA256SUMS.txt` to verify the download.
+The easiest way to get a build is the **[download page](https://hxmbl.github.io/chaos-control/)** (macOS universal `.dmg`/CLI, Linux x86_64 tarball), or the command-line installer, which verifies the checksum and puts `chaos-control` on your `PATH`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hxmbl/chaos-control/main/scripts/install.sh | sh
+```
+
+Builds are also attached to [releases](https://github.com/hxmbl/chaos-control/releases) with a `SHA256SUMS.txt` to verify the download. (Before the first public release is published, only maintainers can see the draft builds; build from source below.)
 
 - **macOS:** open the `.dmg` and drag **Chaos Control.app** to Applications. It is not signed or notarized, so the first time right-click **Chaos Control** → **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Chaos Control.app"`). For the `chaos-control` command below, also unpack the macOS CLI `.tar.gz` and put `chaos-control` on your `PATH` (for example `~/.local/bin`); if macOS blocks the unpacked binary, clear its quarantine bit with `xattr -d com.apple.quarantine <path-to-chaos-control>`.
 - **Linux x86_64:** unpack `chaos-control-<version>-linux-x86_64.tar.gz`, put `chaos-control` on your `PATH`, and install GPUI's runtime libraries (see [Develop](#develop)).
@@ -119,6 +125,7 @@ ARCHITECTURE.md design notes
 | Harnesses, detection and model picking | [docs/agent-adapters.md](docs/agent-adapters.md) |
 | What Chaos Control will and won't change on your machine | [docs/machine-safety.md](docs/machine-safety.md) |
 | How your data is stored | [docs/storage-security.md](docs/storage-security.md) |
+| Cutting a release, download page, installer | [docs/releasing.md](docs/releasing.md) |
 | Code map | [MAP.md](MAP.md) |
 | Architecture | [ARCHITECTURE.md](ARCHITECTURE.md) |
 

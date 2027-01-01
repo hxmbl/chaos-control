@@ -169,7 +169,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
             libvulkan-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev pkg-config
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev pkg-config mold
+      # .cargo/config.toml selects clang + mold for x86_64-unknown-linux-gnu;
+      # the mold package above provides the linker the rustflags ask for.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -270,6 +272,11 @@ jobs:
           - **macOS CLI** (Apple Silicon + Intel): \`chaos-control-${FILE_VERSION}-macos-universal.tar.gz\`
             Unpack and put \`chaos-control\` on your \`PATH\`; then run \`chaos-control init\` in a repo.
           - **Linux** x86_64: \`chaos-control-${FILE_VERSION}-linux-x86_64.tar.gz\` (binary, LICENSE, README). Needs the GPUI runtime libraries (Vulkan, X11/Wayland, xkbcommon, fontconfig). Unpack, put \`chaos-control\` on your \`PATH\`, and run \`chaos-control init\` in a repo.
+
+          **Command-line install (macOS/Linux):**
+          \`curl -fsSL https://raw.githubusercontent.com/hxmbl/chaos-control/main/scripts/install.sh | sh\`
+
+          Download page: https://hxmbl.github.io/chaos-control/
 
           **Five-minute start:** in your repo run \`chaos-control init\` — it checks prerequisites (git repo, an installed harness, the roster, .chaos/ ignore rules), prints the next steps, and opens Chaos Control on that folder. Add a model in Agent Status → Add a model if the roster is empty, then say hello and @mention it in #main.
 
