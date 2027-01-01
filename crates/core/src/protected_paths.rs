@@ -64,6 +64,14 @@ pub const BUILTIN: &[BuiltinEntry] = &[
         reads_need_approval: true,
         description: "Git config",
     },
+    // Per-worktree git config (.git/config.worktree, or
+    // .git/worktrees/<name>/config.worktree): same hooksPath risk when
+    // extensions.worktreeConfig is on (STRM-1117 follow-up).
+    BuiltinEntry {
+        pattern: "**/config.worktree",
+        reads_need_approval: true,
+        description: "Git config",
+    },
     BuiltinEntry {
         pattern: "**/.bashrc",
         reads_need_approval: false,
@@ -1502,6 +1510,8 @@ mod tests {
             "/work/project/.git/hooks/pre-commit",
             ".git/hooks/pre-push",
             "/work/project/.git/config",
+            "/work/project/.git/config.worktree",
+            "/work/project/.git/worktrees/agent-1/config.worktree",
             "/home/me/.bashrc",
             "/home/me/.zshrc",
             "/home/me/.config/fish/config.fish",
@@ -1579,6 +1589,7 @@ mod tests {
             "/home/me/.gitconfig",
             "/home/me/.config/git/config",
             "/work/project/.git/config",
+            "/work/project/.git/worktrees/agent-1/config.worktree",
             "/work/project/credentials.json",
             "/work/project/server.pem",
         ] {
