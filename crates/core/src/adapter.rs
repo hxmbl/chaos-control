@@ -217,17 +217,19 @@ pub enum OptionKind {
 /// The option Chaos Control auto-answers for safe-path read/search permission
 /// requests (ACP and V2, STRM-922): the agent is answered at once with its
 /// own allow option. Allow-once wins over allow-always, which can write a
-/// lasting rule into the agent's settings; with no allow option, the first
-/// option.
-/// `None` only when none is offered. Approval-required non-read requests are
-/// never auto-allowed: on ACP they are surfaced to the user through the
-/// approval broker; on V2 they are CC-mediated.
+/// lasting rule into the agent's settings.
+/// `None` when no allow option is offered or recognised, so an unfamiliar
+/// provider's option vocabulary fails closed instead of answering its first
+/// option blind — that option may be a lasting allow, and a harness-side
+/// lasting allow would run later reads without ever reaching CC (STRM-1095).
+/// Approval-required non-read requests are never auto-allowed: on ACP they
+/// are surfaced to the user through the approval broker; on V2 they are
+/// CC-mediated.
 pub fn auto_allow(options: &[OptionKind]) -> Option<usize> {
     options
         .iter()
         .position(|k| *k == OptionKind::AllowOnce)
         .or_else(|| options.iter().position(|k| *k == OptionKind::AllowAlways))
-        .or(if options.is_empty() { None } else { Some(0) })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,10 +494,14 @@ mod tests {
     use super::{OptionKind::*, auto_allow, quota_like, quota_reset_hint};
 
     #[test]
-    fn auto_allow_prefers_allow_once_then_allow_always_then_the_first() {
+    fn auto_allow_prefers_allow_once_then_allow_always_and_fails_closed() {
         assert_eq!(auto_allow(&[Other, AllowAlways, AllowOnce]), Some(2));
         assert_eq!(auto_allow(&[Other, AllowAlways]), Some(1));
-        assert_eq!(auto_allow(&[Other, Other]), Some(0));
+        assert_eq!(auto_allow(&[AllowOnce]), Some(0));
+        // No recognised allow kind: never answer the first option blind
+        // (it may be a lasting allow); fail closed instead (STRM-1095).
+        assert_eq!(auto_allow(&[Other, Other]), None);
+        assert_eq!(auto_allow(&[Other]), None);
         assert_eq!(auto_allow(&[]), None);
     }
 
