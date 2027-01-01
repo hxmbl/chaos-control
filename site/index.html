@@ -166,7 +166,7 @@
   .pill.prerelease { border-color: #6b5a2e; color: var(--warn); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
 
-  /* full-width worked story (labelled illustration, not a screenshot) */
+  /* full-width worked story (replayable step-through demo) */
   .story { margin: 46px 0 0; width: 100%; text-align: left; }
   .story-frame {
     border: 1px solid var(--border-strong); border-radius: 16px;
@@ -180,11 +180,14 @@
     background: rgba(255,255,255,.025); color: var(--text-dim);
   }
   .story-title .title-text { font-size: 12px; }
-  .illustration-badge {
-    margin-left: auto; font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em;
-    color: var(--warn); border: 1px solid #6b5a2e; border-radius: 999px; padding: 2px 9px;
-    background: rgba(236,198,110,.06);
+  .replay-btn {
+    margin-left: auto; font-family: var(--sans); font-size: 10.5px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: .07em; color: var(--accent-text);
+    background: var(--accent); border: 0; border-radius: 999px; padding: 3px 11px;
+    cursor: pointer; box-shadow: inset 0 1px 0 rgba(255,255,255,.7);
   }
+  .replay-btn:hover { background: #fff; }
+  .replay-btn:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
   .traffic { display: flex; gap: 6px; }
   .traffic i { width: 10px; height: 10px; border-radius: 50%; display: block; }
   .traffic i:nth-child(1) { background: #ff5f57; }
@@ -274,8 +277,8 @@
     flex: none; font-size: 11px; color: var(--warn); border: 1px solid #6b5a2e;
     border-radius: 999px; padding: 1px 9px; background: rgba(236,198,110,.05);
   }
-  .story.reveal-ready [data-beat] { opacity: 0; transform: translateY(10px); transition: opacity .5s ease, transform .5s ease; }
-  .story.reveal-ready [data-beat].in { opacity: 1; transform: none; }
+  .story.replay-ready [data-beat] { opacity: 0; transform: translateY(8px); transition: opacity .35s ease, transform .35s ease; }
+  .story.replay-ready [data-beat].in { opacity: 1; transform: none; }
 
   /* bring your own subscription */
   .harness-list {
@@ -531,7 +534,8 @@
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
     *, *::before, *::after { animation: none !important; transition: none !important; }
-    .story.reveal-ready [data-beat] { opacity: 1 !important; transform: none !important; }
+    .story.replay-ready [data-beat] { opacity: 1 !important; transform: none !important; }
+    .replay-btn { display: none !important; }
   }
 </style>
 </head>
@@ -655,7 +659,7 @@
           <div class="story-title">
             <span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="title-text">Chaos Control — my-app · #main</span>
-            <span class="illustration-badge">Illustration</span>
+            <button class="replay-btn" type="button" data-replay hidden aria-label="Replay the claim and review demo">Replay</button>
           </div>
           <div class="story-body">
             <aside class="story-side" aria-hidden="true">
@@ -722,8 +726,8 @@
           </div>
         </div>
         <figcaption id="story-caption" class="story-caption">
-          <span class="cap-tag">Illustration — not a screenshot</span>
-          <span>One worked cycle: hx asks for a fix, iceman claims it and opens PR #43, deepseek (a different model) rejects it, iceman fixes it, and the cross-model approval lets iceman complete #42. Real captures come after the UI rework.</span>
+          <span class="cap-tag">Step-through demo</span>
+          <span>One worked cycle: hx asks for a fix, iceman claims it and opens PR #43, deepseek (a different model) requests changes, iceman fixes it, and the cross-model approval lets iceman complete #42.</span>
         </figcaption>
       </figure>
     </section>
@@ -1069,28 +1073,58 @@
     }
   });
 
-  // Reveal the worked story as it scrolls into view; reduced-motion users and
-  // browsers without IntersectionObserver keep the whole story visible.
-  function setupStoryReveal() {
+  // Replay the worked story one beat at a time when it scrolls into view.
+  // Reduced-motion users, browsers without IntersectionObserver and no-JS
+  // visitors keep the whole story visible without the Replay control.
+  function setupStoryReplay() {
     var story = document.querySelector(".story");
     if (!story || !("IntersectionObserver" in window)) return;
     if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    var btn = story.querySelector("[data-replay]");
     var beats = story.querySelectorAll("[data-beat]");
-    if (!beats.length) return;
-    story.classList.add("reveal-ready");
+    if (!btn || !beats.length) return;
+    var timers = [];
+    var started = false;
+    function clearTimers() {
+      for (var i = 0; i < timers.length; i++) clearTimeout(timers[i]);
+      timers = [];
+    }
+    function finish() {
+      btn.textContent = "Replay";
+      btn.removeAttribute("aria-busy");
+    }
+    function start() {
+      started = true;
+      clearTimers();
+      btn.textContent = "Replaying…";
+      btn.setAttribute("aria-busy", "true");
+      for (var i = 0; i < beats.length; i++) beats[i].classList.remove("in");
+      for (var j = 0; j < beats.length; j++) {
+        (function (index) {
+          timers.push(setTimeout(function () {
+            beats[index].classList.add("in");
+            if (index === beats.length - 1) finish();
+          }, 200 + index * 1100));
+        })(j);
+      }
+    }
+    btn.hidden = false;
+    story.classList.add("replay-ready");
+    btn.addEventListener("click", start);
     var io = new IntersectionObserver(function (entries) {
-      for (var i = 0; i < entries.length; i++) {
-        if (entries[i].isIntersecting) {
-          entries[i].target.classList.add("in");
-          io.unobserve(entries[i].target);
+      for (var k = 0; k < entries.length; k++) {
+        if (entries[k].isIntersecting) {
+          io.disconnect();
+          if (!started) start();
+          break;
         }
       }
-    }, { threshold: 0.15 });
-    for (var j = 0; j < beats.length; j++) io.observe(beats[j]);
+    }, { threshold: 0.05 });
+    io.observe(story);
   }
 
   markPlatform();
-  setupStoryReveal();
+  setupStoryReplay();
 })();
 </script>
 </body>
