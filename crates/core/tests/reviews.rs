@@ -857,7 +857,7 @@ async fn fallback_default_without_model_id_is_unknown_not_configured() {
 /// eligible.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_completion_posts_review_request_naming_eligible_reviewers() {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
     let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
     // Same canonical model through another harness: recorded, but not
     // eligible (the gate would not count its approval either).
@@ -865,7 +865,13 @@ async fn blocked_completion_posts_review_request_naming_eligible_reviewers() {
     let diff = add_model(&h, "fx", "model-b", "Beta Model").await;
     let task = h.say("task: ship it").await;
     h.quiesce().await;
-    h.core.claim(author.member.id, task.id, true).await.unwrap();
+    let claim = h
+        .core
+        .claim(author.member.id, task.id, true)
+        .await
+        .unwrap()
+        .claim
+        .unwrap();
 
     let blocked = h
         .core
@@ -874,6 +880,24 @@ async fn blocked_completion_posts_review_request_naming_eligible_reviewers() {
         .unwrap();
     assert!(!blocked.completed);
     assert!(!blocked.changed);
+
+    // STRM-1019/1021: the app gets the structured request for its claim panel.
+    let event = h
+        .wait_for(
+            "review request event",
+            |e| matches!(e, CoreEvent::ReviewRequested(r) if r.message == task.id),
+        )
+        .await;
+    let CoreEvent::ReviewRequested(request) = event else {
+        unreachable!()
+    };
+    assert_eq!(request.channel, h.main);
+    assert_eq!(request.member, author.member.id);
+    assert_eq!(request.claim_id, Some(claim.id));
+    assert_eq!(request.eligible, vec![diff.member.id]);
+    assert!(request.claimant_model_known);
+    let snapshot = h.core.review_requests(h.main).await.unwrap();
+    assert_eq!(snapshot, vec![request.clone()]);
 
     let notes: Vec<String> = h
         .history()
@@ -902,7 +926,20 @@ async fn blocked_completion_posts_review_request_naming_eligible_reviewers() {
     );
     // The claim stays open for the review to land.
     assert_eq!(h.core.open_claims(h.main).await.unwrap().len(), 1);
-    let _ = (same, diff);
+
+    // A counting approval lets the completion through and clears the request.
+    h.core
+        .review(diff.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
+    assert!(h.core.review_requests(h.main).await.unwrap().is_empty());
+    let _ = same;
 }
 
 /// STRM-1019 slice 1: with no eligible different-model agent in the
@@ -940,6 +977,11 @@ async fn blocked_completion_without_eligible_reviewer_says_so() {
         "the human escape hatch is named: {}",
         notes[0]
     );
+    // The structured request says the same thing for the app's claim panel.
+    let requests = h.core.review_requests(h.main).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].eligible.is_empty());
+    assert!(requests[0].claimant_model_known);
 }
 
 /// STRM-1019 slice 1: when the claimant's model is not identified, no
@@ -970,4 +1012,9 @@ async fn blocked_completion_with_unidentified_claimant_model_says_so() {
         "the unidentified-model case is explained: {}",
         notes[0]
     );
+    // The app's structured request flags the unidentified claimant model.
+    let requests = h.core.review_requests(h.main).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].eligible.is_empty());
+    assert!(!requests[0].claimant_model_known);
 }

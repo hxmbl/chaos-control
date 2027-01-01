@@ -5159,11 +5159,14 @@ impl ChatStore {
         let human = attached_ref.link.human;
         let agents: Vec<ct::MemberId> = attached_ref.link.agents.iter().map(|a| a.member).collect();
         let agent_ids_snapshot = attached_ref.agent_ids.clone();
-        if matches!(
-            &event,
-            CoreEvent::Claim { channel, .. } | CoreEvent::Review { channel, .. }
-                if *channel == main
-        ) {
+        let is_claim_event = match &event {
+            CoreEvent::Claim { channel, .. } | CoreEvent::Review { channel, .. } => {
+                *channel == main
+            }
+            CoreEvent::ReviewRequested(request) => request.channel == main,
+            _ => false,
+        };
+        if is_claim_event {
             let Some(attached) = &mut self.core else {
                 return;
             };
@@ -5467,12 +5470,13 @@ impl ChatStore {
                 });
                 cx.notify();
             }
-            // Claims (STRM-340) and reviews (STRM-342) also land in the
-            // timeline as system messages from core; the live events are
-            // folded into the claim board in `apply_core_event` before the
-            // shared state path (STRM-1021).
+            // Claims (STRM-340), reviews (STRM-342) and review requests
+            // (STRM-1019) also land in the timeline as system messages from
+            // core; the live events are folded into the claim board in
+            // `apply_core_event` before the shared state path (STRM-1021).
             CoreEvent::Claim { .. } => {}
             CoreEvent::Review { .. } => {}
+            CoreEvent::ReviewRequested(_) => {}
             CoreEvent::Models { .. } => {}
             CoreEvent::ApprovalRequested(_) => {}
             CoreEvent::ApprovalOutcome(outcome) => {
@@ -5644,6 +5648,7 @@ impl ChatStore {
         cx.spawn(async move |this, cx| {
             let claims = core.open_claims(main).await.unwrap_or_default();
             let reviews = core.reviews(main, 1000).await.unwrap_or_default();
+            let requests = core.review_requests(main).await.unwrap_or_default();
             this.update(cx, |store, cx| {
                 if !store.is_current_generation(generation) {
                     return;
@@ -5657,7 +5662,7 @@ impl ChatStore {
                 }) {
                     return;
                 }
-                store.finish_claim_snapshot(claims, reviews, cx);
+                store.finish_claim_snapshot(claims, reviews, requests, cx);
             })
             .ok();
         })
@@ -5670,6 +5675,7 @@ impl ChatStore {
         &mut self,
         claims: Vec<ct::Claim>,
         reviews: Vec<ct::Review>,
+        requests: Vec<chaos_core::engine::ReviewRequest>,
         cx: &mut impl EventSink,
     ) {
         let Some(attached) = &mut self.core else {
@@ -5677,7 +5683,7 @@ impl ChatStore {
         };
         let buffered = std::mem::take(&mut attached.buffered_claim_events);
         attached.claims_snapshot_inflight = false;
-        let mut affected = attached.claims.replace_snapshot(claims, reviews);
+        let mut affected = attached.claims.replace_snapshot(claims, reviews, requests);
         for event in &buffered {
             if let Some(message) = attached.claims.apply_event(event) {
                 affected.push(message);
@@ -8693,6 +8699,24 @@ mod apply_core_event_tests {
         )));
 
         store.apply_core_event(
+            CoreEvent::ReviewRequested(chaos_core::engine::ReviewRequest {
+                channel: main,
+                message: ct::MessageId(5),
+                member: ct::MemberId(7),
+                claim_id: Some(12),
+                eligible: vec![ct::MemberId(8)],
+                claimant_model_known: true,
+                created_at: 1500,
+            }),
+            &mut sink,
+        );
+        let view = store.claim_view(app_channel, 0).unwrap();
+        assert_eq!(
+            view.request_line().as_deref(),
+            Some("Review requested — awaiting a different-model review from Rev.")
+        );
+
+        store.apply_core_event(
             CoreEvent::Review {
                 channel: main,
                 message: ct::MessageId(5),
@@ -8711,6 +8735,10 @@ mod apply_core_event_tests {
         assert_eq!(view.reviews.len(), 1);
         assert_eq!(&*view.reviews[0].reviewer, "Rev");
         assert_eq!(&*view.reviews[0].model_pair, "model-b vs model-a");
+        assert!(
+            view.request_line().is_none(),
+            "the request line hides once the gate is approved"
+        );
 
         store.apply_core_event(
             CoreEvent::Claim {
@@ -8757,7 +8785,7 @@ mod apply_core_event_tests {
             )
         };
         assert!(buffered_view(&store).is_none());
-        store.finish_claim_snapshot(Vec::new(), Vec::new(), &mut sink);
+        store.finish_claim_snapshot(Vec::new(), Vec::new(), Vec::new(), &mut sink);
         let view = buffered_view(&store).expect("buffered claim survives the snapshot");
         assert_eq!(view.claimed_at, 1000);
         assert!(!store.core.as_ref().unwrap().claims_snapshot_inflight);
