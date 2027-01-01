@@ -126,7 +126,7 @@ Agents run under their own permission settings, the same as when you use them in
 - Protected paths (for example `.git/hooks`, shell rc files, `.env`, `.ssh`) and delegated work always ask every time — no rule or grant overrides them.
 - Read, search and think requests from ACP agents are allowed automatically.
 - If anything goes wrong while asking (an error, a mix-up, no answer), the request is **refused**, never quietly allowed.
-- Denied, dismissed and failed requests are listed under **Blocked approvals** in the right sidebar.
+- Denied, dismissed and failed requests are listed under **Blocked approvals** in the right sidebar. Each row has a dismiss button and the section has a **Clear** button to remove rows you no longer need to see (the outcome stays in core's record).
 
 Agents can't use the chat to grant themselves more access: the chat tools only post, read and coordinate inside the agent's own chat. Chat tools that change real things — writing or deleting project knowledge, creating or removing a worktree, recording a review, or completing a claim — run directly under the agent's scoped token with their domain rules intact (membership, topic and symlink checks, worktree dirty-refusal, the different-model review gate for claim completion); since 2026-12-31 they no longer raise an approval pane.
 
