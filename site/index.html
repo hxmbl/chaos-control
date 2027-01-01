@@ -30,6 +30,7 @@
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html { color-scheme: dark; scroll-behavior: smooth; }
   body {
     margin: 0;
@@ -364,7 +365,7 @@
     </a>
     <nav class="nav-links">
       <a href="https://github.com/hxmbl/chaos-control">GitHub</a>
-      <a href="#download">Download</a>
+      <a href="#download" data-release-only hidden>Download</a>
       <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">Guide</a>
       <a href="https://github.com/hxmbl/chaos-control/issues">Issues</a>
       <a class="nav-cta" href="https://github.com/hxmbl/chaos-control">Star on GitHub ↗</a>
@@ -376,15 +377,15 @@
   <main>
     <section class="hero">
       <div>
-        <span class="eyebrow"><span class="dot"></span> local-first · MIT · macOS &amp; Linux</span>
+        <span class="eyebrow"><span class="dot"></span> Early pre-release · local-first · MIT · macOS &amp; Linux</span>
         <h1>One room.<br /><span class="grad">Every agent.</span></h1>
         <p class="tagline">
           Chaos Control is a local-first group chat for one human and any number of coding agents —
           <strong>Claude Code, Codex, OpenCode, Gemini, Copilot and more</strong> — working in the same room on your repo.
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" data-asset="dmg" aria-disabled="true" href="#download">Download for macOS</a>
-          <a class="btn btn-secondary" href="https://github.com/hxmbl/chaos-control#build-from-source">Build from source</a>
+          <a class="btn btn-primary" data-asset="dmg" hidden aria-disabled="true">Download for macOS</a>
+          <a class="btn btn-primary" data-build-cta href="https://github.com/hxmbl/chaos-control#build-from-source">Build from source</a>
         </div>
         <div class="release-meta" id="release-meta">
           <span class="skeleton">Checking the latest release…</span>
@@ -444,7 +445,7 @@
       </div>
     </section>
 
-    <section id="download">
+    <section id="download" data-release-only hidden>
       <div class="section-head">
         <h2>Download</h2>
         <p>Grab the newest release, or install from the command line below.</p>
@@ -454,21 +455,21 @@
         <div class="card" data-card="macos-app">
           <h3><span class="os-icon"></span> macOS app</h3>
           <p>Universal disk image for Apple Silicon and Intel. Drag to Applications.</p>
-          <a class="btn btn-primary" data-asset="dmg" aria-disabled="true">Download .dmg</a>
+          <a class="btn btn-primary" data-asset="dmg" hidden aria-disabled="true">Download .dmg</a>
           <span class="sub" data-meta="dmg-name">macOS 13 or newer</span>
         </div>
 
         <div class="card" data-card="macos-cli">
           <h3><span class="os-icon"></span> macOS CLI</h3>
           <p>Universal command-line binary. Put it on your PATH, then run <code>chaos-control init</code>.</p>
-          <a class="btn btn-secondary" data-asset="macos-cli" aria-disabled="true">Download .tar.gz</a>
+          <a class="btn btn-secondary" data-asset="macos-cli" hidden aria-disabled="true">Download .tar.gz</a>
           <span class="sub" data-meta="macos-cli-name">Same binary as the app</span>
         </div>
 
         <div class="card" data-card="linux">
           <h3><span class="os-icon">🐧</span> Linux x86_64</h3>
           <p>Tarball with the binary, LICENSE and README. GPUI runtime libraries required.</p>
-          <a class="btn btn-secondary" data-asset="linux" aria-disabled="true">Download .tar.gz</a>
+          <a class="btn btn-secondary" data-asset="linux" hidden aria-disabled="true">Download .tar.gz</a>
           <span class="sub" data-meta="linux-name">Vulkan, X11/Wayland, xkbcommon</span>
         </div>
       </div>
@@ -503,7 +504,7 @@
         <div class="feature">
           <div class="ico" aria-hidden="true">🛡️</div>
           <h3>Approvals &amp; safety</h3>
-          <p>Permission mediation and protected paths are built in — nothing runs unattended without a rule.</p>
+          <p>Agents act under the rules you set — approval cards, remembered rules and protected paths — but each harness keeps its own permission settings, and some can still act without asking.</p>
         </div>
         <div class="feature">
           <div class="ico" aria-hidden="true">🌿</div>
@@ -513,7 +514,7 @@
       </div>
     </section>
 
-    <section aria-labelledby="install">
+    <section aria-labelledby="install" data-release-only hidden>
       <div class="section-head" id="install">
         <h2>Install from the command line</h2>
         <p>Downloads the newest release, verifies its SHA-256 checksum, and installs to <code>~/.local/bin</code>.</p>
@@ -583,42 +584,50 @@
     card.appendChild(badge);
   }
 
-  function setAsset(kind, url, name) {
-    var link = document.querySelector('[data-asset="' + kind + '"]');
-    if (!link) return;
-    if (url) {
-      link.href = url;
-      link.removeAttribute("aria-disabled");
-      var metaEl = document.querySelector('[data-meta="' + kind + '-name"]');
-      if (metaEl && name) metaEl.textContent = name;
-      if (kind === "dmg") link.textContent = "Download .dmg";
+  function setReleaseVisible(visible) {
+    var nodes = document.querySelectorAll("[data-release-only]");
+    for (var i = 0; i < nodes.length; i++) nodes[i].hidden = !visible;
+    var build = document.querySelector("[data-build-cta]");
+    if (build) {
+      build.classList.toggle("btn-primary", !visible);
+      build.classList.toggle("btn-secondary", visible);
     }
   }
 
-  function disableAssets() {
-    ["dmg", "macos-cli", "linux"].forEach(function (k) {
-      var links = document.querySelectorAll('[data-asset="' + k + '"]');
-      for (var i = 0; i < links.length; i++) {
-        links[i].setAttribute("aria-disabled", "true");
-        if (k === "dmg" && links[i].classList.contains("btn-primary") && checkoutIsHero(links[i])) {
-          links[i].setAttribute("href", "#download");
-        }
-      }
-    });
+  function setAsset(kind, url, name) {
+    if (!url) return;
+    var links = document.querySelectorAll('[data-asset="' + kind + '"]');
+    for (var i = 0; i < links.length; i++) {
+      links[i].href = url;
+      links[i].removeAttribute("aria-disabled");
+      links[i].hidden = false;
+    }
+    var metaEl = document.querySelector('[data-meta="' + kind + '-name"]');
+    if (metaEl && name) metaEl.textContent = name;
   }
-  function checkoutIsHero(el) { return el.closest(".hero") !== null; }
+
+  function disableAssets() {
+    var links = document.querySelectorAll("[data-asset]");
+    for (var i = 0; i < links.length; i++) {
+      links[i].setAttribute("aria-disabled", "true");
+      links[i].removeAttribute("href");
+      links[i].hidden = true;
+    }
+  }
 
   function showNoRelease() {
-    meta.innerHTML =
-      '<span class="pill">No published release yet</span>' +
-      '<span>v0.1.0 is in final prep — ' +
-      '<a href="https://github.com/' + REPO + '/releases">draft builds</a> are visible to maintainers. ' +
-      'You can <a href="https://github.com/' + REPO + '#build-from-source">build from source</a> today.</span>';
+    setReleaseVisible(false);
     disableAssets();
+    meta.innerHTML =
+      '<span class="pill prerelease">Early pre-release</span>' +
+      '<span>No build is published yet — ' +
+      '<a href="https://github.com/' + REPO + '#build-from-source">build from source</a> today.</span>';
   }
 
   function render(release) {
     if (!release) { showNoRelease(); return; }
+    setReleaseVisible(true);
+    disableAssets();
     var tag = release.tag_name || release.name || "latest";
     var when = release.published_at ? new Date(release.published_at).toISOString().slice(0, 10) : "";
     var assets = release.assets || [];
@@ -677,6 +686,7 @@
       render(list[0]);
     })
     .catch(function () {
+      setReleaseVisible(false);
       meta.innerHTML = '<span class="pill">Release list unavailable</span>' +
         '<span>Browse <a href="https://github.com/' + REPO + '/releases">all releases</a> or ' +
         '<a href="https://github.com/' + REPO + '#build-from-source">build from source</a>.</span>';
