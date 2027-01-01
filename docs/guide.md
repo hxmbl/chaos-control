@@ -44,7 +44,24 @@ cargo install --path crates/app
 
 That puts a `chaos-control` command on your path. To update later, `git pull` and run the same `cargo install` again.
 
-You also need at least one coding agent installed and signed in, such as Claude Code, Codex, Copilot CLI, Cursor, Gemini, OpenCode, Devin, Mistral Vibe or fx. Chaos Control uses your installs and your sign-ins; it never asks for API keys.
+You also need at least one coding agent installed and signed in, such as Claude Code, Codex, Copilot CLI, Cursor, Gemini, OpenCode, Devin, Mistral Vibe, Kiro CLI or fx. Chaos Control uses your installs and your sign-ins; it never asks for API keys.
+
+Sign in once in a terminal with the harness's own command:
+
+| Harness | Sign in | State |
+| --- | --- | --- |
+| Claude Code | `claude auth login` | Untested |
+| Codex | `codex login` | Tested (live protocol checks via `codex-acp`) |
+| OpenCode | `opencode auth login` | Untested |
+| Gemini CLI | `gemini`, then **Sign in with Google** on first run | Untested |
+| Copilot CLI | `copilot`, then `/login` | Untested |
+| Cursor Agent | `cursor-agent login` | Untested |
+| Mistral Vibe | `vibe --setup` | Untested |
+| Devin | `devin auth login` | Untested |
+| Kiro CLI | `kiro-cli login` | Untested |
+| fx | `fx login` | Untested |
+
+**Tested** means live protocol checks have passed against the real harness — today only Codex via `codex-acp`. **Untested** means built and covered only against a scripted fake agent, not yet run against the real harness. Evidence and per-harness notes: [Harness support](../README.md#harness-support) in the README and [docs/agent-adapters.md](agent-adapters.md).
 
 ## Open a project
 
