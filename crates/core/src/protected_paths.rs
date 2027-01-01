@@ -248,12 +248,52 @@ pub const BUILTIN: &[BuiltinEntry] = &[
         description: "Build script",
     },
     BuiltinEntry {
+        pattern: "**/setup.py",
+        reads_need_approval: false,
+        description: "Build script",
+    },
+    BuiltinEntry {
+        pattern: "**/noxfile.py",
+        reads_need_approval: false,
+        description: "Build script",
+    },
+    BuiltinEntry {
+        pattern: "**/Gemfile",
+        reads_need_approval: false,
+        description: "Build script",
+    },
+    BuiltinEntry {
+        pattern: "**/Taskfile.yml",
+        reads_need_approval: false,
+        description: "Build script",
+    },
+    BuiltinEntry {
+        pattern: "**/Earthfile",
+        reads_need_approval: false,
+        description: "Build script",
+    },
+    BuiltinEntry {
         pattern: "**/Cargo.toml",
         reads_need_approval: false,
         description: "Build config",
     },
     BuiltinEntry {
         pattern: "**/package.json",
+        reads_need_approval: false,
+        description: "Build config",
+    },
+    BuiltinEntry {
+        pattern: "**/pyproject.toml",
+        reads_need_approval: false,
+        description: "Build config",
+    },
+    BuiltinEntry {
+        pattern: "**/setup.cfg",
+        reads_need_approval: false,
+        description: "Build config",
+    },
+    BuiltinEntry {
+        pattern: "**/tox.ini",
         reads_need_approval: false,
         description: "Build config",
     },
@@ -323,6 +363,31 @@ pub const BUILTIN: &[BuiltinEntry] = &[
         description: "CI config",
     },
     BuiltinEntry {
+        pattern: "**/.cargo/config.toml",
+        reads_need_approval: false,
+        description: "Build config",
+    },
+    BuiltinEntry {
+        pattern: "**/.vscode/tasks.json",
+        reads_need_approval: false,
+        description: "Editor config",
+    },
+    BuiltinEntry {
+        pattern: "**/.claude/settings.json",
+        reads_need_approval: false,
+        description: "Agent config",
+    },
+    BuiltinEntry {
+        pattern: "**/.mcp.json",
+        reads_need_approval: false,
+        description: "MCP server config",
+    },
+    BuiltinEntry {
+        pattern: "**/.cursor/mcp.json",
+        reads_need_approval: false,
+        description: "MCP server config",
+    },
+    BuiltinEntry {
         pattern: "**/.chaos",
         reads_need_approval: false,
         description: "Chaos Control config (worktree checkouts excluded)",
@@ -361,6 +426,16 @@ pub const BUILTIN: &[BuiltinEntry] = &[
         pattern: "~/.git-credentials",
         reads_need_approval: true,
         description: "Credential",
+    },
+    BuiltinEntry {
+        pattern: "~/.gitconfig",
+        reads_need_approval: true,
+        description: "Git config",
+    },
+    BuiltinEntry {
+        pattern: "~/.config/git/config",
+        reads_need_approval: true,
+        description: "Git config",
     },
     BuiltinEntry {
         pattern: "~/.npmrc",
@@ -1431,6 +1506,24 @@ mod tests {
             "/work/project/Jenkinsfile",
             "/work/project/.chaos/config.toml",
             "/work/project/.chaos/knowledge/note.md",
+            // STRM-1095 (Dec 27 scan): build/task and execution-affecting
+            // config the builtin list used to miss.
+            "/work/project/pyproject.toml",
+            "/work/project/setup.py",
+            "/work/project/setup.cfg",
+            "/work/project/tox.ini",
+            "/work/project/noxfile.py",
+            "/work/project/Taskfile.yml",
+            "/work/project/Earthfile",
+            "/work/project/Gemfile",
+            "/work/project/.cargo/config.toml",
+            "/home/me/.cargo/config.toml",
+            "/work/project/.vscode/tasks.json",
+            "/work/project/.claude/settings.json",
+            "/work/project/.mcp.json",
+            "/work/project/.cursor/mcp.json",
+            "/home/me/.gitconfig",
+            "/home/me/.config/git/config",
         ] {
             let result = classify(OperationKind::Edit, &[path]);
             assert!(
@@ -1475,6 +1568,8 @@ mod tests {
             "/home/me/.aws/credentials",
             "/home/me/.netrc",
             "/home/me/.git-credentials",
+            "/home/me/.gitconfig",
+            "/home/me/.config/git/config",
             "/work/project/credentials.json",
             "/work/project/server.pem",
         ] {
@@ -1536,6 +1631,10 @@ mod tests {
             ".git/hooks/pre-commit",
             ".github/workflows/ci.yml",
             ".chaos/config.toml",
+            "pyproject.toml",
+            ".cargo/config.toml",
+            ".vscode/tasks.json",
+            ".mcp.json",
         ] {
             let result = classify(OperationKind::Read, &[path]);
             assert!(result.is_allowed(), "reading {path}: {result:?}");
