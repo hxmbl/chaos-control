@@ -57,6 +57,13 @@ pub const BUILTIN: &[BuiltinEntry] = &[
         reads_need_approval: false,
         description: "Git hooks",
     },
+    // Repo-local git config (STRM-1117): can set core.hooksPath, credential
+    // helpers and token-bearing remote URLs — the twin of ~/.gitconfig.
+    BuiltinEntry {
+        pattern: "**/.git/config",
+        reads_need_approval: true,
+        description: "Git config",
+    },
     BuiltinEntry {
         pattern: "**/.bashrc",
         reads_need_approval: false,
@@ -1494,6 +1501,7 @@ mod tests {
         for path in [
             "/work/project/.git/hooks/pre-commit",
             ".git/hooks/pre-push",
+            "/work/project/.git/config",
             "/home/me/.bashrc",
             "/home/me/.zshrc",
             "/home/me/.config/fish/config.fish",
@@ -1570,6 +1578,7 @@ mod tests {
             "/home/me/.git-credentials",
             "/home/me/.gitconfig",
             "/home/me/.config/git/config",
+            "/work/project/.git/config",
             "/work/project/credentials.json",
             "/work/project/server.pem",
         ] {
