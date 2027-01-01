@@ -58,6 +58,16 @@ fn row_key(project: &str, channel: Option<model::Id>) -> usize {
     hash as usize
 }
 
+/// Archived projects with no rooms still need a row of their own in the
+/// Archived section: without one there is nothing to hover and no way to
+/// unarchive the project (STRM-1105).
+fn archived_projects_without_chats(archived: &[ChatProject]) -> Vec<&ChatProject> {
+    archived
+        .iter()
+        .filter(|project| project.chats.is_empty())
+        .collect()
+}
+
 pub struct Sidebar {
     store: Entity<ChatStore>,
     pane: Entity<PaneHost>,
@@ -213,6 +223,77 @@ impl Sidebar {
                 });
             }))
             .child(icon(IconName::ArrowClockwise, icons::SM, t.ink_soft))
+    }
+
+    /// One project-level row in the Archived section for an archived project
+    /// with no rooms (STRM-1105). There is no room to open; the hover action
+    /// unarchives the project so it returns to the Active list.
+    fn render_archived_project_row(
+        &self,
+        project: &ChatProject,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = *cx.theme();
+        let key = row_key(&project.id, None);
+        let hovered = self.hovered_row == Some(key);
+        let action_button = hovered.then(|| {
+            Self::unarchive_project_button(
+                project.id.clone(),
+                key,
+                SharedString::from(format!("Unarchive project {}", project.name)),
+                cx,
+            )
+            .into_any_element()
+        });
+        let mark = project.mark.clone();
+        let project_name = SharedString::from(project.name.clone());
+        let tooltip = match &project.path {
+            Some(path) => format!("{} in {} (archived)", project.name, path),
+            None => format!("{} (archived)", project.name),
+        };
+
+        div().pb(space::X1).child(
+            pill(("archived-project", key), cx)
+                .h(px(ROOM_ROW))
+                .px(px(10.))
+                .py(space::X2)
+                .rounded(radius::LG)
+                .gap(px(10.))
+                .items_center()
+                .hover(|s| s.bg(t.selected))
+                .tooltip(Tooltip::text(tooltip))
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let now = if *over { Some(key) } else { None };
+                    if *over || this.hovered_row == Some(key) {
+                        this.hovered_row = now;
+                        cx.notify();
+                    }
+                }))
+                .child(Self::project_badge(mark, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .ellipsis()
+                                .type_style(text::SMALL)
+                                .font_weight(text::MEDIUM)
+                                .text_color(t.ink)
+                                .child(truncated(project_name)),
+                        )
+                        .child(
+                            div()
+                                .type_style(text::CAPTION)
+                                .text_color(t.muted)
+                                .child("No rooms"),
+                        ),
+                )
+                .children(action_button),
+        )
     }
 
     /// One room card: project mark and name, room name, age, and marks of the agents in it.
@@ -546,6 +627,12 @@ impl Render for Sidebar {
                     .into_any_element(),
                 );
             }
+            for project in archived_projects_without_chats(&archived) {
+                rows.push(
+                    self.render_archived_project_row(project, cx)
+                        .into_any_element(),
+                );
+            }
         }
 
         div()
@@ -688,6 +775,42 @@ mod tests {
         };
         assert_eq!(shown_when_closed.len(), 1);
         assert_eq!(shown_when_closed[0].0, "Room 2");
+    }
+
+    #[test]
+    fn archived_projects_without_chats_get_a_project_row() {
+        let chat = ChatEntry {
+            channel: model::Id(1),
+            name: Arc::from("main"),
+            ordinal: Some(1),
+            unread: false,
+            unread_mentions: false,
+            agents: Vec::new(),
+            last_moved: None,
+            archived: false,
+        };
+        let archived = vec![
+            ChatProject {
+                id: Arc::from("empty"),
+                name: Arc::from("Empty Project"),
+                mark: Arc::from("E"),
+                path: None,
+                current: false,
+                chats: Vec::new(),
+            },
+            ChatProject {
+                id: Arc::from("has-rooms"),
+                name: Arc::from("Project With Rooms"),
+                mark: Arc::from("P"),
+                path: None,
+                current: false,
+                chats: vec![chat],
+            },
+        ];
+
+        let rows = archived_projects_without_chats(&archived);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id.as_ref(), "empty");
     }
 
     #[test]
