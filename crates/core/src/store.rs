@@ -3780,11 +3780,17 @@ ALTER TABLE model_members ADD COLUMN resolved_default INTEGER NOT NULL DEFAULT 0
     // so remove those over-broad legacy grants; command grants keep exact text.
     r#"
 ALTER TABLE approval_rules ADD COLUMN path_targets TEXT;
-ALTER TABLE approval_rules ADD COLUMN operation_kind TEXT;
 DELETE FROM approval_rules
  WHERE source = 'card'
    AND command_exact IS NULL
    AND command_pattern IS NULL;
+"#,
+    // STRM-1095 follow-up (#278): the file operation kind (edit/delete/move)
+    // a card grant was bound to. New entry, not folded into the shipped #277
+    // migration: databases that already recorded user_version for that entry
+    // skip its altered body.
+    r#"
+ALTER TABLE approval_rules ADD COLUMN operation_kind TEXT;
 "#,
 ];
 
