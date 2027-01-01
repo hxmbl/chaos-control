@@ -397,6 +397,11 @@ struct Attached {
     /// Core reports only the latest presence, so the panel keeps a short trail
     /// of what it has seen for each agent.
     agent_activity: HashMap<(ct::MemberId, ct::ChannelId), Vec<Arc<str>>>,
+    /// When the app last heard from the harness about (member, channel): the
+    /// arrival time of the newest status event, whether or not its note was a
+    /// repeat. A working turn with no event since is quiet for that long
+    /// (STRM-1120).
+    agent_activity_at: HashMap<(ct::MemberId, ct::ChannelId), Instant>,
     /// Bumped when a member is removed or re-added (STRM-802). A status
     /// observation is only current while its member's version is unchanged:
     /// core sends no clearing status on removal, so an in-flight snapshot
@@ -475,6 +480,7 @@ impl Attached {
         *self.member_versions.entry(member).or_insert(0) += 1;
         self.agent_statuses.retain(|(m, _), _| *m != member);
         self.agent_activity.retain(|(m, _), _| *m != member);
+        self.agent_activity_at.retain(|(m, _), _| *m != member);
     }
 }
 
@@ -1767,6 +1773,16 @@ impl ChatStore {
             .unwrap_or_default()
     }
 
+    /// When the app last heard from the harness about `agent` in `channel`
+    /// (the newest status event, STRM-1120). The Agents panel measures quiet
+    /// time on a working turn against this; `None` before any status event.
+    pub fn agent_activity_at(&self, channel: Id, agent: Id) -> Option<Instant> {
+        let attached = self.core.as_ref()?;
+        let member = core_member(agent)?;
+        let cc = core_channel(channel)?;
+        attached.agent_activity_at.get(&(member, cc)).copied()
+    }
+
     /// Whether `agent` is actively working a turn in any channel of the open
     /// project (STRM-802). Kept for tests of the status cache: the Agents
     /// panel now shows state only through the dot and recent activity lines
@@ -2834,6 +2850,7 @@ impl ChatStore {
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
             agent_activity: HashMap::new(),
+            agent_activity_at: HashMap::new(),
             member_versions: HashMap::new(),
             confirm,
             pending_approvals: Vec::new(),
@@ -5319,6 +5336,12 @@ impl ChatStore {
             }
             CoreEvent::Agent(status) => {
                 if let Some(attached) = self.core.as_mut() {
+                    // Any status event is the harness reporting in: restart
+                    // the quiet clock even when the presence text repeats
+                    // (STRM-1120).
+                    attached
+                        .agent_activity_at
+                        .insert((status.agent, status.channel), Instant::now());
                     // Keep a short trail of presence notes for the Agents
                     // panel, newest first, ignoring repeats (STRM-1090).
                     if let Some(presence) = status.presence.as_ref().filter(|p| !p.is_empty()) {
@@ -7576,6 +7599,64 @@ mod apply_core_event_tests {
     }
 
     #[test]
+    fn agent_activity_at_tracks_every_status_event() {
+        // STRM-1120: the quiet clock restarts on any status event, including
+        // a repeated presence note, and is cleared when the member goes.
+        let main = ct::ChannelId(1);
+        let app_channel = channel_id(main);
+        let project = ct::ProjectId::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let mut store = store_with_main(app_channel);
+        assert_eq!(
+            store.agent_activity_at(app_channel, agent_id(ct::MemberId(5))),
+            None
+        );
+        attach_core_for_project(&mut store, 1, app_channel, project);
+        let member = ct::MemberId(5);
+        let agent = agent_id(member);
+        let no_agents = HashSet::new();
+        let ctx = ApplyCtx {
+            main,
+            human: ct::MemberId(1),
+            app_channel,
+            agents: &[],
+            agent_ids: &no_agents,
+        };
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+        let mut note = |store: &mut ChatStore, presence: Option<&str>| {
+            apply(
+                store,
+                &mut sink,
+                CoreEvent::Agent(AgentStatus {
+                    agent: member,
+                    channel: main,
+                    glow: ct::Glow::Active,
+                    presence: presence.map(Arc::from),
+                }),
+                &ctx,
+                &mut state,
+            );
+        };
+        note(&mut store, Some("working: Running tests"));
+        let first = store
+            .agent_activity_at(app_channel, agent)
+            .expect("a status event sets the clock");
+        std::thread::sleep(Duration::from_millis(2));
+        note(&mut store, Some("working: Running tests"));
+        let repeat = store
+            .agent_activity_at(app_channel, agent)
+            .expect("a repeat event still restarts the clock");
+        assert!(repeat > first);
+        assert_eq!(
+            store.agent_activity_at(channel_id(ct::ChannelId(2)), agent),
+            None
+        );
+
+        store.core.as_mut().unwrap().invalidate_member(member);
+        assert_eq!(store.agent_activity_at(app_channel, agent), None);
+    }
+
+    #[test]
     fn live_agent_statuses_follow_the_open_project() {
         let project = ct::ProjectId::parse("0b7e4f0e-2a51-4c4b-9a6e-3f1d2c3b4a59").unwrap();
         let channel = |id: i64, name: &str| ct::Channel {
@@ -7945,6 +8026,7 @@ mod apply_core_event_tests {
             max_applied_seq: None,
             agent_statuses: HashMap::new(),
             agent_activity: HashMap::new(),
+            agent_activity_at: HashMap::new(),
             member_versions: HashMap::new(),
             confirm: None,
             pending_approvals: Vec::new(),

@@ -290,6 +290,27 @@ const WORKING_WORDS: &[&str] = &[
 
 const WORKING_WORD_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a working turn may report nothing before the Agents panel's
+/// working line says how long it has been quiet (STRM-1120). An early
+/// warning, not the turn deadline: the turn still fails at 20 minutes.
+const QUIET_AFTER: Duration = Duration::from_secs(90);
+
+/// How long the turn has been quiet, once past [`QUIET_AFTER`].
+fn quiet_elapsed(last_activity: Instant, now: Instant) -> Option<Duration> {
+    let quiet = now.saturating_duration_since(last_activity);
+    (quiet >= QUIET_AFTER).then_some(quiet)
+}
+
+/// "quiet for 45s", "quiet for 2m 05s" — quiet is text, not a state colour.
+fn quiet_phrase(quiet: Duration) -> String {
+    let secs = quiet.as_secs();
+    if secs < 60 {
+        format!("quiet for {secs}s")
+    } else {
+        format!("quiet for {}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
 fn working_indicator_parts(
     agents: &[(std::sync::Arc<str>, &'static str)],
 ) -> Option<(String, &'static str)> {
@@ -462,12 +483,18 @@ fn working_indicator_element(
 /// phase derive from elapsed time inside the animation frames, so every
 /// working row cycles in step without a per-row timer. `id` distinguishes the
 /// animation state of one row from another.
+///
+/// `last_activity` is when the harness last reported in for this turn. Once
+/// it is [`QUIET_AFTER`] old the cycling words give way to how long the turn
+/// has been quiet (STRM-1120): an early warning in text, with the same muted
+/// colour, while the turn stays in flight until its deadline.
 pub(crate) fn working_word_line(
     id: impl Into<ElementId>,
     epoch: Instant,
     base_style: TextStyle,
     base: Hsla,
     bright: Hsla,
+    last_activity: Option<Instant>,
 ) -> impl IntoElement {
     div().w_full().with_animation(
         id,
@@ -475,6 +502,15 @@ pub(crate) fn working_word_line(
             .repeat()
             .with_easing(linear),
         move |el, shimmer| {
+            if let Some(quiet) = last_activity.and_then(|at| quiet_elapsed(at, Instant::now())) {
+                return el.child(
+                    div()
+                        .relative()
+                        .h(text::CAPTION.line)
+                        .overflow_hidden()
+                        .child(truncated(SharedString::from(quiet_phrase(quiet)))),
+                );
+            }
             let elapsed = epoch.elapsed().as_secs_f32();
             let interval = WORKING_WORD_INTERVAL.as_secs_f32();
             let cycles = (elapsed / interval).floor();
@@ -2478,6 +2514,35 @@ mod tests {
         assert_eq!(emoji_query("http://x", 7), None);
         assert_eq!(emoji_query(":fire:", 6), Some((0..6, "fire".to_string())));
         assert_eq!(emoji_query("(:sm", 4), Some((1..4, "sm".to_string())));
+    }
+
+    #[test]
+    fn quiet_elapsed_starts_only_past_the_threshold() {
+        // STRM-1120: the quiet warning is text after 90 seconds, not an
+        // error state; below the threshold there is no quiet phrase.
+        let at = Instant::now();
+        assert_eq!(quiet_elapsed(at, at), None);
+        assert_eq!(
+            quiet_elapsed(at, at + QUIET_AFTER - Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            quiet_elapsed(at, at + QUIET_AFTER),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            quiet_elapsed(at, at + Duration::from_secs(125)),
+            Some(Duration::from_secs(125))
+        );
+        assert_eq!(QUIET_AFTER, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn quiet_phrase_names_the_wait() {
+        assert_eq!(quiet_phrase(Duration::from_secs(90)), "quiet for 1m 30s");
+        assert_eq!(quiet_phrase(Duration::from_secs(125)), "quiet for 2m 05s");
+        assert_eq!(quiet_phrase(Duration::from_secs(59)), "quiet for 59s");
+        assert_eq!(quiet_phrase(Duration::from_secs(60)), "quiet for 1m 00s");
     }
 
     #[test]
