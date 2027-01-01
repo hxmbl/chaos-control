@@ -16,8 +16,8 @@ use chaos_core::types::ReviewOutcome;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Corner, ElementId, Entity, FocusHandle,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window, anchored, deferred, div, list,
-    prelude::*, px,
+    ScrollHandle, ScrollWheelEvent, SharedString, Subscription, TouchPhase, WeakEntity, Window,
+    anchored, deferred, div, list, prelude::*, px,
 };
 use model::{Author, Id, Message, PaneContent, ReplyRef, Stance, pane};
 use ui::{
@@ -55,6 +55,48 @@ const CONTINUED_TOP: Pixels = space::X1;
 const GROUP_TOP: Pixels = space::X4;
 /// Space below every row. Keeps the hover pill off the text.
 const ROW_BOTTOM: Pixels = space::X1;
+/// Largest visual pull past either edge of the timeline (STRM-994).
+const OVERSCROLL_LIMIT: f32 = 28.;
+/// How quickly the pull settles back to the edge after the gesture ends.
+const OVERSCROLL_SETTLE: Duration = Duration::from_millis(180);
+/// Gap after the last wheel event before a Moved event counts as a fresh
+/// gesture rather than momentum continuing after Ended.
+const WHEEL_GESTURE_GAP: Duration = Duration::from_millis(120);
+/// Safeguard release if a gesture stops sending events without an Ended phase.
+const OVERSCROLL_IDLE_RELEASE: Duration = Duration::from_millis(800);
+
+/// Elastic resistance for a raw pull past an edge: starts at 1:1 and
+/// approaches [`OVERSCROLL_LIMIT`], keeping the sign (positive = top edge,
+/// negative = bottom edge).
+fn rubber_band_offset(raw: f32) -> f32 {
+    if raw == 0. {
+        return 0.;
+    }
+    OVERSCROLL_LIMIT * raw / (OVERSCROLL_LIMIT + raw.abs())
+}
+
+/// Inverse of [`rubber_band_offset`], for carrying an in-progress pull into
+/// a new gesture without a jump.
+fn rubber_band_raw(offset: f32) -> f32 {
+    let capped = offset.clamp(-OVERSCROLL_LIMIT * 0.999, OVERSCROLL_LIMIT * 0.999);
+    if capped == 0. {
+        return 0.;
+    }
+    OVERSCROLL_LIMIT * capped / (OVERSCROLL_LIMIT - capped.abs())
+}
+
+/// Pull offset while settling back to the edge: a quick monotonic ease-out,
+/// so there is no second bounce.
+fn overscroll_settle_offset(from: f32, progress: f32) -> f32 {
+    from * (1. - ease_out(progress))
+}
+
+/// A rubber-band release in progress (STRM-994).
+#[derive(Clone, Copy)]
+struct OverscrollRelease {
+    from: f32,
+    started_at: Instant,
+}
 
 /// Vertical padding on a message row: `(top, bottom)`.
 fn row_gaps(starts_group: bool) -> (Pixels, Pixels) {
@@ -301,6 +343,21 @@ pub struct Conversation {
     pin_focus: HashMap<Id, FocusHandle>,
     /// The pinned strip's scroll position; focused entries scroll into view.
     pin_scroll: ScrollHandle,
+    /// Current visual rubber-band pull in pixels (STRM-994): positive moves
+    /// the timeline down at the top edge, negative up at the bottom edge.
+    overscroll: f32,
+    /// Raw pull accumulated during the active trackpad gesture.
+    overscroll_raw: f32,
+    /// Whether a trackpad gesture is in progress (Started..Ended).
+    overscroll_gesture: bool,
+    /// Non-zero while the pull is easing back to the edge.
+    overscroll_release: Option<OverscrollRelease>,
+    /// Time of the last precise wheel event, to tell a new gesture from
+    /// momentum events after Ended.
+    last_wheel_at: Option<Instant>,
+    /// Scroll top observed on the last frame or event, so an event that only
+    /// reached the edge is not mistaken for pushing past it.
+    last_scroll_top: Option<f32>,
     this: WeakEntity<Self>,
     _store_events: Subscription,
 }
@@ -330,11 +387,13 @@ impl Conversation {
                 this.quote_focus.clear();
                 this.pin_focus.clear();
                 this.pin_scroll = ScrollHandle::new();
+                this.cancel_overscroll();
                 cx.notify();
             }
             StoreEvent::Reveal { channel, index } if *channel == this.channel => {
                 // Put a couple of messages of context above the hit. Works before
                 // rows are measured, unlike scroll_to_reveal_item.
+                this.cancel_overscroll();
                 this.list.scroll_to(ListOffset {
                     item_ix: index.saturating_sub(2),
                     offset_in_item: px(0.),
@@ -408,9 +467,186 @@ impl Conversation {
             quote_focus: HashMap::new(),
             pin_focus: HashMap::new(),
             pin_scroll: ScrollHandle::new(),
+            overscroll: 0.,
+            overscroll_raw: 0.,
+            overscroll_gesture: false,
+            overscroll_release: None,
+            last_wheel_at: None,
+            last_scroll_top: None,
             this: cx.entity().downgrade(),
             _store_events: subscription,
         }
+    }
+
+    /// Current scroll position and scrollable range of the timeline, or
+    /// `None` when the list is empty or does not overflow its viewport.
+    fn scroll_metrics(&self) -> Option<(f32, f32)> {
+        let max = f32::from(self.list.max_offset_for_scrollbar().height);
+        if max <= 0. {
+            return None;
+        }
+        let top = f32::from(-self.list.scroll_px_offset_for_scrollbar().y).clamp(0., max);
+        Some((top, max))
+    }
+
+    /// Drops any pull and its animation: for channel changes, jumps and
+    /// non-scrollable timelines.
+    fn cancel_overscroll(&mut self) {
+        self.overscroll = 0.;
+        self.overscroll_raw = 0.;
+        self.overscroll_gesture = false;
+        self.overscroll_release = None;
+        self.last_wheel_at = None;
+        self.last_scroll_top = None;
+    }
+
+    /// Starts easing the current pull back to the edge (STRM-994).
+    fn begin_overscroll_release(&mut self, now: Instant) {
+        if self.overscroll.abs() <= 0.01 {
+            self.overscroll = 0.;
+            self.overscroll_raw = 0.;
+            self.overscroll_release = None;
+            return;
+        }
+        self.overscroll_release = Some(OverscrollRelease {
+            from: self.overscroll,
+            started_at: now,
+        });
+        self.overscroll_gesture = false;
+    }
+
+    /// Advances the settle animation at the start of a frame, and releases a
+    /// gesture that stopped sending events without an Ended phase.
+    fn advance_overscroll(&mut self, window: &mut Window) {
+        let now = Instant::now();
+        if self.overscroll_gesture
+            && self.overscroll != 0.
+            && self
+                .last_wheel_at
+                .is_some_and(|at| now.duration_since(at) > OVERSCROLL_IDLE_RELEASE)
+        {
+            self.begin_overscroll_release(now);
+        }
+        if let Some(release) = self.overscroll_release {
+            let elapsed = now.saturating_duration_since(release.started_at);
+            if elapsed >= OVERSCROLL_SETTLE {
+                self.overscroll = 0.;
+                self.overscroll_raw = 0.;
+                self.overscroll_release = None;
+            } else {
+                let progress = elapsed.as_secs_f32() / OVERSCROLL_SETTLE.as_secs_f32();
+                self.overscroll = overscroll_settle_offset(release.from, progress);
+                window.request_animation_frame();
+            }
+        }
+    }
+
+    /// Observes precise trackpad scrolling on the timeline to add a subtle
+    /// elastic pull past either edge (STRM-994). It never stops the event or
+    /// changes the list's scroll position: the pull is a visual offset only,
+    /// mouse-wheel scrolling is ignored, and the list still handles the
+    /// scroll/bottom-follow/jump semantics.
+    fn on_timeline_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let gap = self
+            .last_wheel_at
+            .is_none_or(|at| now.duration_since(at) > WHEEL_GESTURE_GAP);
+        self.last_wheel_at = Some(now);
+
+        if !event.delta.precise() {
+            // Mouse wheels (line deltas) keep their existing clamped scroll.
+            if self.overscroll != 0. && self.overscroll_release.is_none() {
+                self.begin_overscroll_release(now);
+                cx.notify();
+            }
+            return;
+        }
+
+        let Some((top, max)) = self.scroll_metrics() else {
+            if self.overscroll != 0.
+                || self.overscroll_raw != 0.
+                || self.overscroll_release.is_some()
+            {
+                self.cancel_overscroll();
+                cx.notify();
+            }
+            self.last_scroll_top = None;
+            return;
+        };
+
+        // The list's own handler runs in the same event; if it moved, this
+        // event was spent scrolling within the timeline, not pushing past an
+        // edge. The first observation after layout only records the position.
+        let previous = self.last_scroll_top.replace(top);
+        let moved = previous.is_some_and(|prev| (top - prev).abs() > 0.01);
+
+        match event.touch_phase {
+            TouchPhase::Started => {
+                if self.overscroll_release.take().is_some() || self.overscroll != 0. {
+                    self.overscroll_raw = rubber_band_raw(self.overscroll);
+                } else {
+                    self.overscroll_raw = 0.;
+                }
+                self.overscroll_gesture = true;
+            }
+            TouchPhase::Ended => {
+                self.overscroll_gesture = false;
+                self.begin_overscroll_release(now);
+                if self.overscroll != 0. {
+                    cx.notify();
+                }
+                return;
+            }
+            TouchPhase::Moved => {
+                if !self.overscroll_gesture {
+                    // Momentum continues as Moved events right after Ended;
+                    // never start a second pull from it. A real new gesture
+                    // either sends Started or follows a quiet gap.
+                    if !gap {
+                        return;
+                    }
+                    self.overscroll_gesture = true;
+                    if self.overscroll != 0. {
+                        self.overscroll_raw = rubber_band_raw(self.overscroll);
+                    } else {
+                        self.overscroll_raw = 0.;
+                    }
+                    self.overscroll_release = None;
+                }
+            }
+        }
+
+        if moved {
+            if self.overscroll != 0. && self.overscroll_release.is_none() {
+                self.begin_overscroll_release(now);
+                cx.notify();
+            }
+            return;
+        }
+
+        if !self.overscroll_gesture {
+            return;
+        }
+        let delta_y = f32::from(event.delta.pixel_delta(px(20.)).y);
+        if delta_y == 0. {
+            return;
+        }
+        let at_top = top <= 0.5;
+        let at_bottom = top >= max - 0.5;
+        // delta.y > 0 moves toward the top edge; delta.y < 0 toward bottom.
+        let pulls_past_edge = (delta_y > 0. && at_top) || (delta_y < 0. && at_bottom);
+        if !pulls_past_edge {
+            return;
+        }
+        self.overscroll_release = None;
+        self.overscroll_raw = (self.overscroll_raw + delta_y).clamp(-600., 600.);
+        self.overscroll = rubber_band_offset(self.overscroll_raw);
+        cx.notify();
     }
 
     fn close_menu(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -516,6 +752,7 @@ impl Conversation {
     }
 
     fn jump_to_message(&mut self, message_id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_overscroll();
         let loaded = self.store.read(cx).log(self.channel).is_some_and(|log| {
             (0..log.len()).any(|ix| log.get(ix).is_some_and(|m| m.id == message_id))
         });
@@ -562,6 +799,7 @@ impl Conversation {
         // the target itself if it ended up off-screen.
         let start = index.saturating_sub(2);
         let channel = self.channel;
+        self.cancel_overscroll();
         self.list.scroll_to(ListOffset {
             item_ix: start,
             offset_in_item: px(0.),
@@ -621,6 +859,7 @@ impl Conversation {
     /// resolves to — so new messages keep following from here and the
     /// button hides again.
     fn jump_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.cancel_overscroll();
         self.list.scroll_to(ListOffset {
             item_ix: self.list.item_count(),
             offset_in_item: px(0.),
@@ -1662,7 +1901,7 @@ impl Conversation {
         };
 
         if pinned_strip.is_none() {
-            return body;
+            return self.render_timeline(body, cx);
         }
 
         div()
@@ -1670,7 +1909,36 @@ impl Conversation {
             .flex()
             .flex_col()
             .children(pinned_strip)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_timeline(body, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Wraps the timeline list/empty state with the visual-only rubber-band
+    /// offset (STRM-994). The wrapper clips the shifted content and observes
+    /// wheel events without consuming them; only precise trackpad gestures
+    /// produce a pull, and only on a scrollable timeline.
+    fn render_timeline(&mut self, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let offset = self.overscroll;
+        div()
+            .id(ElementId::Name("conversation-timeline".into()))
+            .debug_selector(|| "conversation-timeline".to_string())
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .on_scroll_wheel(cx.listener(Self::on_timeline_scroll))
+            .child(
+                div()
+                    .debug_selector(|| "conversation-timeline-content".to_string())
+                    .size_full()
+                    .relative()
+                    .top(px(offset))
+                    .child(body),
+            )
             .into_any_element()
     }
 }
@@ -1791,6 +2059,17 @@ fn no_project_empty(t: &ui::Theme) -> AnyElement {
 
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_overscroll(window);
+        if self.list.item_count() == 0 || self.list.max_offset_for_scrollbar().height <= px(0.) {
+            if self.overscroll != 0.
+                || self.overscroll_raw != 0.
+                || self.overscroll_release.is_some()
+            {
+                self.cancel_overscroll();
+            }
+        } else if let Some((top, _)) = self.scroll_metrics() {
+            self.last_scroll_top = Some(top);
+        }
         if let Some(anim) = self.hover_anim {
             let p = self.hover_progress_for(anim.id, Instant::now());
             if (!anim.entering && p <= 0.001) || (anim.entering && p >= 0.999) {
@@ -2143,5 +2422,298 @@ mod tests {
             group_top + group_bottom >= continued_top + continued_bottom + space::X2,
             "a new speaker should read as a separate group"
         );
+    }
+
+    /// STRM-994: the rubber-band curve resists, caps both directions and
+    /// settles monotonically with no rebound.
+    #[test]
+    fn rubber_band_resists_caps_and_settles_monotonically() {
+        assert_eq!(rubber_band_offset(0.), 0.);
+        // Starts close to 1:1, then resists and stays under the cap.
+        let small = rubber_band_offset(10.);
+        assert!(small > 0. && small < 10.);
+        let large = rubber_band_offset(10_000.);
+        assert!(large > OVERSCROLL_LIMIT * 0.95 && large < OVERSCROLL_LIMIT);
+        assert!(rubber_band_offset(40.) > rubber_band_offset(20.));
+        // Bottom edge mirrors the top edge.
+        assert_eq!(rubber_band_offset(-40.), -rubber_band_offset(40.));
+        // The inverse carries an in-progress pull into a new gesture.
+        for offset in [-20., -4., 0., 7., 23.] {
+            let round_trip = rubber_band_offset(rubber_band_raw(offset));
+            assert!(
+                (round_trip - offset).abs() < 0.01,
+                "{offset} -> {round_trip}"
+            );
+        }
+        // Settle: starts at the pull, shrinks quickly, lands on zero and
+        // never crosses to the other side (no second bounce).
+        let from = -24.;
+        assert_eq!(overscroll_settle_offset(from, 0.), from);
+        assert_eq!(overscroll_settle_offset(from, 1.), 0.);
+        assert_eq!(overscroll_settle_offset(from, 1.5), 0.);
+        let mut previous_abs = from.abs();
+        for step in 1..=20 {
+            let current = overscroll_settle_offset(from, step as f32 / 20.);
+            assert!(
+                current.abs() <= previous_abs,
+                "settle must not bounce: {previous_abs} -> {}",
+                current.abs()
+            );
+            assert!(current <= 0., "settle must not cross zero");
+            previous_abs = current.abs();
+        }
+        assert!(overscroll_settle_offset(from, 0.5).abs() < from.abs() * 0.2);
+    }
+
+    fn timeline_wheel_pixels(delta_y: f32, phase: TouchPhase) -> ScrollWheelEvent {
+        ScrollWheelEvent {
+            position: gpui::point(px(400.), px(300.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta_y))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: phase,
+        }
+    }
+
+    fn timeline_wheel_lines(lines_y: f32) -> ScrollWheelEvent {
+        ScrollWheelEvent {
+            position: gpui::point(px(400.), px(300.)),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., lines_y)),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        }
+    }
+
+    /// STRM-994: a precise trackpad pull past either edge offsets the content
+    /// visually while the list's own scroll position stays put, mouse wheels
+    /// and non-scrollable timelines stay still, momentum does not trigger a
+    /// second pull, and the release settles back to the edge.
+    #[gpui::test]
+    async fn timeline_rubber_band_is_visual_only_and_preserves_scrolling(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        let store = cx.update(|cx| cx.new(|_| ChatStore::new(model::sample())));
+        cx.update(|cx| store.update(cx, |store, cx| store.load_demo_history(300, cx)));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let pane = cx.new(|cx| PaneHost::new(store.clone(), cx));
+            let composer = cx.new(|cx| Composer::new(store.clone(), window, cx, None));
+            Conversation::new(store.clone(), pane, composer, cx)
+        });
+        cx.run_until_parked();
+
+        let send = |cx: &mut gpui::VisualTestContext,
+                    view: &Entity<Conversation>,
+                    event: ScrollWheelEvent| {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.on_timeline_scroll(&event, window, cx));
+            });
+        };
+
+        // The demo history opens at the bottom; pushing further down pulls
+        // the content up visually.
+        let (top_before, max_before) = cx.update(|_, cx| {
+            view.read(cx)
+                .scroll_metrics()
+                .expect("long chat should be scrollable")
+        });
+        assert!((top_before - max_before).abs() < 1.0);
+        let content_before = cx
+            .debug_bounds("conversation-timeline-content")
+            .expect("timeline content bounds missing");
+
+        // A mouse wheel (line delta) never produces a pull.
+        send(cx, &view, timeline_wheel_lines(-3.));
+        assert_eq!(cx.update(|_, cx| view.read(cx).overscroll), 0.);
+
+        send(cx, &view, timeline_wheel_pixels(-40., TouchPhase::Started));
+        send(cx, &view, timeline_wheel_pixels(-40., TouchPhase::Moved));
+        send(cx, &view, timeline_wheel_pixels(-40., TouchPhase::Moved));
+        let pulled_bottom = cx.update(|_, cx| view.read(cx).overscroll);
+        assert!(pulled_bottom < 0., "bottom pull should be negative");
+        assert!(pulled_bottom >= -OVERSCROLL_LIMIT);
+        assert!(pulled_bottom.abs() > 1., "pull should be visible");
+
+        // Scroll position is untouched and the offset is purely visual.
+        let (top_during, max_during) =
+            cx.update(|_, cx| view.read(cx).scroll_metrics().expect("still scrollable"));
+        assert!((top_during - top_before).abs() < 0.01);
+        assert!((max_during - max_before).abs() < 0.01);
+        cx.run_until_parked();
+        let content_during = cx
+            .debug_bounds("conversation-timeline-content")
+            .expect("timeline content bounds missing");
+        let shift = f32::from(content_during.origin.y - content_before.origin.y);
+        assert!(
+            (shift - pulled_bottom).abs() < 0.6,
+            "content should move by the pull ({pulled_bottom}), moved {shift}"
+        );
+
+        // A new message still follows at the bottom while stretched; the
+        // effect never touched the list's bottom-aligned scroll state.
+        let channel = cx.update(|_, cx| view.read(cx).channel);
+        cx.update(|_, cx| {
+            store.update(cx, |store, cx| {
+                store.append(
+                    channel,
+                    vec![model::Message {
+                        id: Id(900_001),
+                        author: Author::Human,
+                        sent_at: 0,
+                        body: "new message while stretched".into(),
+                        reply_to: None,
+                        stance: None,
+                    }],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| view.read(cx).not_at_bottom()));
+        assert!(cx.update(|_, cx| view.read(cx).overscroll) < 0.);
+
+        // Reaching Ended settles the pull; momentum Moved events arriving right
+        // after it must not start a second pull.
+        send(cx, &view, timeline_wheel_pixels(0., TouchPhase::Ended));
+        assert!(cx.update(|_, cx| view.read(cx).overscroll_release.is_some()));
+        let before_momentum = cx.update(|_, cx| {
+            let view = view.read(cx);
+            (view.overscroll, view.overscroll_raw)
+        });
+        send(cx, &view, timeline_wheel_pixels(-200., TouchPhase::Moved));
+        let after_momentum = cx.update(|_, cx| {
+            let view = view.read(cx);
+            (view.overscroll, view.overscroll_raw)
+        });
+        assert!(
+            after_momentum.0 >= before_momentum.0 && after_momentum.1 >= before_momentum.1,
+            "momentum must not add pull: {before_momentum:?} -> {after_momentum:?}"
+        );
+        // Let the ease-out finish: zero offset, nothing left to animate.
+        std::thread::sleep(Duration::from_millis(220));
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| view.advance_overscroll(window));
+        });
+        assert_eq!(cx.update(|_, cx| view.read(cx).overscroll), 0.);
+
+        // Now the top edge: scroll to the first message, then pull downward.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.cancel_overscroll();
+                view.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let (top, _) = cx.update(|_, cx| view.read(cx).scroll_metrics().unwrap());
+        assert!(top < 0.5, "expected the top of the list, got {top}");
+        send(cx, &view, timeline_wheel_pixels(40., TouchPhase::Started));
+        send(cx, &view, timeline_wheel_pixels(40., TouchPhase::Moved));
+        let pulled_top = cx.update(|_, cx| view.read(cx).overscroll);
+        assert!(pulled_top > 0., "top pull should be positive");
+        assert!(pulled_top <= OVERSCROLL_LIMIT);
+    }
+
+    /// STRM-994: the real scroll-wheel dispatch reaches the timeline's
+    /// rubber-band observer without consuming the event: the list stays at
+    /// the bottom and still scrolls normally when events are inside the range.
+    #[gpui::test]
+    async fn timeline_scroll_events_reach_rubber_band_without_moving_the_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        let store = cx.update(|cx| cx.new(|_| ChatStore::new(model::sample())));
+        cx.update(|cx| store.update(cx, |store, cx| store.load_demo_history(300, cx)));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let pane = cx.new(|cx| PaneHost::new(store.clone(), cx));
+            let composer = cx.new(|cx| Composer::new(store.clone(), window, cx, None));
+            Conversation::new(store, pane, composer, cx)
+        });
+        cx.run_until_parked();
+        let timeline = cx
+            .debug_bounds("conversation-timeline")
+            .expect("timeline bounds missing");
+        let pos = gpui::point(
+            timeline.origin.x + timeline.size.width / 2.,
+            timeline.origin.y + timeline.size.height / 2.,
+        );
+        cx.simulate_mouse_move(pos, None, gpui::Modifiers::none());
+
+        // Pushing past the bottom edge through the real wheel dispatch pulls
+        // the content while the list itself stays at the bottom.
+        let mut started = timeline_wheel_pixels(-40., TouchPhase::Started);
+        started.position = pos;
+        cx.simulate_event(started);
+        let mut moved = timeline_wheel_pixels(-40., TouchPhase::Moved);
+        moved.position = pos;
+        cx.simulate_event(moved);
+        cx.run_until_parked();
+        let (overscroll, top, max) = cx.update(|_, cx| {
+            let view = view.read(cx);
+            let (top, max) = view.scroll_metrics().expect("long chat scrollable");
+            (view.overscroll, top, max)
+        });
+        assert!(overscroll < 0., "bottom overscroll should be negative");
+        assert!(
+            (top - max).abs() < 1.0,
+            "list stays at bottom: top={top}, max={max}"
+        );
+
+        // Inside the scroll range the list scrolls normally and no pull is
+        // produced (the wrapper never consumes the wheel event).
+        cx.update(|_, cx| view.update(cx, |view, _| view.cancel_overscroll()));
+        let mut started = timeline_wheel_pixels(60., TouchPhase::Started);
+        started.position = pos;
+        cx.simulate_event(started);
+        let mut moved = timeline_wheel_pixels(60., TouchPhase::Moved);
+        moved.position = pos;
+        cx.simulate_event(moved);
+        cx.run_until_parked();
+        let (overscroll, top, max) = cx.update(|_, cx| {
+            let view = view.read(cx);
+            let (top, max) = view.scroll_metrics().expect("long chat scrollable");
+            (view.overscroll, top, max)
+        });
+        assert_eq!(overscroll, 0.);
+        assert!(
+            top < max - 10.,
+            "inside-range wheel scrolling should move the list: top={top}, max={max}"
+        );
+    }
+
+    /// STRM-994: an empty or non-scrollable timeline stays still.
+    #[gpui::test]
+    async fn non_scrollable_timeline_ignores_rubber_band(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        let store = cx.update(|cx| cx.new(|_| ChatStore::new(model::sample())));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let pane = cx.new(|cx| PaneHost::new(store.clone(), cx));
+            let composer = cx.new(|cx| Composer::new(store.clone(), window, cx, None));
+            Conversation::new(store, pane, composer, cx)
+        });
+        cx.run_until_parked();
+        let send = |cx: &mut gpui::VisualTestContext,
+                    view: &Entity<Conversation>,
+                    event: ScrollWheelEvent| {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.on_timeline_scroll(&event, window, cx));
+            });
+        };
+        assert!(cx.update(|_, cx| view.read(cx).scroll_metrics().is_none()));
+        send(cx, &view, timeline_wheel_pixels(-60., TouchPhase::Started));
+        send(cx, &view, timeline_wheel_pixels(-60., TouchPhase::Moved));
+        assert_eq!(cx.update(|_, cx| view.read(cx).overscroll), 0.);
+        assert_eq!(cx.update(|_, cx| view.read(cx).overscroll_raw), 0.);
     }
 }
