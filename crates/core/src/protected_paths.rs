@@ -737,15 +737,39 @@ impl ProtectedPaths {
             .iter()
             .map(|p| normalize_path(p, &ctx.cwd))
             .collect();
-        // Keep the lexical spelling for paths that do not exist yet, and add
-        // a filesystem-resolved spelling when an existing path or ancestor
-        // goes through a symlink. This catches repo-local links to protected
-        // locations while still classifying new files beneath linked dirs.
-        let checked_paths = paths_with_resolved_targets(&normalized);
+        // Resolve component-by-component (no lexical .. collapse before
+        // symlink resolution) so `..` after a symlink and dangling symlinks
+        // can't escape the protected-path check. Also keep the lexical
+        // spelling for display and as a defense-in-depth checked path.
+        let raw_absolute: Vec<PathBuf> = target_paths
+            .iter()
+            .map(|p| {
+                if p.is_absolute() {
+                    p.clone()
+                } else {
+                    ctx.cwd.join(p)
+                }
+            })
+            .collect();
+        let (mut checked_paths, dangling) = paths_with_resolved_targets(&raw_absolute);
+        for p in &normalized {
+            if !checked_paths.contains(p) {
+                checked_paths.push(p.clone());
+            }
+        }
         let targets: Vec<String> = normalized
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+
+        if let Some(dangling_path) = dangling {
+            return PathClassification {
+                decision: PathDecision::Approval,
+                reason: Some(PathApprovalReason::UnknownPath),
+                targets,
+                matched: vec![dangling_path.to_string_lossy().into_owned()],
+            };
+        }
 
         match operation {
             OperationKind::Read | OperationKind::Search => {
@@ -852,39 +876,102 @@ impl ProtectedPaths {
     }
 }
 
-fn paths_with_resolved_targets(paths: &[PathBuf]) -> Vec<PathBuf> {
+fn paths_with_resolved_targets(paths: &[PathBuf]) -> (Vec<PathBuf>, Option<PathBuf>) {
     let mut checked = Vec::with_capacity(paths.len() * 2);
+    let mut dangling = None;
     for path in paths {
         checked.push(path.clone());
-        if let Some(resolved) = resolve_through_existing_ancestor(path)
-            && !checked.contains(&resolved)
-        {
-            checked.push(resolved);
+        match resolve_componentwise(path) {
+            ResolveOutcome::Resolved(resolved) => {
+                if !checked.contains(&resolved) {
+                    checked.push(resolved);
+                }
+            }
+            ResolveOutcome::Clean => {}
+            ResolveOutcome::DanglingSymlink => {
+                if dangling.is_none() {
+                    dangling = Some(path.clone());
+                }
+            }
         }
     }
-    checked
+    (checked, dangling)
 }
 
-/// Resolve symlinks in the existing prefix of a path and preserve the
-/// nonexistent suffix. File tools commonly classify a destination before it
-/// exists, so canonicalize(path) alone would miss symlinked parent dirs.
-fn resolve_through_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut ancestor = path;
-    let mut suffix = Vec::new();
-    loop {
-        match ancestor.canonicalize() {
-            Ok(mut resolved) => {
-                for part in suffix.iter().rev() {
-                    resolved.push(part);
+enum ResolveOutcome {
+    /// Resolved to a concrete path (may differ from input).
+    Resolved(PathBuf),
+    /// No symlink encountered / nothing to add.
+    Clean,
+    /// A dangling or unreadable symlink was encountered: fail closed.
+    DanglingSymlink,
+}
+
+/// Resolve a path component by component, following symlinks the way the
+/// kernel does. This prevents `..` from being collapsed lexically across a
+/// symlink boundary (which would hide the real target) and detects dangling
+/// symlinks that point to protected locations but whose target does not exist.
+///
+/// - Follows symlinks at each existing component.
+/// - Fails closed (`DanglingSymlink`) when a symlink exists but cannot be
+///   resolved to an existing target (dangling link, permission error).
+/// - For nonexistent trailing components, appends them to the resolved prefix.
+fn resolve_componentwise(path: &Path) -> ResolveOutcome {
+    let mut resolved = PathBuf::new();
+    let mut saw_symlink = false;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop a normal component. If we're at a root, this is a no-op
+                // (matches kernel behavior for absolute paths).
+                let popped = resolved.pop();
+                if !popped {
+                    // Nothing to pop (at root or empty) - keep root semantics.
+                    // For absolute paths root was already pushed.
                 }
-                return Some(resolved);
             }
-            Err(_) => {
-                let name = ancestor.file_name()?;
-                suffix.push(name.to_os_string());
-                ancestor = ancestor.parent()?;
+            Component::Normal(part) => {
+                resolved.push(part);
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        saw_symlink = true;
+                        match std::fs::canonicalize(&resolved) {
+                            Ok(canon) => resolved = canon,
+                            Err(_) => return ResolveOutcome::DanglingSymlink,
+                        }
+                    }
+                    Ok(_) => {
+                        // Regular file/dir: keep going.
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Nonexistent trailing component: append the rest
+                        // lexically (no symlinks possible below a missing entry).
+                        // We've already pushed `part`; continue with remaining.
+                    }
+                    Err(_) => {
+                        // Permission or other IO error - fail closed.
+                        return ResolveOutcome::DanglingSymlink;
+                    }
+                }
             }
         }
+    }
+
+    // Also catch the case where the full path itself is a dangling symlink
+    // that we somehow didn't detect (shouldn't happen with the loop above),
+    // and the case where resolution didn't change anything meaningful.
+    if !saw_symlink {
+        // No symlinks seen; lexical path is sufficient.
+        return ResolveOutcome::Clean;
+    }
+    if resolved == path {
+        ResolveOutcome::Clean
+    } else {
+        ResolveOutcome::Resolved(resolved)
     }
 }
 
@@ -1248,6 +1335,76 @@ mod tests {
         );
         assert!(result.needs_approval(), "{result:?}");
         assert!(result.matched.contains(&"~/.ssh".to_string()), "{result:?}");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `..` after a symlink must not be collapsed lexically before resolving
+    /// the symlink, otherwise the real target escapes the protected-path check.
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_after_symlink_does_not_escape_protected_path() {
+        use std::{
+            os::unix::fs::symlink,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "chaos-protected-path-dotdot-symlink-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let ssh = home.join(".ssh");
+        let ssh_sub = ssh.join("subdir");
+        std::fs::create_dir_all(&ssh_sub).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(ssh.join("config"), "host *").unwrap();
+        // Symlink points into .ssh; ../ after it must NOT be collapsed lexically.
+        symlink(&ssh_sub, repo.join("sshlink")).unwrap();
+
+        let policy = ProtectedPaths::default();
+        let context = PathMatchContext::new(&repo, Some(std::fs::canonicalize(&home).unwrap()));
+        let result = policy.classify(
+            OperationKind::Read,
+            &[PathBuf::from("sshlink/../config")],
+            &context,
+        );
+        assert!(result.needs_approval(), "{result:?}");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A dangling symlink's target cannot be proven safe, so classification
+    /// must fail closed instead of dropping the link name into the suffix.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_to_protected_path_fails_closed() {
+        use std::{
+            os::unix::fs::symlink,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "chaos-protected-path-dangling-symlink-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        // Dangling: target does not exist, but the link itself points into .ssh.
+        symlink(ssh.join("id_ed25519"), repo.join("leak")).unwrap();
+
+        let policy = ProtectedPaths::default();
+        let context = PathMatchContext::new(&repo, Some(std::fs::canonicalize(&home).unwrap()));
+        let result = policy.classify(OperationKind::Edit, &[PathBuf::from("leak")], &context);
+        assert!(result.needs_approval(), "{result:?}");
 
         std::fs::remove_dir_all(root).unwrap();
     }
