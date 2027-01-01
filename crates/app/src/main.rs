@@ -43,7 +43,20 @@ use gpui::{
 
 actions!(
     chaos_control,
-    [Quit, RevealLogFolder, CopyRecentLogs, OpenInTerminal]
+    [
+        Quit,
+        RevealLogFolder,
+        CopyRecentLogs,
+        OpenInTerminal,
+        /// macOS: hide the application (cmd-H).
+        HideApp,
+        /// macOS: hide all other applications (cmd-alt-H).
+        HideOthers,
+        /// macOS: unhide all other applications.
+        UnhideOthers,
+        /// Open the Settings pane (cmd-,).
+        OpenSettings,
+    ]
 );
 
 fn main() {
@@ -200,19 +213,46 @@ fn main() {
 
         cx.on_action(|_: &RevealLogFolder, _cx| reveal_log_folder());
         cx.on_action(|_: &CopyRecentLogs, cx| copy_recent_logs(cx));
-        cx.set_menus(vec![gpui::Menu {
-            name: "Chaos Control".into(),
-            items: vec![
-                gpui::MenuItem::action("Reveal Log Folder", RevealLogFolder),
-                gpui::MenuItem::action("Copy Recent Log Lines", CopyRecentLogs),
-                gpui::MenuItem::separator(),
-                gpui::MenuItem::action("Quit Chaos Control", Quit),
-            ],
-        }]);
+        #[cfg(target_os = "macos")]
+        {
+            cx.on_action(|_: &HideApp, cx| cx.hide());
+            cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+            cx.on_action(|_: &UnhideOthers, cx| cx.unhide_other_apps());
+        }
+        cx.set_menus(vec![
+            gpui::Menu {
+                name: "Chaos Control".into(),
+                items: vec![
+                    gpui::MenuItem::action("Settings…", OpenSettings),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::action("Hide Chaos Control", HideApp),
+                    gpui::MenuItem::action("Hide Others", HideOthers),
+                    gpui::MenuItem::action("Show All", UnhideOthers),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::action("Quit Chaos Control", Quit),
+                ],
+            },
+            gpui::Menu {
+                name: "File".into(),
+                items: vec![
+                    gpui::MenuItem::action("Reveal Log Folder", RevealLogFolder),
+                    gpui::MenuItem::action("Copy Recent Log Lines", CopyRecentLogs),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::action("Open in Terminal", OpenInTerminal),
+                ],
+            },
+        ]);
         // Shortcuts stay conventional (see "Shortcuts" in ARCHITECTURE.md): a
         // combo people already know keeps its usual meaning here.
         cx.bind_keys([
             KeyBinding::new("secondary-q", Quit, None),
+            KeyBinding::new("secondary-,", OpenSettings, None),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("secondary-h", HideApp, None),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("secondary-alt-h", HideOthers, None),
             // Plain cmd/ctrl-[ and ] stay free for back/forward through
             // channel history; cmd/ctrl-B stays free for bold in the composer.
             KeyBinding::new("secondary-alt-[", panels::ToggleLeftSidebar, None),
