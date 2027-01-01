@@ -58,6 +58,29 @@ fn row_key(project: &str, channel: Option<model::Id>) -> usize {
     hash as usize
 }
 
+/// The chevron on a section header: down when the group is open, right when
+/// it is collapsed.
+fn section_chevron(open: bool) -> IconName {
+    if open {
+        IconName::CaretDown
+    } else {
+        IconName::CaretRight
+    }
+}
+
+/// The Active rows to draw: every room while the group is open, and only the
+/// selected room while it is collapsed so the current room stays visible
+/// (STRM-1089).
+fn rooms_to_show<'a, 'p>(
+    rooms: &'a [(&'p ChatProject, ChatEntry, bool)],
+    active_open: bool,
+) -> Vec<&'a (&'p ChatProject, ChatEntry, bool)> {
+    rooms
+        .iter()
+        .filter(|(_, _, selected)| active_open || *selected)
+        .collect()
+}
+
 /// Archived projects with no rooms still need a row of their own in the
 /// Archived section: without one there is nothing to hover and no way to
 /// unarchive the project (STRM-1105).
@@ -103,11 +126,7 @@ impl Sidebar {
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let t = *cx.theme();
-        let caret = if open {
-            IconName::CaretDown
-        } else {
-            IconName::CaretRight
-        };
+        let caret = section_chevron(open);
         pill(id, cx)
             .h(px(SECTION_ROW))
             .flex_none()
@@ -564,13 +583,7 @@ impl Render for Sidebar {
             }));
         rows.push(active_header.into_any_element());
 
-        let rooms_to_show: Vec<_> = if self.active_open {
-            active_rooms.iter().collect()
-        } else {
-            active_rooms.iter().filter(|(_, _, sel)| *sel).collect()
-        };
-
-        for (project, chat, is_selected) in rooms_to_show {
+        for (project, chat, is_selected) in rooms_to_show(&active_rooms, self.active_open) {
             let last_moved = {
                 let store = self.store.read(cx);
                 store
@@ -755,40 +768,46 @@ mod tests {
         assert_eq!(format_age(Some(now - 86400 * 9)), "9d");
     }
 
-    #[test]
-    fn closed_active_keeps_only_selected_room() {
-        let rooms = [("Room 1", false), ("Room 2", true), ("Room 3", false)];
-
-        let active_open = true;
-        let shown_when_open: Vec<_> = if active_open {
-            rooms.to_vec()
-        } else {
-            rooms.iter().filter(|(_, sel)| *sel).cloned().collect()
-        };
-        assert_eq!(shown_when_open.len(), 3);
-
-        let active_closed = false;
-        let shown_when_closed: Vec<_> = if active_closed {
-            rooms.to_vec()
-        } else {
-            rooms.iter().filter(|(_, sel)| *sel).cloned().collect()
-        };
-        assert_eq!(shown_when_closed.len(), 1);
-        assert_eq!(shown_when_closed[0].0, "Room 2");
-    }
-
-    #[test]
-    fn archived_projects_without_chats_get_a_project_row() {
-        let chat = ChatEntry {
-            channel: model::Id(1),
-            name: Arc::from("main"),
-            ordinal: Some(1),
+    fn room(id: u32, name: &str) -> ChatEntry {
+        ChatEntry {
+            channel: model::Id(id),
+            name: Arc::from(name),
+            ordinal: Some(id),
             unread: false,
             unread_mentions: false,
             agents: Vec::new(),
             last_moved: None,
             archived: false,
+        }
+    }
+
+    #[test]
+    fn closed_active_keeps_only_selected_room() {
+        let project = ChatProject {
+            id: Arc::from("project"),
+            name: Arc::from("Project"),
+            mark: Arc::from("P"),
+            path: None,
+            current: true,
+            chats: Vec::new(),
         };
+        let rooms = vec![
+            (&project, room(1, "Room 1"), false),
+            (&project, room(2, "Room 2"), true),
+            (&project, room(3, "Room 3"), false),
+        ];
+
+        let shown_when_open = rooms_to_show(&rooms, true);
+        assert_eq!(shown_when_open.len(), 3);
+
+        let shown_when_closed = rooms_to_show(&rooms, false);
+        assert_eq!(shown_when_closed.len(), 1);
+        assert_eq!(shown_when_closed[0].1.name.as_ref(), "Room 2");
+    }
+
+    #[test]
+    fn archived_projects_without_chats_get_a_project_row() {
+        let chat = room(1, "main");
         let archived = vec![
             ChatProject {
                 id: Arc::from("empty"),
@@ -815,15 +834,7 @@ mod tests {
 
     #[test]
     fn chevrons_match_group_state() {
-        let chevron = |open: bool| {
-            if open {
-                IconName::CaretDown
-            } else {
-                IconName::CaretRight
-            }
-        };
-
-        assert_eq!(chevron(true), IconName::CaretDown);
-        assert_eq!(chevron(false), IconName::CaretRight);
+        assert_eq!(section_chevron(true), IconName::CaretDown);
+        assert_eq!(section_chevron(false), IconName::CaretRight);
     }
 }
