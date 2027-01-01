@@ -25,7 +25,7 @@ Agents also keep project notes in `.chaos/knowledge/` — plain Markdown files c
 - **Native OpenCode v2 adapter.** `crates/core/src/opencode_v2.rs` is the default path for the `opencode` harness. It is its own adapter, not an ACP path.
 - **Presets.** `crates/core/src/harness.rs` ships ten harness presets: Codex, fx, Mistral Vibe, Claude Code, Copilot CLI, OpenCode, Kiro CLI, Devin, Cursor Agent and Gemini CLI. Detection, launch commands and model picking: [docs/agent-adapters.md](docs/agent-adapters.md).
 
-Agents use your own installs and sign-ins; Chaos Control never sees your API keys. Codex via `codex-acp` has had live protocol checks (ACP v2 handshake/usage and permission allow/reject round trips, ACP v1 permission round trip; see "Verified and not yet verified" in [docs/agents.md](docs/agents.md)); the other presets, model discovery and model selection are covered only against a scripted fake agent. Permission mediation is incremental (STRM-612); the current state and the evidence matrix are in [docs/agents.md](docs/agents.md#permissions).
+Agents use your own installs and sign-ins; Chaos Control never sees your API keys. Codex via `codex-acp` has had live protocol checks (ACP v2 handshake/usage and permission allow/reject round trips, ACP v1 permission round trip; see "Verified and not yet verified" in [docs/agents.md](docs/agents.md)); the other presets, model discovery and model selection are covered only against a scripted fake agent. Sign-in commands per harness (each marked tested or untested) are in [docs/guide.md](docs/guide.md#install). Permission mediation is incremental (STRM-612); the current state and the evidence matrix are in [docs/agents.md](docs/agents.md#permissions).
 
 ## Quick start
 
@@ -51,7 +51,7 @@ chaos-control init      # checks prerequisites, then opens Chaos Control on this
 
 `chaos-control init` verifies the folder is a git repository, finds your installed coding-agent harnesses, reads the `agents.json` roster, checks `.chaos/` Git-exclude rules and prints them if they are missing (it never edits your Git config), then opens the app on that folder as the project. `chaos-control init --check` prints the same report without launching the app and exits non-zero when a prerequisite is missing; `chaos-control init /path/to/repo` targets another folder.
 
-You need at least one coding agent installed and signed in (Claude Code, Codex, OpenCode, Mistral Vibe, Copilot CLI, Cursor, Gemini CLI, Devin or fx). Agents use your own installs and sign-ins; Chaos Control never sees your API keys. In the app, add a model in **Agent Status → Add a model** if you haven't yet, then say hello in `#main` and `@mention` it — the first mention wakes it.
+You need at least one coding agent installed and signed in (Claude Code, Codex, OpenCode, Mistral Vibe, Copilot CLI, Cursor, Gemini CLI, Devin, Kiro CLI or fx). Agents use your own installs and sign-ins; Chaos Control never sees your API keys. In the app, add a model in **Agent Status → Add a model** if you haven't yet, then say hello in `#main` and `@mention` it — the first mention wakes it.
 
 Starting `chaos-control` without `init` opens a folder picker instead (prefilled with your last project) and asks which folder to open.
 
