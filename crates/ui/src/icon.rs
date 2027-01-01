@@ -36,6 +36,7 @@ pub enum IconName {
     Warning,
     X,
     XCircle,
+    BrandAntigravity,
     BrandClaude,
     BrandCursor,
     BrandDevin,
@@ -53,7 +54,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 43] = [
+    pub const ALL: [IconName; 44] = [
         IconName::AppMark,
         IconName::Archive,
         IconName::ArrowBendUpLeft,
@@ -83,6 +84,7 @@ impl IconName {
         IconName::Warning,
         IconName::X,
         IconName::XCircle,
+        IconName::BrandAntigravity,
         IconName::BrandClaude,
         IconName::BrandCursor,
         IconName::BrandDevin,
@@ -131,6 +133,7 @@ impl IconName {
             IconName::Warning => "icons/phosphor/warning.svg",
             IconName::X => "icons/phosphor/x.svg",
             IconName::XCircle => "icons/phosphor/x-circle.svg",
+            IconName::BrandAntigravity => "icons/brands/antigravity.svg",
             IconName::BrandClaude => "icons/brands/claude.svg",
             IconName::BrandCursor => "icons/brands/cursor.svg",
             IconName::BrandDevin => "icons/brands/devin.svg",
@@ -165,6 +168,7 @@ pub fn brand_icon(brand: Brand) -> IconName {
         Brand::Gemini => IconName::BrandGemini,
         Brand::Cursor => IconName::BrandCursor,
         Brand::Kiro => IconName::BrandKiro,
+        Brand::Antigravity => IconName::BrandAntigravity,
     }
 }
 

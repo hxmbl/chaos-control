@@ -1138,7 +1138,8 @@ such message`.
 - `detect` (default `true`): look for installed harnesses.
   `CHAOS_CONTROL_DETECT=0` also turns it off.
 - `harnesses`: overrides per preset id (`codex`, `fx`, `vibe`,
-  `claude-code`, `copilot`, `opencode`, `kiro`, `devin`, `cursor`, `gemini`):
+  `claude-code`, `copilot`, `opencode`, `kiro`, `devin`, `cursor`, `gemini`,
+  `antigravity`):
   `command`, `args`, `env` (object), `record`, `acp_v2` (default `true`),
   `chat_tools` (`"auto"` or `"stdio"`). A harness with a `command` here
   counts as installed even when detection didn't find it.
@@ -1324,7 +1325,7 @@ format. Optional keys: `env` (object), `acp_v2` (default `true`),
   permission round trip and usage checks (2026-12-27, codex-acp 2.13.0 /
   2.18.0). The other presets (fx, Mistral Vibe, Claude Code via
   claude-agent-acp 0.99.1, Copilot CLI, opencode, Kiro CLI, Devin, Cursor,
-  Gemini), model discovery and model selection have not been run against a
+  Gemini, Antigravity), model discovery and model selection have not been run against a
   real harness; they are tested against the fakes only. Manual checks are in
   `agent-adapters.md`.
 - **Roster follow-ups (2026-10-31, not live-verified):** the
