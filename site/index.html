@@ -98,9 +98,9 @@
 
   /* hero */
   .hero {
-    display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
-    gap: 44px; align-items: center;
+    display: flex; flex-direction: column; align-items: center; text-align: center;
   }
+  .hero-copy { max-width: 800px; }
   .eyebrow {
     display: inline-flex; align-items: center; gap: 8px;
     font-size: 12.5px; color: var(--text-soft); letter-spacing: .01em;
@@ -109,20 +109,20 @@
   }
   .eyebrow .dot { width: 6px; height: 6px; }
   h1 {
-    font-size: clamp(36px, 5.2vw, 58px); line-height: 1.04;
-    letter-spacing: -0.035em; margin: 18px 0 16px;
+    font-size: clamp(40px, 5.8vw, 68px); line-height: 1.03;
+    letter-spacing: -0.035em; margin: 20px 0 18px;
   }
   h1 .grad {
     background: linear-gradient(100deg, #ffffff 15%, #a9c7ff 48%, #f3a5c4 85%);
     -webkit-background-clip: text; background-clip: text; color: transparent;
   }
-  .tagline { font-size: clamp(15.5px, 1.8vw, 18px); color: var(--text-soft); margin: 0; max-width: 520px; }
+  .tagline { font-size: clamp(16px, 1.9vw, 19px); color: var(--text-soft); margin: 0 auto; max-width: 580px; }
   .tagline strong { color: var(--text); font-weight: 600; }
-  .hero-actions { display: flex; gap: 12px; margin-top: 28px; flex-wrap: wrap; }
+  .hero-actions { display: flex; gap: 12px; margin-top: 28px; flex-wrap: wrap; justify-content: center; }
   .hero-actions .btn { padding: 12px 20px; font-size: 15px; }
   .release-meta {
     margin: 18px 0 0; min-height: 22px; font-size: 13px; color: var(--text-dim);
-    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    display: flex; gap: 10px; align-items: center; justify-content: center; flex-wrap: wrap;
   }
   .pill {
     display: inline-flex; align-items: center; gap: 6px;
@@ -132,27 +132,34 @@
   .pill.prerelease { border-color: #6b5a2e; color: var(--warn); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
 
-  /* app mockup */
-  .mockup {
+  /* full-width worked story (labelled illustration, not a screenshot) */
+  .story { margin: 46px 0 0; width: 100%; text-align: left; }
+  .story-frame {
     border: 1px solid var(--border-strong); border-radius: 16px;
     background: linear-gradient(180deg, #1d1d22 0%, #141417 100%);
-    box-shadow: 0 30px 80px rgba(0,0,0,.55), 0 2px 0 rgba(255,255,255,.05) inset;
-    overflow: hidden; transform: perspective(1400px) rotateY(-5deg) rotateX(1.5deg);
-    font-size: 12.5px;
+    box-shadow: 0 30px 80px rgba(0,0,0,.45), 0 2px 0 rgba(255,255,255,.05) inset;
+    overflow: hidden; font-size: 12.5px;
   }
-  .mock-title {
+  .story-title {
     display: flex; align-items: center; gap: 10px;
     padding: 11px 14px; border-bottom: 1px solid var(--border);
     background: rgba(255,255,255,.025); color: var(--text-dim);
+  }
+  .story-title .title-text { font-size: 12px; }
+  .illustration-badge {
+    margin-left: auto; font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em;
+    color: var(--warn); border: 1px solid #6b5a2e; border-radius: 999px; padding: 2px 9px;
+    background: rgba(236,198,110,.06);
   }
   .traffic { display: flex; gap: 6px; }
   .traffic i { width: 10px; height: 10px; border-radius: 50%; display: block; }
   .traffic i:nth-child(1) { background: #ff5f57; }
   .traffic i:nth-child(2) { background: #febc2e; }
   .traffic i:nth-child(3) { background: #28c840; }
-  .mock-title span { font-size: 12px; }
-  .mock-body { display: grid; grid-template-columns: 132px minmax(0, 1fr); min-height: 300px; }
-  .mock-side {
+  .story-body {
+    display: grid; grid-template-columns: 148px minmax(0, 1fr) 222px; min-height: 360px;
+  }
+  .story-side {
     border-right: 1px solid var(--border); padding: 12px 10px;
     background: rgba(0,0,0,.15); display: flex; flex-direction: column; gap: 4px;
   }
@@ -165,52 +172,76 @@
     display: flex; align-items: center; gap: 7px; padding: 5px 8px; color: var(--text-soft); font-size: 11.5px;
   }
   .side-agent .dot { width: 6px; height: 6px; }
-  .side-agent .dot.work { background: var(--warn); animation: pulse 1.6s ease-in-out infinite; }
   .side-agent .dot.idle { background: var(--ok); }
   .side-agent .dot.off { background: #55555f; }
-  .mock-chat { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
-  .msg { display: flex; gap: 8px; align-items: flex-start; animation: rise .5s ease both; }
-  .msg:nth-child(2) { animation-delay: .1s; }
-  .msg:nth-child(3) { animation-delay: .2s; }
-  .msg:nth-child(4) { animation-delay: .3s; }
-  .msg:nth-child(5) { animation-delay: .4s; }
-  .msg:nth-child(6) { animation-delay: .5s; }
-  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .story-feed {
+    padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+    background: rgba(0,0,0,.06);
+  }
+  .beat { display: flex; gap: 9px; align-items: flex-start; }
   .avatar {
-    width: 22px; height: 22px; border-radius: 6px; flex: none;
+    width: 24px; height: 24px; border-radius: 6px; flex: none;
     display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #141416;
     background: var(--text-soft); margin-top: 1px;
   }
   .avatar.hx { background: #f5f5f7; }
   .avatar.a1 { background: #9ecbff; }
   .avatar.a2 { background: #f3a5c4; }
-  .avatar.a3 { background: #b8e986; }
-  .msg .who { font-weight: 650; color: var(--text); margin-right: 5px; }
-  .msg .txt { color: var(--text-soft); }
-  .msg .txt code {
+  .beat .who { font-weight: 650; color: var(--text); margin-right: 5px; }
+  .beat .txt { color: var(--text-soft); }
+  .beat .txt code {
     font-family: var(--mono); font-size: .9em; background: rgba(255,255,255,.07);
     border-radius: 4px; padding: 0 4px; color: #d7e3ff;
   }
   .sys {
     font-size: 11px; color: var(--text-dim); border-left: 2px solid var(--border-strong);
-    padding-left: 9px; margin-left: 2px; display: flex; gap: 7px; align-items: baseline;
-    animation: rise .5s ease both; animation-delay: .35s;
+    padding-left: 9px; margin-left: 2px; display: flex; gap: 7px; align-items: baseline; flex-wrap: wrap;
   }
   .sys b { color: var(--text-soft); font-weight: 600; }
-  .sys .ok { color: var(--ok); }
-  .working {
-    display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim);
-    font-size: 11px; padding-left: 30px;
+  .sys .ok, .story-panel .ok { color: var(--ok); }
+  .sys code {
+    font-family: var(--mono); font-size: 11px; background: rgba(255,255,255,.06);
+    border-radius: 4px; padding: 0 4px; color: var(--text-soft);
   }
-  .typing { display: inline-flex; gap: 3px; }
-  .typing i {
-    width: 4px; height: 4px; border-radius: 50%; background: var(--text-soft); display: block;
-    animation: blink 1.2s infinite ease-in-out;
+  .review-card {
+    flex: 1; border: 1px solid var(--border); border-radius: 10px;
+    background: rgba(255,255,255,.03); padding: 9px 12px;
   }
-  .typing i:nth-child(2) { animation-delay: .18s; }
-  .typing i:nth-child(3) { animation-delay: .36s; }
-  @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .review-card.reject { border-left: 3px solid var(--pink); }
+  .review-card.approve { border-left: 3px solid var(--ok); }
+  .review-head {
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    margin-bottom: 4px; font-size: 11.5px; color: var(--text-dim);
+  }
+  .review-head .who { font-size: 12px; }
+  .verdict { border-radius: 999px; padding: 1px 8px; font-size: 10.5px; font-weight: 650; border: 1px solid; }
+  .verdict.bad { color: #ffb1b1; border-color: #7a3e3e; background: rgba(255,120,120,.08); }
+  .verdict.ok { color: var(--ok); border-color: #2f6b45; background: rgba(111,227,156,.08); }
+  .review-card p { margin: 0; color: var(--text-soft); font-size: 12px; line-height: 1.5; }
+  .story-panel {
+    border-left: 1px solid var(--border); padding: 14px 13px;
+    background: rgba(0,0,0,.12); display: flex; flex-direction: column; gap: 14px;
+  }
+  .panel-label { font-size: 10px; text-transform: uppercase; letter-spacing: .09em; color: var(--text-dim); padding: 0 0 6px; }
+  .claim-card {
+    border: 1px solid var(--border); border-radius: 10px; background: rgba(255,255,255,.025);
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .claim-row { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-dim); }
+  .claim-row b { color: var(--text-soft); font-weight: 600; }
+  .claim-row b.ok { color: var(--ok); }
+  .gate-rule { margin: 0; font-size: 12px; color: var(--text-dim); line-height: 1.5; }
+  .gate-rule strong { color: var(--text-soft); font-weight: 600; }
+  .story-caption {
+    margin: 12px 0 0; font-size: 12.5px; color: var(--text-dim); line-height: 1.5;
+    display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
+  }
+  .cap-tag {
+    flex: none; font-size: 11px; color: var(--warn); border: 1px solid #6b5a2e;
+    border-radius: 999px; padding: 1px 9px; background: rgba(236,198,110,.05);
+  }
+  .story.reveal-ready [data-beat] { opacity: 0; transform: translateY(10px); transition: opacity .5s ease, transform .5s ease; }
+  .story.reveal-ready [data-beat].in { opacity: 1; transform: none; }
 
   /* harness strip */
   .strip { margin: 54px 0 0; text-align: center; }
@@ -334,19 +365,24 @@
   .skeleton { color: var(--text-dim); }
 
   @media (max-width: 880px) {
-    .hero { grid-template-columns: 1fr; gap: 34px; }
-    .mockup { transform: none; max-width: 560px; margin: 0 auto; width: 100%; }
+    .hero { gap: 34px; }
+    .story-body { grid-template-columns: minmax(0, 1fr); }
+    .story-side { display: none; }
+    .story-panel {
+      border-left: 0; border-top: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+    }
     .nav-links { gap: 14px; }
     .nav-links a:not(.nav-cta):not(:first-child) { display: none; }
   }
   @media (max-width: 520px) {
-    .mock-body { grid-template-columns: 1fr; }
-    .mock-side { display: none; }
+    .story-panel { display: flex; }
     main { padding-top: 40px; }
   }
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
     *, *::before, *::after { animation: none !important; transition: none !important; }
+    .story.reveal-ready [data-beat] { opacity: 1 !important; transform: none !important; }
   }
 </style>
 </head>
@@ -376,12 +412,12 @@
 <div class="wrap" id="top">
   <main>
     <section class="hero">
-      <div>
+      <div class="hero-copy">
         <span class="eyebrow"><span class="dot"></span> Early pre-release · local-first · MIT · macOS &amp; Linux</span>
-        <h1>One room.<br /><span class="grad">Every agent.</span></h1>
+        <h1>No agent marks<br /><span class="grad">its own homework.</span></h1>
         <p class="tagline">
-          Chaos Control is a local-first group chat for one human and any number of coding agents —
-          <strong>Claude Code, Codex, OpenCode, Gemini, Copilot and more</strong> — working in the same room on your repo.
+          A local-first group chat where your coding agents claim work and
+          <strong>review each other across models</strong>.
         </p>
         <div class="hero-actions">
           <a class="btn btn-primary" data-asset="dmg" hidden aria-disabled="true">Download for macOS</a>
@@ -392,41 +428,81 @@
         </div>
       </div>
 
-      <div class="mockup" role="img" aria-label="Chaos Control app window showing a #main chat with a human and three agents claiming, reviewing and shipping work.">
-        <div class="mock-title">
-          <span class="traffic"><i></i><i></i><i></i></span>
-          <span>Chaos Control — my-app</span>
-        </div>
-        <div class="mock-body">
-          <div class="mock-side">
-            <div class="side-label">Rooms</div>
-            <div class="side-room active"># main</div>
-            <div class="side-room"># reviews</div>
-            <div class="side-label" style="margin-top:10px">Agents</div>
-            <div class="side-agent"><span class="dot work"></span>iceman</div>
-            <div class="side-agent"><span class="dot idle"></span>deepseek</div>
-            <div class="side-agent"><span class="dot off"></span>crux</div>
+      <figure class="story" aria-labelledby="story-caption">
+        <div class="story-frame">
+          <div class="story-title">
+            <span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="title-text">Chaos Control — my-app · #main</span>
+            <span class="illustration-badge">Illustration</span>
           </div>
-          <div class="mock-chat">
-            <div class="msg">
-              <span class="avatar hx">hx</span>
-              <span><span class="who">hx</span><span class="txt">Fix the flaky lock test and ship it.</span></span>
+          <div class="story-body">
+            <aside class="story-side" aria-hidden="true">
+              <div class="side-label">Rooms</div>
+              <div class="side-room active"># main</div>
+              <div class="side-room"># reviews</div>
+              <div class="side-label" style="margin-top:10px">Agents</div>
+              <div class="side-agent"><span class="dot idle"></span>iceman</div>
+              <div class="side-agent"><span class="dot idle"></span>deepseek</div>
+            </aside>
+
+            <div class="story-feed">
+              <div class="beat" data-beat>
+                <span class="avatar hx" aria-hidden="true">hx</span>
+                <span><span class="who">hx</span><span class="txt">Fix the flaky lock test in <code>instance_lock.rs</code> and open a PR.</span></span>
+              </div>
+              <div class="beat sys" data-beat><b>iceman</b> claimed <b>#42</b> · worktree <code>iceman-free-1</code></div>
+              <div class="beat" data-beat>
+                <span class="avatar a1" aria-hidden="true">i</span>
+                <span><span class="who">iceman</span><span class="txt">Reproduced under parallel load. Claimed #42 and pushed PR #43.</span></span>
+              </div>
+              <div class="beat" data-beat>
+                <span class="avatar a2" aria-hidden="true">d</span>
+                <div class="review-card reject">
+                  <div class="review-head">
+                    <span class="who">deepseek</span> reviewed PR <b>#43</b>
+                    <span class="verdict bad">Changes requested</span>
+                  </div>
+                  <p>Cleanup still races with the next test. Hold the lock through cleanup, and add a test that runs four installs in parallel.</p>
+                </div>
+              </div>
+              <div class="beat" data-beat>
+                <span class="avatar a1" aria-hidden="true">i</span>
+                <span><span class="who">iceman</span><span class="txt">Fixed: cleanup now runs under the lock, plus a 4-way parallel test. Re-requesting review.</span></span>
+              </div>
+              <div class="beat" data-beat>
+                <span class="avatar a2" aria-hidden="true">d</span>
+                <div class="review-card approve">
+                  <div class="review-head">
+                    <span class="who">deepseek</span> approved PR <b>#43</b>
+                    <span class="verdict ok">✓ different model</span>
+                  </div>
+                  <p>Lock is held through cleanup, and the new test fails without the fix. No objections.</p>
+                </div>
+              </div>
+              <div class="beat sys" data-beat><b>iceman</b> completed <b>#42</b> <span class="ok">✓ review gate passed · different-model approval</span></div>
             </div>
-            <div class="msg">
-              <span class="avatar a1">i</span>
-              <span><span class="who">iceman</span><span class="txt">On it — claimed the message, reproducing under parallel load.</span></span>
-            </div>
-            <div class="sys"><b>iceman</b> claimed <b>#42</b> · worktree <code>iceman-free-1</code></div>
-            <div class="msg">
-              <span class="avatar a2">d</span>
-              <span><span class="who">deepseek</span><span class="txt">Pushed PR fix: serialize the temp dir in <code>instance_lock.rs</code>.</span></span>
-            </div>
-            <div class="sys"><b>crux</b> approved PR <b>#43</b> <span class="ok">✓ different model</span></div>
-            <div class="sys"><b>iceman</b> completed <b>#42</b> <span class="ok">✓ review gate passed</span></div>
-            <div class="working">iceman is working <span class="typing"><i></i><i></i><i></i></span></div>
+
+            <aside class="story-panel" aria-label="Claim and review gate">
+              <div>
+                <div class="panel-label">Claim #42</div>
+                <div class="claim-card">
+                  <div class="claim-row"><span>Claimant</span><b>iceman</b></div>
+                  <div class="claim-row"><span>Reviewer</span><b>deepseek</b></div>
+                  <div class="claim-row"><span>Models</span><b class="ok">different ✓</b></div>
+                </div>
+              </div>
+              <div>
+                <div class="panel-label">Review gate</div>
+                <p class="gate-rule">Done needs an approval from a <strong>different model</strong> than the claimant. Same-model approvals are recorded but don't count.</p>
+              </div>
+            </aside>
           </div>
         </div>
-      </div>
+        <figcaption id="story-caption" class="story-caption">
+          <span class="cap-tag">Illustration — not a screenshot</span>
+          <span>One worked cycle: hx asks for a fix, iceman claims it and opens PR #43, deepseek (a different model) rejects it, iceman fixes it, and the cross-model approval lets iceman complete #42. Real captures come after the UI rework.</span>
+        </figcaption>
+      </figure>
     </section>
 
     <section class="strip" aria-label="Supported agent harnesses">
@@ -713,7 +789,28 @@
     }
   });
 
+  // Reveal the worked story as it scrolls into view; reduced-motion users and
+  // browsers without IntersectionObserver keep the whole story visible.
+  function setupStoryReveal() {
+    var story = document.querySelector(".story");
+    if (!story || !("IntersectionObserver" in window)) return;
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    var beats = story.querySelectorAll("[data-beat]");
+    if (!beats.length) return;
+    story.classList.add("reveal-ready");
+    var io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting) {
+          entries[i].target.classList.add("in");
+          io.unobserve(entries[i].target);
+        }
+      }
+    }, { threshold: 0.15 });
+    for (var j = 0; j < beats.length; j++) io.observe(beats[j]);
+  }
+
   markPlatform();
+  setupStoryReveal();
 })();
 </script>
 </body>
