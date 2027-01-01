@@ -2651,11 +2651,30 @@ impl Engine {
                             claimant_model_known: author_model.is_some(),
                             created_at: now,
                         };
-                        self.review_requests
-                            .insert((m.channel, message), request.clone());
-                        self.effects
-                            .push(Effect::Event(Box::new(CoreEvent::ReviewRequested(request))));
-                        self.note_claim_event(now, m.channel, body);
+                        // A repeat blocked attempt for the same claim with
+                        // the same eligible set is the same request: do not
+                        // post or wake again (STRM-1019).
+                        let duplicate = self
+                            .review_requests
+                            .get(&(m.channel, message))
+                            .is_some_and(|existing| {
+                                existing.member == request.member
+                                    && existing.claim_id == request.claim_id
+                                    && existing.eligible == request.eligible
+                                    && existing.claimant_model_known == request.claimant_model_known
+                            });
+                        if !duplicate {
+                            self.review_requests
+                                .insert((m.channel, message), request.clone());
+                            self.effects
+                                .push(Effect::Event(Box::new(CoreEvent::ReviewRequested(
+                                    request.clone(),
+                                ))));
+                            if let Some(note) = self.note_claim_event_message(now, m.channel, body)
+                            {
+                                self.wake_reviewers(now, m.channel, &note, &request.eligible)?;
+                            }
+                        }
                         return Ok(ClaimOutcome {
                             changed: false,
                             accepted: true,
@@ -2830,14 +2849,117 @@ impl Engine {
     /// Records a claim/review state change as a system timeline event.
     /// A failed note must not undo the action that already committed.
     fn note_claim_event(&mut self, now: Millis, channel: ChannelId, body: String) {
-        if let Err(error) = self.system_note(now, channel, &body) {
-            log_event(
-                LogLevel::Warn,
-                MemberId(0),
-                channel,
-                format!("could not record timeline event: {error}"),
-            );
+        let _ = self.note_claim_event_message(now, channel, body);
+    }
+
+    /// Posts a claim/review timeline note and returns the message so a
+    /// blocked completion's review request can use it as its wake trigger
+    /// (STRM-1019). A failed note is logged, never undoes the action.
+    fn note_claim_event_message(
+        &mut self,
+        now: Millis,
+        channel: ChannelId,
+        body: String,
+    ) -> Option<Message> {
+        match self.system_note(now, channel, &body) {
+            Ok(m) => Some(m),
+            Err(error) => {
+                log_event(
+                    LogLevel::Warn,
+                    MemberId(0),
+                    channel,
+                    format!("could not record timeline event: {error}"),
+                );
+                None
+            }
         }
+    }
+
+    /// STRM-1019: a blocked completion's review request reaches eligible
+    /// different-model reviewers even when they are idle or asleep. Each
+    /// reviewer gets one ping-like trigger on the request note (no reply
+    /// obligation) and the same lifecycle wake an explicit ping performs.
+    fn wake_reviewers(
+        &mut self,
+        now: Millis,
+        channel: ChannelId,
+        note: &Message,
+        eligible: &[MemberId],
+    ) -> Result<(), PostError> {
+        let reason = WakeReason::ReviewRequest;
+        let mut woken = Vec::new();
+        for &reviewer in eligible {
+            let (decision, skip_reason) = self
+                .delivery_assessment(reviewer, channel, reason)
+                .map_err(|e| PostError::Store(e.to_string()))?;
+            let mut wake_membership = false;
+            let mut wake_agent = false;
+            let mut retry_unresponsive = false;
+            match decision {
+                DeliveryDecision::Deliver => {}
+                DeliveryDecision::Skip => {
+                    chaos_log::log_with(
+                        LogLevel::Info,
+                        LOG,
+                        format_args!("review request skipped reason={skip_reason}"),
+                        log_ctx(reviewer, channel),
+                    );
+                    continue;
+                }
+                DeliveryDecision::WakeMembership => wake_membership = true,
+                DeliveryDecision::WakeAgent => {
+                    wake_agent = true;
+                    wake_membership = true;
+                }
+                DeliveryDecision::RetryUnresponsive => {
+                    retry_unresponsive = true;
+                    wake_membership = true;
+                }
+            }
+            let inserted = self
+                .store
+                .ensure_pending_batch_trigger(
+                    reviewer, channel, note.id, reason, note.hop, false, now,
+                )
+                .map_err(|e| PostError::Store(e.to_string()))?;
+            if !inserted {
+                continue;
+            }
+            if wake_agent {
+                // A review request is an explicit ask, like a ping: it wakes
+                // a globally sleeping reviewer (and clears a user-forced
+                // sleep, as a ping does).
+                self.set_agent_lifecycle(reviewer, LifecycleState::Active, false)
+                    .map_err(|e| PostError::Store(e.to_string()))?;
+            }
+            if retry_unresponsive {
+                // Leave error mode to retry once; a failed attempt re-enters
+                // it (the same rule as an explicit ping).
+                if self
+                    .store
+                    .agent_lifecycle(reviewer)
+                    .map_err(|e| PostError::Store(e.to_string()))?
+                    != LifecycleState::Active
+                {
+                    self.set_agent_lifecycle(reviewer, LifecycleState::Active, false)
+                        .map_err(|e| PostError::Store(e.to_string()))?;
+                }
+                let rt = self.rt.entry((reviewer, channel)).or_default();
+                rt.failures = self.policy.max_failures.saturating_sub(1);
+                rt.red = None;
+                rt.retry_at = None;
+                self.publish_status(reviewer, channel);
+            }
+            if wake_membership {
+                self.wake_channel_memberships(reviewer, channel)
+                    .map_err(|e| PostError::Store(e.to_string()))?;
+            }
+            woken.push(reviewer);
+        }
+        for reviewer in woken {
+            self.pump(now, reviewer, channel);
+        }
+        Ok(())
     }
 
     /// When a claim last saw activity from its holder (STRM-1080): the later

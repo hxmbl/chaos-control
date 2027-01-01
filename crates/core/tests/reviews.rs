@@ -13,6 +13,7 @@ use chaos_core::{
     engine::{CoreEvent, PostError},
     fake::{self, FakeAgent},
     host::MemberSpec,
+    lifecycle::LifecycleState,
     mcp::Scope,
     roster::ModelMember,
     types::*,
@@ -50,6 +51,36 @@ async fn add_model(h: &Harness, harness: &str, model: &str, name: &str) -> Model
         .unwrap();
     activate_agent(&h.core, added.member.id).await;
     added
+}
+
+/// Adds a model member without activating it (new members start Sleeping,
+/// STRM-670) and returns its fake agent so tests can observe prompts.
+async fn add_sleeping_model(
+    h: &Harness,
+    harness: &str,
+    model: &str,
+    name: &str,
+) -> (ModelMember, FakeAgent) {
+    let fake = FakeAgent::new(script(json!({"turns": [], "models": [[model, name]]})));
+    let f = fake.clone();
+    let added = h
+        .core
+        .add_model_member(
+            MemberSpec {
+                harness: harness.into(),
+                model: Some(model.into()),
+                model_name: name.into(),
+                adapter: Arc::new(AcpAdapter::new(Arc::new(FnTransport(
+                    "fake".into(),
+                    move || fake::in_process(f.clone()),
+                )))),
+                cwd: Some(std::env::temp_dir()),
+            },
+            h.main,
+        )
+        .await
+        .unwrap();
+    (added, fake)
 }
 
 fn scope(h: &Harness, agent: MemberId) -> Scope {
@@ -1017,4 +1048,138 @@ async fn blocked_completion_with_unidentified_claimant_model_says_so() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].eligible.is_empty());
     assert!(!requests[0].claimant_model_known);
+}
+
+/// STRM-1019 wake path: a blocked completion wakes an eligible different-model
+/// reviewer even when it is asleep, with a request it can act on and no reply
+/// obligation. A same-model agent is not woken, and repeating the blocked
+/// completion neither re-posts nor re-wakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_completion_wakes_sleeping_eligible_reviewer() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let (diff, diff_fake) = add_sleeping_model(&h, "fx", "model-b", "Beta Model").await;
+    let (same, same_fake) = add_sleeping_model(&h, "codex", "model-a", "Alpha Same").await;
+    let prompts = |fake: &FakeAgent| fake.observed.lock().unwrap().prompts.clone();
+
+    // Models start asleep; a human broadcast does not wake them.
+    let task = h.say("task: wake the reviewer").await;
+    h.quiesce().await;
+    assert_eq!(
+        h.core.agent_lifecycle(author.member.id).await.unwrap(),
+        LifecycleState::Active
+    );
+    assert_eq!(
+        h.core.agent_lifecycle(diff.member.id).await.unwrap(),
+        LifecycleState::Sleeping
+    );
+    assert!(prompts(&diff_fake).is_empty());
+    assert!(prompts(&same_fake).is_empty());
+
+    // Claiming is quiet too.
+    let claimed = h.core.claim(author.member.id, task.id, true).await.unwrap();
+    let claim = claimed.claim.unwrap();
+    assert_eq!(
+        h.core.agent_lifecycle(diff.member.id).await.unwrap(),
+        LifecycleState::Sleeping
+    );
+    assert!(prompts(&diff_fake).is_empty());
+
+    // Blocked completion wakes the eligible reviewer with the request.
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if h.core.agent_lifecycle(diff.member.id).await.unwrap() == LifecycleState::Active
+            && !prompts(&diff_fake).is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "eligible reviewer was not woken: lifecycle={:?} prompts={:?}",
+            h.core.agent_lifecycle(diff.member.id).await.unwrap(),
+            prompts(&diff_fake)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    h.quiesce().await;
+    assert_eq!(
+        h.core.agent_lifecycle(diff.member.id).await.unwrap(),
+        LifecycleState::Active
+    );
+    let seen = prompts(&diff_fake);
+    assert_eq!(seen.len(), 1, "one review request prompt: {seen:?}");
+    assert!(
+        seen[0].contains("asked you for a review"),
+        "prompt says why it woke: {}",
+        seen[0]
+    );
+    assert!(
+        seen[0].contains("STRM-1019"),
+        "prompt carries the request note: {}",
+        seen[0]
+    );
+    assert!(
+        seen[0].contains("No reply is owed"),
+        "a review request is not a reply ping: {}",
+        seen[0]
+    );
+    // Same-model agent stays asleep and untouched.
+    assert_eq!(
+        h.core.agent_lifecycle(same.member.id).await.unwrap(),
+        LifecycleState::Sleeping
+    );
+    assert!(prompts(&same_fake).is_empty());
+
+    // The wake trigger is not a reply obligation.
+    let note = h
+        .history()
+        .await
+        .into_iter()
+        .find(|m| m.origin == Origin::System && m.body.contains("STRM-1019"))
+        .expect("review request note");
+    assert_eq!(h.obligation(diff.member.id, note.id).await, None);
+
+    // A repeat blocked attempt for the same claim is the same request: no
+    // second note and no second wake.
+    let blocked_again = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked_again.completed);
+    h.quiesce().await;
+    let notes = h
+        .history()
+        .await
+        .into_iter()
+        .filter(|m| m.origin == Origin::System && m.body.contains("STRM-1019"))
+        .count();
+    assert_eq!(notes, 1, "duplicate blocked attempt does not re-post");
+    assert_eq!(
+        prompts(&diff_fake).len(),
+        1,
+        "duplicate blocked attempt does not re-wake"
+    );
+
+    // The woken reviewer can approve and the claim completes.
+    let reviewed = h
+        .core
+        .review(diff.member.id, task.id, ReviewOutcome::Approve, None)
+        .await
+        .unwrap();
+    assert!(reviewed.counts_toward_gate);
+    let done = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(done.completed);
+    assert_eq!(done.gate.as_ref().unwrap().approvals, 1);
+    let _ = claim;
 }

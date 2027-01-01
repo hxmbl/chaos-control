@@ -226,7 +226,10 @@ pub fn delivery_decision(
                     DeliveryDecision::Deliver
                 }
             }
-            WakeReason::Mention | WakeReason::ReplyToMe | WakeReason::Everyone => {
+            WakeReason::Mention
+            | WakeReason::ReplyToMe
+            | WakeReason::Everyone
+            | WakeReason::ReviewRequest => {
                 if membership == MembershipState::Sleeping {
                     DeliveryDecision::WakeMembership
                 } else {
