@@ -119,6 +119,11 @@ pub struct ApprovalRule {
     /// Glob pattern matched against every shell segment (e.g. `cargo test *`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_pattern: Option<String>,
+    /// Exact exposed file targets a card-derived file-op grant is scoped to
+    /// (STRM-1095). `None` means the rule carries no path constraint (command
+    /// rules, settings patterns and legacy rows); `Some([])` matches nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_targets: Option<Vec<String>>,
     pub created_at: Millis,
     /// `card` for a grant chosen on the approval card, `settings` for a rule
     /// typed in Settings or added through the API.
@@ -196,6 +201,23 @@ impl ApprovalRule {
                 }
             }
         }
+        // File-op grants are scoped to the exact targets shown on the card
+        // (STRM-1095): a later request touching any other path asks again.
+        // Fail closed when the candidate exposes no targets or no path
+        // classification at all.
+        if let Some(allowed) = &self.path_targets {
+            let Some(classification) = path_classification(request) else {
+                return false;
+            };
+            if classification.targets.is_empty()
+                || !classification
+                    .targets
+                    .iter()
+                    .all(|target| allowed.iter().any(|a| a == target))
+            {
+                return false;
+            }
+        }
         true
     }
 
@@ -205,7 +227,12 @@ impl ApprovalRule {
             RuleScope::Agent => 2,
             RuleScope::Global => 1,
         };
-        let matcher = if self.command_exact.is_some() || self.command_pattern.is_some() {
+        let command_scoped = self.command_exact.is_some() || self.command_pattern.is_some();
+        let path_scoped = self
+            .path_targets
+            .as_ref()
+            .is_some_and(|paths| !paths.is_empty());
+        let matcher = if command_scoped || path_scoped {
             3
         } else if self.tool_name.is_some() {
             2
@@ -240,6 +267,7 @@ pub struct RuleSpec {
     pub tool_name: Option<String>,
     pub command_exact: Option<String>,
     pub command_pattern: Option<String>,
+    pub path_targets: Option<Vec<String>>,
     pub source: String,
     pub source_request_id: Option<String>,
 }
@@ -258,6 +286,7 @@ impl RuleSpec {
             tool_name: self.tool_name,
             command_exact: self.command_exact,
             command_pattern: self.command_pattern,
+            path_targets: self.path_targets,
             created_at: now,
             source: self.source,
             source_request_id: self.source_request_id,
@@ -460,10 +489,16 @@ pub fn grants_apply_to(request: &ApprovalRequest) -> bool {
         // Commands (and fetch/unknown operations) are unclassified by path:
         // only a concrete command can be granted.
         Some(PathApprovalReason::UnclassifiedOperation) => extract_command(request).is_some(),
-        _ => matches!(
-            classification.decision,
-            crate::protected_paths::PathDecision::Allow
-        ),
+        _ => {
+            if classification.decision != crate::protected_paths::PathDecision::Allow {
+                return false;
+            }
+            // A lasting file-op grant needs an exposed target to scope it to
+            // (STRM-1095): without one the rule would match every later
+            // unprotected edit/delete/move. Commands are scoped by their exact
+            // command text instead.
+            extract_command(request).is_some() || !classification.targets.is_empty()
+        }
     }
 }
 
@@ -476,6 +511,26 @@ pub fn rule_spec_from_request(
     if !grants_apply_to(request) {
         return Err("this request always asks: it cannot be remembered".into());
     }
+    let command_exact = extract_command(request);
+    // File operations carry no command: bind the grant to the exact exposed
+    // target paths so "Always allow" remembers this step, not every later
+    // edit/delete/move (STRM-1095). `grants_apply_to` guarantees targets are
+    // present when there is no command; fail closed anyway.
+    let path_targets = match &command_exact {
+        Some(_) => None,
+        None => {
+            let targets = path_classification(request)
+                .map(|c| c.targets)
+                .unwrap_or_default();
+            if targets.is_empty() {
+                return Err(
+                    "cannot remember this grant: the request exposes no command or file target"
+                        .into(),
+                );
+            }
+            Some(targets)
+        }
+    };
     let spec = RuleSpec {
         action,
         scope,
@@ -489,8 +544,9 @@ pub fn rule_spec_from_request(
             .tool_name
             .as_ref()
             .map(|tool| tool.to_string()),
-        command_exact: extract_command(request),
+        command_exact,
         command_pattern: None,
+        path_targets,
         source: "card".into(),
         source_request_id: Some(request.cc_request_id.as_str().to_string()),
     };
@@ -1064,6 +1120,15 @@ pub fn display_rule(rule: &ApprovalRule) -> String {
     if let Some(pattern) = &rule.command_pattern {
         parts.push(format!("pattern `{pattern}`"));
     }
+    if let Some(paths) = &rule.path_targets {
+        let shown: Vec<&str> = paths.iter().map(String::as_str).take(3).collect();
+        let more = paths.len().saturating_sub(shown.len());
+        if more > 0 {
+            parts.push(format!("paths [{}, +{more}]", shown.join(", ")));
+        } else {
+            parts.push(format!("paths [{}]", shown.join(", ")));
+        }
+    }
     parts.join(" ")
 }
 
@@ -1091,7 +1156,9 @@ mod tests {
                 None => crate::protected_paths::PathDecision::Allow,
             },
             reason,
-            targets: vec![],
+            // A normal file-op request exposes its target; command requests
+            // are scoped by their command and ignore this list.
+            targets: vec!["/work/project/src/file.rs".to_string()],
             matched: vec![],
         };
         ApprovalRequest {
@@ -1128,6 +1195,7 @@ mod tests {
             tool_name: None,
             command_exact: None,
             command_pattern: Some(pattern.to_string()),
+            path_targets: None,
             source: "settings".into(),
             source_request_id: None,
         }
@@ -1412,6 +1480,43 @@ mod tests {
             .unwrap_err(),
             "this request always asks: it cannot be remembered"
         );
+    }
+
+    #[test]
+    fn card_file_grant_binds_to_exact_targets() {
+        let file_request = |targets: &[&str]| {
+            let mut req = request("acp_permission", None, None);
+            let classification = PathClassification {
+                decision: crate::protected_paths::PathDecision::Allow,
+                reason: None,
+                targets: targets.iter().map(|s| s.to_string()).collect(),
+                matched: vec![],
+            };
+            req.context = Some(serde_json::json!({ "path_policy": classification }));
+            req
+        };
+
+        let a = file_request(&["/work/src/a.rs"]);
+        assert!(grants_apply_to(&a), "an exposed file target is grantable");
+        let spec = rule_spec_from_request(RuleAction::Allow, RuleScope::Agent, &a).unwrap();
+        assert_eq!(
+            spec.path_targets,
+            Some(vec!["/work/src/a.rs".to_string()]),
+            "file grants remember the exact target"
+        );
+        assert_eq!(spec.command_exact, None);
+        let rule = spec.into_rule(1);
+
+        // The same target is covered; any other path asks again.
+        assert!(rule.matches(&file_request(&["/work/src/a.rs"])));
+        assert!(!rule.matches(&file_request(&["/work/src/b.rs"])));
+        // A later multi-target ask that adds a new path is not covered.
+        assert!(!rule.matches(&file_request(&["/work/src/a.rs", "/work/src/b.rs"])));
+        // A request exposing no target cannot be matched by a path-scoped rule.
+        assert!(!rule.matches(&file_request(&[])));
+        // And a file request with no exposed target is not grantable at all, so
+        // no broad kind-only rule can be remembered for it.
+        assert!(!grants_apply_to(&file_request(&[])));
     }
 
     #[test]

@@ -1128,7 +1128,8 @@ impl Store {
     pub fn approval_rules(&self) -> rusqlite::Result<Vec<ApprovalRule>> {
         let mut stmt = self.core.prepare(
             "SELECT id, action, scope, provider, session_id, agent, channel, action_kind,
-                    tool_name, command_exact, command_pattern, created_at, source, source_request_id
+                    tool_name, command_exact, command_pattern, created_at, source, source_request_id,
+                    path_targets
              FROM approval_rules ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1150,6 +1151,9 @@ impl Store {
                 created_at: row.get::<_, i64>(11)?.max(0) as Millis,
                 source: row.get(12)?,
                 source_request_id: row.get(13)?,
+                path_targets: row
+                    .get::<_, Option<String>>(14)?
+                    .map(|raw| serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()),
             })
         })?;
         rows.collect()
@@ -1160,8 +1164,8 @@ impl Store {
             conn.execute(
                 "INSERT INTO approval_rules
                  (id, action, scope, provider, session_id, agent, channel, action_kind, tool_name,
-                  command_exact, command_pattern, created_at, source, source_request_id)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                  command_exact, command_pattern, created_at, source, source_request_id, path_targets)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 params![
                     rule.id,
                     rule.action.as_str(),
@@ -1177,6 +1181,9 @@ impl Store {
                     rule.created_at as i64,
                     rule.source,
                     rule.source_request_id,
+                    rule.path_targets
+                        .as_ref()
+                        .map(|paths| serde_json::to_string(paths).unwrap_or_else(|_| "[]".into())),
                 ],
             )?;
             Ok(())
@@ -3763,6 +3770,17 @@ CREATE TABLE execution_mode_changes (
     // model as the one that answered.
     r#"
 ALTER TABLE model_members ADD COLUMN resolved_default INTEGER NOT NULL DEFAULT 0;
+"#,
+    // STRM-1095: card-derived file-op grants are scoped to their exact exposed
+    // target paths. The old kind-only card rules (action_kind alone, no command
+    // and no path) matched every later grantable edit/delete/move for the agent,
+    // so remove those over-broad legacy grants; command grants keep exact text.
+    r#"
+ALTER TABLE approval_rules ADD COLUMN path_targets TEXT;
+DELETE FROM approval_rules
+ WHERE source = 'card'
+   AND command_exact IS NULL
+   AND command_pattern IS NULL;
 "#,
 ];
 
@@ -7677,6 +7695,7 @@ mod tests {
             tool_name: None,
             command_exact: Some("cargo test".into()),
             command_pattern: None,
+            path_targets: None,
             created_at: 42,
             source: "card".into(),
             source_request_id: Some("req-1".into()),
