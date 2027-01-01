@@ -2511,6 +2511,62 @@ impl Engine {
                         .is_some_and(|mm| mm.kind == MemberKind::Human);
                     let mine = open.agent == member;
                     if !gate.passes() && mine && !is_human {
+                        // STRM-1019: a blocked completion used to stop the
+                        // room silently — the author stops and the human
+                        // only finds out by asking. Post a review request
+                        // the room can see: who is asking, why the gate is
+                        // blocked, and which channel agents are eligible
+                        // (a known different model) — or that none is here.
+                        let author_model = match open.model.clone() {
+                            Some(model) => Some(model),
+                            None => self.model_key(open.agent)?,
+                        };
+                        let eligible =
+                            self.eligible_reviewers(m.channel, open.agent, &author_model)?;
+                        let label = self.display_name(open.agent);
+                        let why = if !gate.objected.is_empty() {
+                            format!(
+                                "objected by {}",
+                                gate.objected
+                                    .iter()
+                                    .map(|id| self.display_name(*id))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        } else if !gate.changes_requested.is_empty() {
+                            format!(
+                                "changes requested by {}",
+                                gate.changes_requested
+                                    .iter()
+                                    .map(|id| self.display_name(*id))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        } else {
+                            "no counting different-model approval yet".into()
+                        };
+                        let body = match &author_model {
+                            None => format!(
+                                "{}'s completion on #{} is blocked at the review gate: their model is not identified, so no review can count yet (STRM-1019).",
+                                label, m.seq
+                            ),
+                            Some(_) if eligible.is_empty() => format!(
+                                "{}'s completion on #{} is blocked at the review gate ({why}); no eligible different-model reviewer is in this room — a human can review or complete past the gate (STRM-1019).",
+                                label, m.seq
+                            ),
+                            Some(_) => {
+                                let names = eligible
+                                    .iter()
+                                    .map(|id| self.display_name(*id))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!(
+                                    "{} asked the room for a different-model review on #{} — the gate is blocked ({why}). Eligible reviewers: {names} (STRM-1019).",
+                                    label, m.seq
+                                )
+                            }
+                        };
+                        self.note_claim_event(now, m.channel, body);
                         return Ok(ClaimOutcome {
                             changed: false,
                             accepted: true,
@@ -3262,6 +3318,40 @@ impl Engine {
         gate.changes_requested.sort();
         gate.uncounted.sort_by_key(|u| u.reviewer);
         Ok(gate)
+    }
+
+    /// Eligible reviewers for a claim's cross-model gate (STRM-1019): the
+    /// channel's agents other than the claimant whose resolved model key is
+    /// known and different from the claimant's. An unidentified claimant
+    /// model yields an empty list — no review can count against it yet
+    /// (STRM-1081) — and the caller says so instead of naming anyone.
+    /// Model-less members (harness defaults) are never eligible, matching
+    /// what the gate itself counts.
+    fn eligible_reviewers(
+        &self,
+        channel: ChannelId,
+        claimant: MemberId,
+        claimant_model: &Option<Arc<str>>,
+    ) -> Result<Vec<MemberId>, PostError> {
+        let Some(author) = claimant_model else {
+            return Ok(Vec::new());
+        };
+        let mut eligible = Vec::new();
+        for member in self
+            .store
+            .members_of(channel)
+            .map_err(|e| PostError::Store(e.to_string()))?
+        {
+            if member.kind != MemberKind::Agent || member.id == claimant {
+                continue;
+            }
+            if let Some(model) = self.model_key(member.id)?
+                && &model != author
+            {
+                eligible.push(member.id);
+            }
+        }
+        Ok(eligible)
     }
 
     /// Which reactions answer a ping for `agent` in `channel`: the agent's own
