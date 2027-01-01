@@ -51,6 +51,20 @@ fn format_age(last_secs: Option<u64>) -> String {
     }
 }
 
+/// Latest timestamp for a room's age: the loaded log's last message when
+/// there is one, else the catalog's `last_moved` (STRM-1107). Reading only the
+/// tail keeps the row O(1) while staying live as messages arrive, instead of
+/// freezing at the catalog build (Hx #2189).
+fn last_moved_from_log(log: Option<&model::ChannelLog>, fallback: Option<u64>) -> Option<u64> {
+    log.and_then(|log| {
+        log.len()
+            .checked_sub(1)
+            .and_then(|ix| log.get(ix))
+            .map(|message| message.sent_at)
+    })
+    .or(fallback)
+}
+
 /// Stable row id for a chat: channel numbers repeat in every project, so the
 /// project id has to be part of the key or two `#main`s would share one
 /// element id.
@@ -625,8 +639,12 @@ impl Render for Sidebar {
         rows.push(active_header.into_any_element());
 
         for (project, chat, is_selected) in rooms_to_show(&active_rooms, self.active_open) {
-            // The store already computed last_moved while building the
-            // catalog (STRM-1107); don't walk the log again per row.
+            // Read just the log tail, not the whole log (STRM-1107): ages stay
+            // live as messages arrive and cost O(1) per row.
+            let last_moved = {
+                let store = self.store.read(cx);
+                last_moved_from_log(store.log(chat.channel), chat.last_moved)
+            };
             let agents = &chat.agents[..];
             rows.push(
                 self.render_chat(
@@ -635,7 +653,7 @@ impl Render for Sidebar {
                     *is_selected,
                     working.contains(&chat.channel),
                     can_open,
-                    chat.last_moved,
+                    last_moved,
                     agents,
                     None,
                     cx,
@@ -798,6 +816,37 @@ mod tests {
         assert_eq!(format_age(Some(now - 1800)), "30m");
         assert_eq!(format_age(Some(now - 7200)), "2h");
         assert_eq!(format_age(Some(now - 86400 * 9)), "9d");
+    }
+
+    #[test]
+    fn room_age_reads_the_live_log_tail_and_falls_back_to_the_catalog() {
+        use model::{Author, ChannelLog, Id, Message};
+
+        let message = |sent_at: u64| Message {
+            id: Id(1),
+            author: Author::Human,
+            sent_at,
+            body: "hi".into(),
+            reply_to: None,
+            stance: None,
+        };
+
+        // No loaded log: the catalog's last_moved is the fallback.
+        assert_eq!(last_moved_from_log(None, Some(100)), Some(100));
+        assert_eq!(last_moved_from_log(None, None), None);
+
+        // An empty loaded log also falls back.
+        let empty = ChannelLog::default();
+        assert_eq!(last_moved_from_log(Some(&empty), Some(100)), Some(100));
+
+        // A loaded log's tail wins over the catalog value, keeping the age
+        // live even when the catalog was built earlier and is stale.
+        let mut log = ChannelLog::default();
+        log.extend([message(100), message(500)]);
+        assert_eq!(last_moved_from_log(Some(&log), Some(100)), Some(500));
+        // Once a longer log arrives, the newest tail timestamp wins.
+        log.extend([message(900)]);
+        assert_eq!(last_moved_from_log(Some(&log), Some(500)), Some(900));
     }
 
     fn room(id: u32, name: &str) -> ChatEntry {
