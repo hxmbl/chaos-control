@@ -106,12 +106,7 @@
   .nav-links { display: flex; gap: 20px; font-size: 13.5px; align-items: center; }
   .nav-links a { color: var(--text-soft); }
   .nav-links a:hover { color: var(--text); text-decoration: none; }
-  .nav-links a.nav-cta {
-    color: var(--text); border: 1px solid var(--border-strong);
-    border-radius: 8px; padding: 5px 12px; white-space: nowrap;
-  }
-  .nav-links a.nav-cta:hover { background: var(--card-hover); }
-  .nav-cta .cta-short { display: none; }
+
 
   main { padding: 58px 0 24px; }
 
@@ -339,13 +334,24 @@
     display: inline-flex; align-items: center; justify-content: center; gap: 8px;
     border-radius: 10px; padding: 10px 16px; font-size: 14px; font-weight: 600;
     border: 1px solid transparent; cursor: pointer; text-decoration: none !important;
-    transition: background .15s ease, border-color .15s ease, transform .15s ease;
+    transition: background .15s ease, border-color .15s ease, transform .15s ease, box-shadow .15s ease;
   }
   .btn:hover { text-decoration: none !important; }
-  .btn-primary { background: var(--accent); color: var(--accent-text); }
-  .btn-primary:hover { background: #fff; }
+  .btn-primary {
+    background: var(--accent); color: var(--accent-text); border-radius: 999px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.7), 0 0 0 1px rgba(245,245,247,.06), 0 8px 28px rgba(245,245,247,.16);
+  }
+  .btn-primary:hover {
+    background: #fff;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.75), 0 0 0 1px rgba(245,245,247,.12), 0 10px 32px rgba(245,245,247,.24);
+  }
   .btn-secondary { background: transparent; color: var(--text); border-color: var(--border-strong); }
   .btn-secondary:hover { background: var(--card-hover); }
+  .btn.btn-quiet {
+    background: transparent; color: var(--text-soft); border-color: transparent;
+    font-family: var(--mono); font-size: 13px; font-weight: 500; padding: 12px 10px;
+  }
+  .btn.btn-quiet:hover { color: var(--text); background: transparent; }
   .btn[aria-disabled="true"] { opacity: .45; pointer-events: none; }
   .card .sub { font-size: 12px; color: var(--text-dim); word-break: break-word; }
   .card .sub a { color: var(--text-soft); }
@@ -451,10 +457,6 @@
     .brand { gap: 8px; }
     .brand span { font-size: 14px; }
     .nav-links { gap: 10px; font-size: 12.5px; }
-    .nav-links .nav-issues { display: none; }
-    .nav-links a.nav-cta { padding: 4px 9px; }
-    .nav-cta .cta-long { display: none; }
-    .nav-cta .cta-short { display: inline; }
     .install { padding: 16px; }
     pre.cmd { padding: 12px; font-size: 12px; }
     .harness-row {
@@ -488,8 +490,7 @@
     <nav class="nav-links">
       <a href="#download" data-release-only hidden>Download</a>
       <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">Guide</a>
-      <a class="nav-issues" href="https://github.com/hxmbl/chaos-control/issues">Issues</a>
-      <a class="nav-cta" href="https://github.com/hxmbl/chaos-control"><span class="cta-long">Star on GitHub</span><span class="cta-short">Star</span> ↗</a>
+      <a href="https://github.com/hxmbl/chaos-control/issues">Issues</a>
     </nav>
   </div>
 </header>
@@ -506,7 +507,8 @@
         </p>
         <div class="hero-actions">
           <a class="btn btn-primary" data-asset="dmg" hidden aria-disabled="true" tabindex="-1">Download for macOS</a>
-          <a class="btn btn-primary" data-build-cta href="https://github.com/hxmbl/chaos-control#build-from-source">Build from source</a>
+          <a class="btn btn-primary" data-watch-cta href="https://github.com/hxmbl/chaos-control/releases">Watch for releases ↗</a>
+          <a class="btn btn-quiet" data-build-cta href="https://github.com/hxmbl/chaos-control#build-from-source">Build from source</a>
         </div>
         <div class="release-meta" id="release-meta">
           <span class="skeleton">Checking the latest release…</span>
@@ -830,11 +832,8 @@
   function setReleaseVisible(visible) {
     var nodes = document.querySelectorAll("[data-release-only]");
     for (var i = 0; i < nodes.length; i++) nodes[i].hidden = !visible;
-    var build = document.querySelector("[data-build-cta]");
-    if (build) {
-      build.classList.toggle("btn-primary", !visible);
-      build.classList.toggle("btn-secondary", visible);
-    }
+    var watch = document.querySelector("[data-watch-cta]");
+    if (watch) watch.hidden = visible;
   }
 
   function setAsset(kind, url, name) {
@@ -864,9 +863,8 @@
     setReleaseVisible(false);
     disableAssets();
     meta.innerHTML =
-      '<span class="pill prerelease">Early pre-release</span>' +
-      '<span>No build is published yet — ' +
-      '<a href="https://github.com/' + REPO + '#build-from-source">build from source</a> today.</span>';
+      '<span class="pill">No build published yet</span>' +
+      '<span>First release pending.</span>';
   }
 
   function render(release) {
@@ -892,6 +890,8 @@
     if (dmg) setAsset("dmg", dmg.browser_download_url, dmg.name);
     if (macCli) setAsset("macos-cli", macCli.browser_download_url, macCli.name);
     if (linux) setAsset("linux", linux.browser_download_url, linux.name);
+    var watch = document.querySelector("[data-watch-cta]");
+    if (watch) watch.hidden = !!dmg;
 
     meta.innerHTML = "";
     var status = document.createElement("span");
