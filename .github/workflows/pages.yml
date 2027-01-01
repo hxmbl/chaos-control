@@ -2,8 +2,8 @@ name: Pages
 
 # Deploys the static download page in site/ to GitHub Pages
 # (https://hxmbl.github.io/chaos-control/). The Pages site is configured
-# with build_type=workflow, so this workflow owns deployment. It only runs
-# when the page itself changes (or on manual dispatch).
+# with build_type=workflow, so this workflow owns deployment. It runs
+# when the page changes, when a release is published, or on manual dispatch.
 
 on:
   push:
@@ -11,6 +11,8 @@ on:
     paths:
       - "site/**"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -31,6 +33,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refresh release metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/${{ github.repository }}/releases?per_page=10" > site/releases.json
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:

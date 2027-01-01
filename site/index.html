@@ -25,6 +25,18 @@
 <meta name="twitter:description" content="A local-first group chat where your coding agents claim work and review each other across models. Bring your own agent subscriptions; macOS and Linux." />
 <meta name="twitter:image" content="https://hxmbl.github.io/chaos-control/og-image.png" />
 <meta name="twitter:image:alt" content="Chaos Control — No agent marks its own homework." />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Chaos Control",
+  "description": "A local-first group chat where your coding agents claim work and review each other across models.",
+  "license": "https://opensource.org/licenses/MIT",
+  "operatingSystem": "macOS, Linux",
+  "codeRepository": "https://github.com/hxmbl/chaos-control",
+  "url": "https://hxmbl.github.io/chaos-control/"
+}
+</script>
 <style>
   @font-face {
     font-family: "Plus Jakarta Sans";
@@ -56,15 +68,14 @@
     --text: #f4f4f6;
     --text-soft: #bcbcc6;
     --text-dim: #888893;
-    --accent: #f5f5f7;
+    --accent: #7fb2ff;
     --accent-text: #141416;
-    --link: #9ecbff;
+    --pill: #f5f5f7;
     --ok: #6fe39c;
     --warn: #ecc66e;
     --pink: #f38fb4;
-    --blue: #7fb2ff;
-    --violet: #b49cff;
     --radius: 14px;
+    --header-h: 72px;
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
     --sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
   }
@@ -80,7 +91,8 @@
     -webkit-font-smoothing: antialiased;
     overflow-x: hidden;
   }
-  a { color: var(--link); text-decoration: none; }
+  a { color: var(--accent); text-decoration: none; }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   a:hover { text-decoration: underline; }
   .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; position: relative; z-index: 1; }
 
@@ -101,9 +113,8 @@
     position: absolute; border-radius: 50%; filter: blur(90px); opacity: .17;
     animation: drift 18s ease-in-out infinite alternate;
   }
-  .blob.a { width: 520px; height: 520px; top: -220px; left: 8%; background: #6d7cff; }
-  .blob.b { width: 440px; height: 440px; top: -140px; right: 4%; background: #ff7bb0; animation-delay: -7s; }
-  .blob.c { width: 380px; height: 380px; top: 480px; left: 38%; background: #46d6a0; opacity: .09; animation-delay: -12s; }
+  .blob.a { width: 520px; height: 520px; top: -220px; left: 8%; background: var(--accent); }
+  .blob.b { width: 440px; height: 440px; top: -140px; right: 4%; background: var(--accent); opacity: .08; animation-delay: -7s; }
   @keyframes drift {
     from { transform: translate3d(0, 0, 0) scale(1); }
     to { transform: translate3d(40px, 30px, 0) scale(1.12); }
@@ -118,26 +129,30 @@
   }
   .nav-inner {
     display: flex; align-items: center; justify-content: space-between;
-    padding-top: 14px; padding-bottom: 14px;
+    min-height: calc(var(--header-h) - 1px); padding-top: 0; padding-bottom: 0;
+    position: relative;
   }
-  .brand { display: flex; align-items: center; gap: 11px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+  .brand { display: flex; align-items: center; gap: 11px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); flex: none; white-space: nowrap; }
   .brand:hover { text-decoration: none; }
   .brand img { width: 28px; height: 28px; border-radius: 7px; display: block; }
   .brand span { font-size: 15px; }
+  .nav-menu { display: flex; align-items: center; gap: 18px; flex-wrap: nowrap; }
   .nav-links { display: flex; gap: 20px; font-size: 13.5px; align-items: center; }
-  .nav-links a { color: var(--text-soft); }
+  .nav-links a { color: var(--text-soft); white-space: nowrap; }
   .nav-links a:hover { color: var(--text); text-decoration: none; }
-  .nav-links a.nav-cta {
-    color: var(--accent-text); background: var(--accent); font-weight: 600;
-    border-radius: 999px; padding: 5px 12px; white-space: nowrap;
+  .nav-cta {
+    color: var(--accent-text); background: var(--pill); font-weight: 600; font-size: 13.5px;
+    border-radius: 999px; padding: 0 14px; min-height: 40px; display: inline-flex; align-items: center;
+    white-space: nowrap; text-decoration: none; flex: none;
     box-shadow: inset 0 1px 0 rgba(255,255,255,.7);
   }
-  .nav-links a.nav-cta:hover { color: var(--accent-text); background: #fff; text-decoration: none; }
+  .nav-cta:hover { color: var(--accent-text); background: #fff; text-decoration: none; }
   .nav-cta .cta-short { display: none; }
+  .nav-toggle { display: none; }
 
 
   main { padding: 58px 0 24px; }
-  section[id], .section-head[id] { scroll-margin-top: 76px; }
+  section[id], .section-head[id] { scroll-margin-top: var(--header-h); }
 
   /* hero */
   .hero {
@@ -156,7 +171,7 @@
     letter-spacing: -0.04em; margin: 20px 0 18px;
   }
   h1 .grad {
-    background: linear-gradient(100deg, #ffffff 15%, #a9c7ff 48%, #f3a5c4 85%);
+    background: linear-gradient(100deg, #ffffff 15%, #a9c7ff 60%);
     -webkit-background-clip: text; background-clip: text; color: transparent;
   }
   .tagline { font-size: clamp(16px, 1.9vw, 19px); color: var(--text-soft); margin: 0 auto; max-width: 580px; }
@@ -192,16 +207,13 @@
   .replay-btn {
     margin-left: auto; font-family: var(--sans); font-size: 10.5px; font-weight: 700;
     text-transform: uppercase; letter-spacing: .07em; color: var(--accent-text);
-    background: var(--accent); border: 0; border-radius: 999px; padding: 3px 11px;
+    background: var(--pill); border: 0; border-radius: 999px; padding: 3px 11px;
     cursor: pointer; box-shadow: inset 0 1px 0 rgba(255,255,255,.7);
   }
   .replay-btn:hover { background: #fff; }
-  .replay-btn:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
   .traffic { display: flex; gap: 6px; }
   .traffic i { width: 10px; height: 10px; border-radius: 50%; display: block; }
-  .traffic i:nth-child(1) { background: #ff5f57; }
-  .traffic i:nth-child(2) { background: #febc2e; }
-  .traffic i:nth-child(3) { background: #28c840; }
+  .traffic i { background: var(--border-strong); }
   .story-body {
     display: grid; grid-template-columns: 148px minmax(0, 1fr) 222px; min-height: 360px;
   }
@@ -231,8 +243,8 @@
     background: var(--text-soft); margin-top: 1px;
   }
   .avatar.hx { background: #f5f5f7; }
-  .avatar.a1 { background: #9ecbff; }
-  .avatar.a2 { background: #f3a5c4; }
+  .avatar.a1 { background: var(--accent); }
+  .avatar.a2 { background: #a9c7ff; }
   .beat .who { font-weight: 600; color: var(--text); margin-right: 5px; }
   .beat .txt { color: var(--text-soft); }
   .beat .txt code {
@@ -295,7 +307,7 @@
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px;
   }
   .harness-row {
-    display: grid; grid-template-columns: 136px minmax(0, 1fr) auto; align-items: center; gap: 4px 12px;
+    display: grid; grid-template-columns: 140px minmax(0, 1fr); align-items: center; gap: 4px 12px;
     border: 1px solid var(--border); border-radius: 11px;
     background: rgba(255,255,255,.018); padding: 10px 14px; font-size: 13.5px;
   }
@@ -331,13 +343,9 @@
     color: #d7e3ff; white-space: nowrap;
   }
   .h-signin .then { color: var(--text-dim); font-size: 12px; }
-  .h-mark {
-    font-size: 11px; text-transform: uppercase; letter-spacing: .07em; font-weight: 700;
-    border-radius: 999px; padding: 2px 8px; border: 1px solid; white-space: nowrap;
-    justify-self: end;
-  }
-  .h-mark.tested { color: var(--ok); border-color: #2f6b45; background: rgba(111,227,156,.08); }
-  .h-mark.untested { color: #a1a1ad; border-color: var(--border-strong); background: rgba(255,255,255,.02); }
+  .state-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; }
+  .state-dot.tested { background: var(--ok); }
+  .state-dot.untested { background: var(--border-strong); }
   .bring-legend {
     margin: 14px auto 0; max-width: 1000px; text-align: center;
     color: var(--text-dim); font-size: 12px; line-height: 1.55;
@@ -382,7 +390,7 @@
   }
   .btn:hover { text-decoration: none !important; }
   .btn-primary {
-    background: var(--accent); color: var(--accent-text); border-radius: 999px;
+    background: var(--pill); color: var(--accent-text); border-radius: 999px;
     box-shadow: inset 0 1px 0 rgba(255,255,255,.7), 0 0 0 1px rgba(245,245,247,.06), 0 8px 28px rgba(245,245,247,.16);
   }
   .btn-primary:hover {
@@ -416,7 +424,7 @@
   }
   .compare-steps { margin: 0; padding-left: 20px; color: var(--text-soft); font-size: 13.5px; }
   .compare-steps li { margin: 7px 0; }
-  .compare-card.room .compare-steps li::marker { color: var(--ok); }
+  .compare-card.room .compare-steps li::marker { color: var(--accent); }
   .compare-note {
     margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--border);
     color: var(--text-dim); font-size: 12.5px;
@@ -520,31 +528,45 @@
       border-left: 0; border-top: 1px solid var(--border);
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
     }
-    .nav-links { gap: 12px; }
-    .harness-list { grid-template-columns: minmax(0, 1fr); }
-  }
-  @media (max-width: 640px) {
-    .nav-links { gap: 8px; font-size: 12px; }
-    .nav-links a.nav-cta { padding: 4px 9px; }
+    .nav-menu { gap: 8px; }
+    .nav-cta { font-size: 12px; padding: 0 12px; min-height: 40px; }
     .nav-cta .cta-long { display: none; }
     .nav-cta .cta-short { display: inline; }
+    .nav-toggle {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-height: 40px; padding: 0 12px; border-radius: 999px;
+      border: 1px solid var(--border-strong); background: transparent;
+      color: var(--text); font-family: var(--sans); font-size: 12px; font-weight: 600;
+      cursor: pointer;
+    }
+    .nav-links {
+      display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0;
+      flex-direction: column; align-items: stretch; gap: 2px;
+      padding: 10px; background: var(--card); border: 1px solid var(--border-strong);
+      border-radius: 12px; box-shadow: 0 18px 40px rgba(0,0,0,.45); z-index: 30;
+    }
+    .nav-links.open { display: flex; }
+    .nav-links a { color: var(--text); padding: 10px 12px; border-radius: 8px; min-height: 40px; display: flex; align-items: center; font-size: 14px; }
+    .nav-links a:hover { background: var(--card-hover); }
+    .harness-list { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 520px) {
     .wrap { padding: 0 16px; }
     .story-panel { display: flex; }
     main { padding-top: 40px; }
     .brand { gap: 7px; }
-    .nav-links { gap: 7px; font-size: 11.5px; }
     .brand span { font-size: 13px; }
+    .nav-menu { gap: 6px; }
+    .nav-cta { padding: 0 10px; }
+    .nav-toggle { padding: 0 10px; }
     .faq { grid-template-columns: minmax(0, 1fr); }
     .install { padding: 16px; }
     pre.cmd { padding: 12px; font-size: 12px; }
     .harness-row {
-      grid-template-columns: minmax(0, 1fr) auto;
-      grid-template-areas: "name mark" "signin signin";
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: "name" "signin";
     }
     .h-name { grid-area: name; }
-    .h-mark { grid-area: mark; }
     .h-signin { grid-area: signin; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -559,7 +581,6 @@
 <div class="aurora" aria-hidden="true">
   <div class="blob a"></div>
   <div class="blob b"></div>
-  <div class="blob c"></div>
 </div>
 
 <header class="nav">
@@ -568,13 +589,19 @@
       <img src="icon.svg" alt="" width="28" height="28" />
       <span>Chaos Control</span>
     </a>
-    <nav class="nav-links">
-      <a href="#why">Why</a>
-      <a href="#safety">Safety</a>
-      <a href="#download" data-release-only hidden>Download</a>
-      <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">Guide</a>
+    <div class="nav-menu">
+      <nav class="nav-links" id="nav-links" aria-label="Sections">
+        <a href="#bring">Harnesses</a>
+        <a href="#why">Why</a>
+        <a href="#safety">Safety</a>
+        <a href="#faq">FAQ</a>
+        <a href="#download" data-release-only hidden>Download</a>
+        <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">Guide</a>
+        <a href="https://github.com/hxmbl/chaos-control/issues">Issues</a>
+      </nav>
       <a class="nav-cta" href="https://github.com/hxmbl/chaos-control/releases" aria-label="Watch for releases"><span class="cta-long">Watch for releases</span><span class="cta-short">Watch</span> ↗</a>
-    </nav>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open navigation">Menu</button>
+    </div>
   </div>
 </header>
 
@@ -606,68 +633,56 @@
       </div>
       <ul class="harness-list" aria-label="Harnesses and their sign-in commands">
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/claude.svg)" aria-hidden="true"></span>Claude Code</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/claude.svg)" aria-hidden="true"></span>Claude Code <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>claude auth login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/openai.svg)" aria-hidden="true"></span>Codex</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/openai.svg)" aria-hidden="true"></span>Codex <span class="state-dot tested" role="img" aria-label="Tested against the live protocol"></span></span>
           <span class="h-signin"><code>codex login</code></span>
-          <span class="h-mark tested">Tested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/opencode.svg)" aria-hidden="true"></span>OpenCode</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/opencode.svg)" aria-hidden="true"></span>OpenCode <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>opencode auth login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/gemini.svg)" aria-hidden="true"></span>Gemini CLI</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/gemini.svg)" aria-hidden="true"></span>Gemini CLI <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>gemini</code> <span class="then">→ Sign in with Google</span></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/github-copilot.svg)" aria-hidden="true"></span>Copilot CLI</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/github-copilot.svg)" aria-hidden="true"></span>Copilot CLI <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>copilot</code> <span class="then">→ <code>/login</code></span></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/cursor.svg)" aria-hidden="true"></span>Cursor Agent</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/cursor.svg)" aria-hidden="true"></span>Cursor Agent <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>cursor-agent login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/mistral.svg)" aria-hidden="true"></span>Mistral Vibe</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/mistral.svg)" aria-hidden="true"></span>Mistral Vibe <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>vibe --setup</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/devin.svg)" aria-hidden="true"></span>Devin</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/devin.svg)" aria-hidden="true"></span>Devin <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>devin auth login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/kiro.svg)" aria-hidden="true"></span>Kiro CLI</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/kiro.svg)" aria-hidden="true"></span>Kiro CLI <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>kiro-cli login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/antigravity.svg)" aria-hidden="true"></span>Antigravity</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/antigravity.svg)" aria-hidden="true"></span>Antigravity <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>agy login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/grok.svg)" aria-hidden="true"></span>Grok Build</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/grok.svg)" aria-hidden="true"></span>Grok Build <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>grok login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
         <li class="harness-row">
-          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/vercel.svg)" aria-hidden="true"></span>fx</span>
+          <span class="h-name"><span class="brand-logo" style="--brand:url(brands/vercel.svg)" aria-hidden="true"></span>fx <span class="state-dot untested" role="img" aria-label="Untested — covered by a fake agent only"></span></span>
           <span class="h-signin"><code>fx login</code></span>
-          <span class="h-mark untested">Untested</span>
         </li>
       </ul>
       <p class="bring-legend">
-        <strong>Tested</strong>: 1 of 12 — live protocol checks on Codex (<code>codex-acp</code>) only. The other 11 are <strong>untested</strong> (fake-agent only). Setup: <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">Guide</a> · <a href="https://github.com/hxmbl/chaos-control#harness-support">Harness support</a>.
+        <strong>Tested against the live protocol:</strong> Codex (<code>codex-acp</code>). The rest are covered by a fake agent only. Setup: <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/guide.md">Guide</a> · <a href="https://github.com/hxmbl/chaos-control#harness-support">Harness support</a>.
       </p>
     </section>
 
@@ -933,10 +948,14 @@
     <span>MIT License · local-first · your agents, your keys</span>
     <span class="links">
       <a href="https://github.com/hxmbl/chaos-control">Repository</a>
+      <a href="https://github.com/hxmbl/chaos-control/tree/main/docs">Docs</a>
+      <a href="https://github.com/hxmbl/chaos-control/blob/main/ARCHITECTURE.md">Architecture</a>
+      <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/MAP.md">Map</a>
       <a href="https://github.com/hxmbl/chaos-control/issues">Issues</a>
       <a href="https://github.com/hxmbl/chaos-control/releases">All releases</a>
-      <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/releasing.md">Release runbook</a>
+      <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/releasing.md">Release process</a>
       <a href="https://github.com/hxmbl/chaos-control/blob/main/docs/storage-security.md">Security &amp; storage</a>
+      <a href="https://github.com/hxmbl/chaos-control/blob/main/LICENSE">License</a>
     </span>
   </footer>
 </div>
@@ -1055,13 +1074,11 @@
     }
   }
 
-  fetch("https://api.github.com/repos/" + REPO + "/releases?per_page=10", {
-    headers: { "Accept": "application/vnd.github+json" }
-  })
-    .then(function (r) { if (!r.ok) throw new Error("api " + r.status); return r.json(); })
+  fetch("releases.json", { cache: "no-store" })
+    .then(function (r) { if (!r.ok) throw new Error("releases.json " + r.status); return r.json(); })
     .then(function (list) {
       if (!list || !list.length) { showNoRelease(); return; }
-      // Anonymous callers only see published releases; the newest is first.
+      // Published releases from the Pages workflow; the newest is first.
       render(list[0]);
     })
     .catch(function () {
@@ -1140,6 +1157,27 @@
       }
     }, { threshold: 0.05 });
     io.observe(story);
+  }
+
+  var navToggle = document.querySelector(".nav-toggle");
+  var navLinks = document.getElementById("nav-links");
+  if (navToggle && navLinks) {
+    function closeNav() {
+      navLinks.classList.remove("open");
+      navToggle.setAttribute("aria-expanded", "false");
+      navToggle.textContent = "Menu";
+    }
+    navToggle.addEventListener("click", function () {
+      var open = navLinks.classList.toggle("open");
+      navToggle.setAttribute("aria-expanded", open ? "true" : "false");
+      navToggle.textContent = open ? "Close" : "Menu";
+    });
+    navLinks.addEventListener("click", function (event) {
+      if (event.target && event.target.tagName === "A") closeNav();
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") closeNav();
+    });
   }
 
   markPlatform();
