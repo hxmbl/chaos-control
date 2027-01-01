@@ -2048,6 +2048,30 @@ mod tests {
     }
 
     #[test]
+    fn v1_select_allow_fails_closed_without_a_recognised_allow_option() {
+        // A safe-path read is auto-answered only with a real allow option.
+        // With an unfamiliar option vocabulary the ask is cancelled rather
+        // than answered with the provider's first option blind, which may be
+        // a lasting allow (STRM-1095).
+        let mut req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), "src/main.rs");
+        req.options = vec![v1::PermissionOption::new(
+            "deny",
+            "Deny",
+            v1::PermissionOptionKind::RejectOnce,
+        )];
+        assert!(matches!(
+            select_allow_v1(&req).outcome,
+            v1::RequestPermissionOutcome::Cancelled
+        ));
+        // With an allow option offered the read is still answered at once.
+        let req = v1_req_with_path(Some("Read"), Some(v1::ToolKind::Read), "src/main.rs");
+        assert!(matches!(
+            select_allow_v1(&req).outcome,
+            v1::RequestPermissionOutcome::Selected(_)
+        ));
+    }
+
+    #[test]
     fn v1_read_without_exposed_path_fails_closed() {
         let req = v1_req(Some("Read"), Some(v1::ToolKind::Read));
         let policy = ProtectedPathsHandle::default();

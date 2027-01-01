@@ -1163,6 +1163,27 @@ mod tests {
     }
 
     #[test]
+    fn v2_select_allow_fails_closed_without_a_recognised_allow_option() {
+        // Same fail-closed contract as v1 (STRM-1095): no recognised allow
+        // option means cancelled, never the provider's first option blind.
+        let mut req = v2_req_with_path(Some("Read"), Some(v2::ToolKind::Read), "src/main.rs");
+        req.options = vec![v2::PermissionOption::new(
+            "deny",
+            "Deny",
+            v2::PermissionOptionKind::RejectOnce,
+        )];
+        assert!(matches!(
+            select_allow_v2(&req).outcome,
+            v2::RequestPermissionOutcome::Cancelled(_)
+        ));
+        let req = v2_req_with_path(Some("Read"), Some(v2::ToolKind::Read), "src/main.rs");
+        assert!(matches!(
+            select_allow_v2(&req).outcome,
+            v2::RequestPermissionOutcome::Selected(_)
+        ));
+    }
+
+    #[test]
     fn v2_read_without_exposed_path_fails_closed() {
         let req = v2_req(Some("Read"), Some(v2::ToolKind::Read));
         let policy = ProtectedPathsHandle::default();
