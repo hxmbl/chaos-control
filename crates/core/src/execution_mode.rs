@@ -236,8 +236,8 @@ pub const fn default_mode() -> ExecutionMode {
 
 /// The mode gate's verdict for one approval request: auto-allow the
 /// harness's permission ask, or ask (surface the approval card). Hard edges
-/// (protected paths, side-effect chat gates, delegated work, missing or
-/// protected path classification) never reach this function: the broker only
+/// (protected paths, delegated work, missing or protected path classification)
+/// never reach this function: the broker only
 /// calls it for grantable requests, which `grants_apply_to` has already
 /// cleared of every hard edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

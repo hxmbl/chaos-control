@@ -123,12 +123,12 @@ Agents don't always reach for notes on their own yet. If you want something reme
 Agents run under their own permission settings, the same as when you use them in a terminal. On top of that:
 
 - When an agent asks permission for something risky (edit, run a command, delete), the request comes to you in a pane. It shows the exact step (tool, command or target paths). Choose **Allow once**, **Allow for this session**, **Always allow**, or reject; dismiss it to say no. Session and always choices are remembered by Chaos Control as visible rules in **Settings → Approval rules** (you can add command-pattern rules like `allow cargo test *` or revoke any rule with `remove <id>`). The agent's harness only ever gets a one-time answer.
-- Protected paths (for example `.git/hooks`, shell rc files, `.env`, `.ssh`), side-effect chat tools, and delegated work always ask every time — no rule or grant overrides them.
+- Protected paths (for example `.git/hooks`, shell rc files, `.env`, `.ssh`) and delegated work always ask every time — no rule or grant overrides them.
 - Read, search and think requests from ACP agents are allowed automatically.
 - If anything goes wrong while asking (an error, a mix-up, no answer), the request is **refused**, never quietly allowed.
 - Denied, dismissed and failed requests are listed under **Blocked approvals** in the right sidebar.
 
-Agents can't use the chat to grant themselves more access: the chat tools only post, read and coordinate inside the agent's own chat. Chat tools that change real things — writing or deleting project knowledge, creating or removing a worktree, recording a review, or completing a claim — also ask you for permission in the same pane before they run.
+Agents can't use the chat to grant themselves more access: the chat tools only post, read and coordinate inside the agent's own chat. Chat tools that change real things — writing or deleting project knowledge, creating or removing a worktree, recording a review, or completing a claim — run directly under the agent's scoped token with their domain rules intact (membership, topic and symlink checks, worktree dirty-refusal, the different-model review gate for claim completion); since 2026-12-31 they no longer raise an approval pane.
 
 ## Stop, sleep and wake
 

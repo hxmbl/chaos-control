@@ -191,8 +191,8 @@ pub struct ApprovalQuestion {
     pub summary: Option<Arc<str>>,
     pub arguments: Option<Arc<str>>,
     /// Whether the request may be remembered as a CC-owned grant (session or
-    /// always). Protected paths, side-effect chat gates and delegated work
-    /// leave this false and always ask (STRM-925 / STRM-1012).
+    /// always). Protected paths and delegated work leave this false and
+    /// always ask (STRM-925 / STRM-1012).
     pub grantable: bool,
     pub choices: Vec<ApprovalChoice>,
 }

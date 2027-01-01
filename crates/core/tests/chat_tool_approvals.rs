@@ -1,20 +1,16 @@
-//! First-party coordination tools with real side effects go through the
-//! approval broker (STRM-923): pure chat, knowledge reads and knowledge
-//! write/delete never prompt (the knowledge base is a peer-edited store);
-//! worktree, review and claim completion wait for an explicit allow, fail
-//! closed on reject/cancel/session close, and record the outcome.
+//! First-party chat tools run directly under their bearer-token + membership
+//! scope: pure chat, knowledge reads/writes/deletes, plain claims, reviews and
+//! claim completion never raise a broker card (the STRM-923 `chat_mcp` gate was
+//! removed at Hx's request on 2026-12-31). The domain rules still apply — a
+//! claim cannot complete without a passing cross-model review gate, and a
+//! review cannot target your own claim. Worktree creation is covered in
+//! `worktrees.rs`.
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use chaos_core::{
-    approval::ApprovalOutcomeState,
-    engine::CoreEvent,
-    mcp::{self, Scope},
-    types::MemberId,
-};
+use chaos_core::{engine::CoreEvent, mcp::Scope, types::MemberId};
 use common::*;
 use serde_json::json;
 
@@ -23,8 +19,10 @@ fn temp_root(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("cc-strm923-{name}-{}-{nanos}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "cc-chat-tools-{name}-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&root).unwrap();
     let _ = std::process::Command::new("git")
         .arg("-C")
@@ -57,7 +55,7 @@ fn approval_request(event: &CoreEvent) -> Option<&chaos_core::approval::Approval
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pure_chat_and_knowledge_calls_never_ask_for_approval() {
+async fn pure_chat_knowledge_and_claims_run_without_approval_cards() {
     let mut h = Harness::new().await;
     let root = temp_root("pure");
     give_project_a_folder(&h, &root).await;
@@ -65,40 +63,7 @@ async fn pure_chat_and_knowledge_calls_never_ask_for_approval() {
     let bot_scope = scope(&h, bot.id);
     let msg = h.say("hello").await;
 
-    assert!(!mcp::requires_approval("chat_context", &json!({})));
-    assert!(!mcp::requires_approval("chat_send", &json!({"body": "x"})));
-    assert!(!mcp::requires_approval("chat_react", &json!({})));
-    assert!(!mcp::requires_approval(
-        "chat_knowledge",
-        &json!({"topic": "guide"})
-    ));
-    assert!(!mcp::requires_approval(
-        "chat_knowledge",
-        &json!({"op": "read", "topic": "guide"})
-    ));
-    assert!(!mcp::requires_approval(
-        "chat_claim",
-        &json!({"message_id": msg.id.0})
-    ));
-    assert!(!mcp::requires_approval(
-        "chat_knowledge",
-        &json!({"op": "write", "topic": "x", "body": "y"})
-    ));
-    assert!(!mcp::requires_approval(
-        "chat_knowledge",
-        &json!({"op": "delete", "topic": "x"})
-    ));
-    assert!(mcp::requires_approval("chat_worktree", &json!({})));
-    assert!(mcp::requires_approval(
-        "chat_review",
-        &json!({"message_id": 1, "outcome": "approve"})
-    ));
-    assert!(mcp::requires_approval(
-        "chat_claim",
-        &json!({"message_id": 1, "done": true})
-    ));
-
-    // Every ungated call runs without raising an approval request.
+    // Every first-party room tool executes without an approval round trip.
     h.core
         .tool(bot_scope, "chat_context", json!({}))
         .await
@@ -139,10 +104,11 @@ async fn pure_chat_and_knowledge_calls_never_ask_for_approval() {
         )
         .await
         .unwrap();
+
     h.drain();
     assert!(
         !h.seen.iter().any(|e| approval_request(e).is_some()),
-        "ungated calls raised an approval: {:#?}",
+        "room tools must not raise approval requests: {:#?}",
         h.seen
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -151,7 +117,7 @@ async fn pure_chat_and_knowledge_calls_never_ask_for_approval() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn knowledge_write_and_delete_run_without_approval() {
     let mut h = Harness::new().await;
-    let root = temp_root("knowledge-ungated");
+    let root = temp_root("knowledge");
     give_project_a_folder(&h, &root).await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;
     let bot_scope = scope(&h, bot.id);
@@ -199,80 +165,37 @@ async fn knowledge_write_and_delete_run_without_approval() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_and_claim_completion_are_gated_but_plain_claim_is_not() {
+async fn review_and_claim_completion_run_without_broker_cards() {
     let mut h = Harness::new().await;
+    let root = temp_root("review-claim");
+    give_project_a_folder(&h, &root).await;
     let author = h.agent("author", script(json!({"turns": []}))).await;
     let reviewer = h.agent("reviewer", script(json!({"turns": []}))).await;
     let author_scope = scope(&h, author.id);
     let reviewer_scope = scope(&h, reviewer.id);
-    let task = h.say("task: gated completion").await;
+    let task = h.say("task: direct review and completion").await;
     h.quiesce().await;
 
-    // Plain claim is coordination and stays ungated.
+    // Plain claim is direct.
     let claimed = h
         .core
         .tool(author_scope, "chat_claim", json!({"message_id": task.id.0}))
         .await
         .unwrap();
     assert_eq!(claimed["claimed"], json!(true));
-    h.drain();
-    assert!(
-        !h.seen.iter().any(|e| approval_request(e).is_some()),
-        "plain claim must not ask for approval"
-    );
 
-    // Claim completion asks; rejecting leaves the claim open.
-    let core = h.core.clone();
-    let complete = tokio::spawn(async move {
-        core.tool(
-            author_scope,
-            "chat_claim",
-            json!({"message_id": task.id.0, "done": true}),
-        )
-        .await
-    });
-    let event = h
-        .wait_for("claim completion approval", |e| {
-            approval_request(e).is_some()
-        })
-        .await;
-    let request = approval_request(&event).unwrap().clone();
-    assert_eq!(request.operation.action.as_ref(), "chat_claim done");
-    h.core
-        .resolve_approval(&request.cc_request_id, "reject")
-        .unwrap();
-    let err = complete.await.unwrap().unwrap_err();
-    assert!(err.contains("approval denied"), "error was: {err}");
-    assert_eq!(h.core.open_claims(h.main).await.unwrap().len(), 1);
-    assert_eq!(
-        h.core
-            .approval_outcome(&request.cc_request_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        ApprovalOutcomeState::Denied
-    );
-
-    // Review asks; rejecting records no review.
-    let core = h.core.clone();
-    let review = tokio::spawn(async move {
-        core.tool(
+    // Review records immediately — no approval card.
+    let reviewed = h
+        .core
+        .tool(
             reviewer_scope,
             "chat_review",
-            json!({"message_id": task.id.0, "outcome": "approve", "note": "no"}),
+            json!({"message_id": task.id.0, "outcome": "approve", "note": "ok"}),
         )
         .await
-    });
-    let event = h
-        .wait_for("review approval", |e| approval_request(e).is_some())
-        .await;
-    let request = approval_request(&event).unwrap().clone();
-    assert_eq!(request.operation.action.as_ref(), "chat_review");
-    h.core
-        .resolve_approval(&request.cc_request_id, "reject")
         .unwrap();
-    let err = review.await.unwrap().unwrap_err();
-    assert!(err.contains("approval denied"), "error was: {err}");
+    assert_eq!(reviewed["review"]["note"], json!("ok"));
+
     let read = h
         .core
         .tool(author_scope, "chat_read", json!({"around": task.id.0}))
@@ -285,84 +208,33 @@ async fn review_and_claim_completion_are_gated_but_plain_claim_is_not() {
         .find(|m| m["id"] == task.id.0)
         .unwrap();
     assert!(
-        view.get("reviews").is_none(),
-        "rejected review was recorded"
+        view.get("reviews").is_some(),
+        "direct review must be recorded"
     );
 
-    // Review asks; approving records it.
-    let core = h.core.clone();
-    let review = tokio::spawn(async move {
-        core.tool(
-            reviewer_scope,
-            "chat_review",
-            json!({"message_id": task.id.0, "outcome": "approve", "note": "ok"}),
+    // Claim completion is also a direct call (no broker card). In the harness
+    // the fake agents carry no resolved distinct models, so the cross-model
+    // gate does not pass and the claim stays open — the domain gate, not the
+    // broker, is what blocks completion.
+    let _ = h
+        .core
+        .tool(
+            author_scope,
+            "chat_claim",
+            json!({"message_id": task.id.0, "done": true}),
         )
-        .await
-    });
-    let event = h
-        .wait_for("review approval 2", |e| approval_request(e).is_some())
         .await;
-    let request = approval_request(&event).unwrap().clone();
-    h.core
-        .resolve_approval(&request.cc_request_id, "once")
-        .unwrap();
-    let reviewed = review.await.unwrap().unwrap();
-    assert_eq!(reviewed["review"]["note"], json!("ok"));
     assert_eq!(
-        h.core
-            .approval_outcome(&request.cc_request_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        ApprovalOutcomeState::Allowed
+        h.core.open_claims(h.main).await.unwrap().len(),
+        1,
+        "claim must remain open without a counting cross-model approval"
     );
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closing_a_session_cancels_its_pending_tool_approval() {
-    let mut h = Harness::new().await;
-    let root = temp_root("retire");
-    give_project_a_folder(&h, &root).await;
-    let bot = h
-        .agent(
-            "bot",
-            script(json!({"turns": [{"steps": [
-                {"mcp": {"tool": "chat_worktree", "args": {}}}
-            ]}]})),
-        )
-        .await;
-    h.say("@bot write the note").await;
-    let event = h
-        .wait_for("session tool approval", |e| approval_request(e).is_some())
-        .await;
-    let request = approval_request(&event).unwrap().clone();
-    assert_ne!(request.session_id.as_ref(), "agent:0:channel:0:epoch:0");
-
-    // Closing the session (removing the member closes its slots) fails the
-    // pending approval closed instead of leaving it answerable.
-    h.core.remove_member(&project_id(), bot.id).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(outcome) = h.core.approval_outcome(&request.cc_request_id).unwrap() {
-            assert_eq!(outcome.state, ApprovalOutcomeState::NotSent);
-            assert_eq!(outcome.execution_effect, Some(json!({"executed": false})));
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for the cancelled tool approval outcome"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    h.drain();
     assert!(
-        h.core
-            .resolve_approval(&request.cc_request_id, "once")
-            .is_err(),
-        "a retired session's approval must not remain pending"
-    );
-    assert!(
-        !root.join(".chaos/worktrees").exists(),
-        "a cancelled worktree approval must not create a checkout"
+        !h.seen.iter().any(|e| approval_request(e).is_some()),
+        "review/claim completion must not raise approval requests: {:#?}",
+        h.seen
     );
     let _ = std::fs::remove_dir_all(&root);
 }
