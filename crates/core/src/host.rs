@@ -3495,6 +3495,19 @@ impl Core {
             .map_err(|e| e.to_string())
     }
 
+    /// Restores an individually archived room (STRM-1106): clears that chat's
+    /// `archived_at` while leaving the project active. Returns whether a row
+    /// changed. The project-level unarchive is [`Core::unarchive_project`].
+    pub async fn unarchive_chat(
+        &self,
+        project: ProjectId,
+        channel: ChannelId,
+    ) -> Result<bool, String> {
+        self.with_engine(move |e, _| crate::store::unarchive_chat_row(e.conn(), &project, channel))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
     /// Renames a project. Its id, channels and history stay.
     pub async fn rename_project(&self, id: ProjectId, name: &str) -> Result<(), String> {
         let name = name.to_string();

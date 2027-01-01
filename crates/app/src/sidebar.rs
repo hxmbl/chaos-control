@@ -22,6 +22,14 @@ const ROOM_ROW: f32 = 62.;
 /// A section header ("Active", "Archived").
 const SECTION_ROW: f32 = 28.;
 
+/// What put a row in the Archived section: the room itself (STRM-1106), or
+/// its whole project (STRM-951). The row's unarchive action matches the scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveScope {
+    Room,
+    Project,
+}
+
 /// Formats how long since a room last moved ("20s", "5m", "30m", "9d").
 fn format_age(last_secs: Option<u64>) -> String {
     let Some(last) = last_secs else {
@@ -217,6 +225,35 @@ impl Sidebar {
             .child(icon(IconName::Archive, icons::SM, t.ink_soft))
     }
 
+    /// Hover-revealed unarchive button on an individually archived room row
+    /// (STRM-1106): clears that room's archive without touching the project.
+    fn unarchive_chat_button(
+        project_id: Arc<str>,
+        channel: model::Id,
+        row: usize,
+        tooltip: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = *cx.theme();
+        div()
+            .id(("unarchive-chat", row))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(size::CHIP)
+            .rounded(radius::SM)
+            .hover(|s| s.bg(t.selected))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.store.update(cx, |store, cx| {
+                    store.unarchive_chat(&project_id, channel, cx);
+                });
+            }))
+            .child(icon(IconName::ArrowClockwise, icons::SM, t.ink_soft))
+    }
+
     /// Hover-revealed unarchive button on an archived project row (STRM-951).
     fn unarchive_project_button(
         project_id: Arc<str>,
@@ -326,7 +363,7 @@ impl Sidebar {
         can_open: bool,
         age: Option<u64>,
         agents: &[model::Brand],
-        is_archived: bool,
+        archive: Option<ArchiveScope>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = *cx.theme();
@@ -334,28 +371,32 @@ impl Sidebar {
         let project_id = project.id.clone();
         let key = row_key(&project.id, Some(channel));
         let hovered = self.hovered_row == Some(key);
+        let is_archived = archive.is_some();
         let action_button = if hovered {
-            if is_archived {
-                Some(
-                    Self::unarchive_project_button(
-                        project.id.clone(),
-                        key,
-                        SharedString::from(format!("Unarchive project {}", project.name)),
-                        cx,
-                    )
-                    .into_any_element(),
+            Some(match archive {
+                Some(ArchiveScope::Project) => Self::unarchive_project_button(
+                    project.id.clone(),
+                    key,
+                    SharedString::from(format!("Unarchive project {}", project.name)),
+                    cx,
                 )
-            } else {
-                Some(
-                    Self::archive_project_button(
-                        project.id.clone(),
-                        key,
-                        SharedString::from(format!("Archive project {}", project.name)),
-                        cx,
-                    )
-                    .into_any_element(),
+                .into_any_element(),
+                Some(ArchiveScope::Room) => Self::unarchive_chat_button(
+                    project.id.clone(),
+                    channel,
+                    key,
+                    SharedString::from(format!("Unarchive room {}", chat.name)),
+                    cx,
                 )
-            }
+                .into_any_element(),
+                None => Self::archive_project_button(
+                    project.id.clone(),
+                    key,
+                    SharedString::from(format!("Archive project {}", project.name)),
+                    cx,
+                )
+                .into_any_element(),
+            })
         } else {
             None
         };
@@ -538,12 +579,12 @@ impl Render for Sidebar {
         };
 
         let mut active_rooms: Vec<(&ChatProject, ChatEntry, bool)> = Vec::new();
-        let mut archived_rooms: Vec<(&ChatProject, ChatEntry)> = Vec::new();
+        let mut archived_rooms: Vec<(&ChatProject, ChatEntry, ArchiveScope)> = Vec::new();
 
         for project in &catalog {
             for chat in &project.chats {
                 if chat.archived {
-                    archived_rooms.push((project, chat.clone()));
+                    archived_rooms.push((project, chat.clone(), ArchiveScope::Room));
                 } else {
                     let is_selected = project.current && chat.channel == selected;
                     active_rooms.push((project, chat.clone(), is_selected));
@@ -553,7 +594,7 @@ impl Render for Sidebar {
 
         for project in &archived {
             for chat in &project.chats {
-                archived_rooms.push((project, chat.clone()));
+                archived_rooms.push((project, chat.clone(), ArchiveScope::Project));
             }
         }
 
@@ -584,17 +625,8 @@ impl Render for Sidebar {
         rows.push(active_header.into_any_element());
 
         for (project, chat, is_selected) in rooms_to_show(&active_rooms, self.active_open) {
-            let last_moved = {
-                let store = self.store.read(cx);
-                store
-                    .log(chat.channel)
-                    .and_then(|log| {
-                        (0..log.len())
-                            .rev()
-                            .find_map(|i| log.get(i).map(|m| m.sent_at))
-                    })
-                    .or(chat.last_moved)
-            };
+            // The store already computed last_moved while building the
+            // catalog (STRM-1107); don't walk the log again per row.
             let agents = &chat.agents[..];
             rows.push(
                 self.render_chat(
@@ -603,9 +635,9 @@ impl Render for Sidebar {
                     *is_selected,
                     working.contains(&chat.channel),
                     can_open,
-                    last_moved,
+                    chat.last_moved,
                     agents,
-                    false,
+                    None,
                     cx,
                 )
                 .into_any_element(),
@@ -623,7 +655,7 @@ impl Render for Sidebar {
         rows.push(archived_header.into_any_element());
 
         if self.archived_open {
-            for (project, chat) in &archived_rooms {
+            for (project, chat, scope) in &archived_rooms {
                 let agents = &chat.agents[..];
                 rows.push(
                     self.render_chat(
@@ -634,7 +666,7 @@ impl Render for Sidebar {
                         false,
                         chat.last_moved,
                         agents,
-                        true,
+                        Some(*scope),
                         cx,
                     )
                     .into_any_element(),
