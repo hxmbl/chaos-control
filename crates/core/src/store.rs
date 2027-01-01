@@ -1129,7 +1129,7 @@ impl Store {
         let mut stmt = self.core.prepare(
             "SELECT id, action, scope, provider, session_id, agent, channel, action_kind,
                     tool_name, command_exact, command_pattern, created_at, source, source_request_id,
-                    path_targets
+                    path_targets, operation_kind
              FROM approval_rules ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1154,6 +1154,7 @@ impl Store {
                 path_targets: row
                     .get::<_, Option<String>>(14)?
                     .map(|raw| serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()),
+                operation_kind: row.get(15)?,
             })
         })?;
         rows.collect()
@@ -1164,8 +1165,9 @@ impl Store {
             conn.execute(
                 "INSERT INTO approval_rules
                  (id, action, scope, provider, session_id, agent, channel, action_kind, tool_name,
-                  command_exact, command_pattern, created_at, source, source_request_id, path_targets)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                  command_exact, command_pattern, created_at, source, source_request_id, path_targets,
+                  operation_kind)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     rule.id,
                     rule.action.as_str(),
@@ -1184,6 +1186,7 @@ impl Store {
                     rule.path_targets
                         .as_ref()
                         .map(|paths| serde_json::to_string(paths).unwrap_or_else(|_| "[]".into())),
+                    rule.operation_kind,
                 ],
             )?;
             Ok(())
@@ -3781,6 +3784,13 @@ DELETE FROM approval_rules
  WHERE source = 'card'
    AND command_exact IS NULL
    AND command_pattern IS NULL;
+"#,
+    // STRM-1095 follow-up (#278): the file operation kind (edit/delete/move)
+    // a card grant was bound to. New entry, not folded into the shipped #277
+    // migration: databases that already recorded user_version for that entry
+    // skip its altered body.
+    r#"
+ALTER TABLE approval_rules ADD COLUMN operation_kind TEXT;
 "#,
 ];
 
@@ -7696,6 +7706,7 @@ mod tests {
             command_exact: Some("cargo test".into()),
             command_pattern: None,
             path_targets: None,
+            operation_kind: None,
             created_at: 42,
             source: "card".into(),
             source_request_id: Some("req-1".into()),

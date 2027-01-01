@@ -847,6 +847,7 @@ impl Engine {
                     command_exact: None,
                     command_pattern: Some(pattern),
                     path_targets: None,
+                    operation_kind: None,
                     source: "settings".into(),
                     source_request_id: None,
                 };
