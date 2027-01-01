@@ -70,11 +70,12 @@ position and a voice.
   `chat_search`, `chat_send`, `chat_react`, `chat_pin`, `chat_claim`,
   `chat_review`, `chat_worktree`, `chat_knowledge`, `chat_emoji_search`,
   `chat_status`, `chat_wait`, `chat_set_wake_preference`, and the peer
-  actions `chat_refuse` and `chat_dissent`. The first-party tools with
-  real side effects (`chat_knowledge` write/delete, `chat_worktree`,
-  `chat_review`, `chat_claim` completion) go through the approval broker
-  (STRM-923); the rest run without a gate. No delegate, spawn or
-  wait: agents involve each other by mentioning in the open.
+  actions `chat_refuse` and `chat_dissent`. The first-party coordination
+  tools with real side effects (`chat_worktree`, `chat_review`,
+  `chat_claim` completion) go through the approval broker (STRM-923);
+  knowledge write/delete are ungated peer edits, and the rest run without
+  a gate. No delegate, spawn or wait: agents involve each other by
+  mentioning in the open.
 - **Find code with `MAP.md`.** The repo-root [`MAP.md`](../MAP.md) is a short
   feature → file → key type lookup table. When a PR adds, moves or renames a
   module, update `MAP.md` in that same PR. There is deliberately no CI check.
@@ -483,8 +484,9 @@ down, the next finds without the human repeating it.
   Agents through the tool (scoped by their session token,
   membership checked in core), the human and other agents by
   editing or deleting the files directly. There is no editor role;
-  tool writes and deletes go through the approval broker (STRM-923),
-  while direct file edits stay outside Chaos Control.
+  tool writes and deletes are ungated peer operations (the STRM-923
+  broker gate was removed for knowledge at Hx's request on 2026-12-31),
+  matching direct file edits, which stay outside Chaos Control.
 - **Editing at once.** There is no overwrite rule: writes replace
   the whole file, deletes remove it, exactly like peer file edits.
   Tool calls run serially through the core actor in one live
@@ -745,16 +747,20 @@ cannot overwrite it.
   coordination calls (`chat_context`, `chat_read`, `chat_search`, `chat_send`,
   `chat_react`, `chat_pin`, `chat_emoji_search`, `chat_status`, `chat_wait`,
   `chat_set_wake_preference`, plain `chat_claim` claim/release, `chat_refuse`,
-  `chat_dissent`, and `chat_knowledge` read) stay ungated: they run with a
-  bearer token scoped to one agent x channel and the post author comes from the
-  token, not the arguments. First-party tools with real side effects —
-  `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, and
-  `chat_claim` completion (`done: true`) — go through the same approval broker
-  as harness operations (provider `chat_mcp`, choices `reject|once`) after a
-  live-session and channel-membership preflight. Without an explicit allow
-  (reject, cancel, retired session, broker error) the tool does not run and
-  records `Denied`/`NotSent`/`Failed` in `approval_outcomes`; closing the
-  session fails its pending tool approvals closed (`Disconnect`).
+  `chat_dissent`, and every `chat_knowledge` op including write/delete) stay
+  ungated: they run with a bearer token scoped to one agent x channel and the
+  post author comes from the token, not the arguments. Knowledge writes are
+  the tool form of the peer file edits the knowledge base is built on
+  (membership, topic validation, symlink refusal and atomic writes still
+  apply); the STRM-923 gate was removed for them at Hx's request on
+  2026-12-31. The remaining first-party side-effecting tools —
+  `chat_worktree`, `chat_review`, and `chat_claim` completion (`done: true`) —
+  go through the same approval broker as harness operations (provider
+  `chat_mcp`, choices `reject|once`) after a live-session and
+  channel-membership preflight. Without an explicit allow (reject, cancel,
+  retired session, broker error) the tool does not run and records
+  `Denied`/`NotSent`/`Failed` in `approval_outcomes`; closing the session
+  fails its pending tool approvals closed (`Disconnect`).
 - **Protected paths (STRM-922).** A short built-in list applies in every
   execution mode, YOLO included: edits (and deletes/moves) to `.git/hooks`,
   shell rc files, build scripts/config, CI config, `.chaos/` (except
@@ -940,7 +946,7 @@ not real-orchestrator evidence.
 | ACP v1/v2 all other kinds (`acp.rs:862-875`, `acp_v2.rs:308-321`) | Fallthrough from the kind check | CC-mediated with `ProviderOptions` (option IDs and kind — allow/reject — passed through); no broker → `Cancelled` | `Allowed` for allow options, `Denied` for reject options, `Sent` for unknown option kinds, `NotSent`/`Failed` for unresolved/error; option kind stored on `ProviderOption.kind` | `tests/scenarios.rs` / `tests/v2.rs` show the request is surfaced, not answered. `tests/approval_real_orchestrator.rs` covers allow, deny, replay-after-resolution, cancel and interrupt fail-closed through the real Core/engine/host with the fake agent; native-v2 and loss/disconnect/restart paths still open. |
 | ACP v1/v2 Chaos chat-tool permission asks (`acp.rs`, `acp_v2.rs`) | `is_chat_tool_name`: tool name starts with `mcp__chaos-control__` (non-empty suffix); tool kind is Other/Read/Search/Think or unspecified (not Edit/Execute/Delete/Move); option `allow_server_session` must be offered | Auto-selected with the provider's `allow_server_session` option, regardless of execution mode; no option or exec/edit kind → broker rules | No CC approval request or outcome | `tests/scenarios.rs` and `tests/v2.rs` (`permission_chat_tool_is_auto_allowed_with_server_session`); other MCP servers and edit/execute kinds still ask. STRM-944. |
 | Approval grants and rules (`approval_rules.rs`, `host.rs`, STRM-925/1012) | `request_decision` computes `grantable` (not chat_mcp, not delegated, path classification present, no protected targets/reason, concrete command for unclassified ops, provider allow-once exists); stored allow/ask/deny rules evaluate only when grantable; card grants `grant:once/session/always` and provider `always` map to a one-time allow plus a stored rule in `approval_rules`; grants never apply to protected paths (922), side-effect gates (923) or delegated contexts (744) | Auto-decided: `Selected` allow-once/reject with `actor=rule:<id>`; card grants: `Selected` provider one-time choice plus `approval_rules` row; outcomes recorded by adapters as before; hit recorded in `approval_rule_hits` | `approval_rules.rs` unit tests (segments, glob, precedence, protected/delegated exemption, input parsing); `tests/approval_grants.rs` (session grant answered once then reused without a card, protected paths always ask and refuse grant tokens, command pattern allow/deny/revoke, agent-scoped always grant + protected still asks, chat_mcp gate never grantable) |
-| Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools run with token scope only; `chat_knowledge` write/delete, `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure: provider-native auto-allowed; side-effecting: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for side-effecting calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure tools never prompt; knowledge write/delete allow/reject/cancel; review and claim completion; closing a session cancels its pending approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`). |
+| Chat MCP tools server-side (`mcp.rs`, STRM-923) | `requires_approval`: pure chat/read tools and every `chat_knowledge` op (including write/delete, ungated since Hx's 2026-12-31 request) run with token scope only; `chat_worktree`, `chat_review`, `chat_claim done:true` first check live session + channel membership, then wait for an approval broker decision (provider `chat_mcp`, choices `reject\|once`) | Pure/knowledge: provider-native auto-allowed; coordination side effects: CC-mediated, fails closed without explicit allow | `Allowed`/`Denied`/`NotSent`/`Failed` persisted in `approval_outcomes` for gated calls; tool errors for ungated calls | `tests/chat_tool_approvals.rs` (pure and knowledge calls never prompt; knowledge write/delete execute directly; review and claim completion; closing a session cancels its pending worktree approval); `tests/worktrees.rs` (`chat_worktree_asks_for_approval_and_fails_closed`); `tests/knowledge.rs` (peer writes/deletes). |
 | Other MCP/subagent/tool calls | No provenance predicate in any adapter (native v2 ignores origin; ACP checks only tool kind) | Native: surfaced only if the provider emits an ask. ACP: kind-based. No provenance gate. | As per the path that handled it | Unverified for CC enforcement; distinguish "server-level MCP injection" from per-call mediation. |
 | `ask-all` / `accept-edits` / `yolo` modes (STRM-920 slice 1) | No `session/set_mode`/mode-config mutation in product code (unchanged); modes are enforced CC-side in the broker: a grantable request is auto-allowed when the resolved mode's verdict allows its operation kind, else surfaced as a card. Commands ask in every mode (including yolo) because a command's reported location does not prove its side effects until target exposure is verified (STRM-926); `accept-edits` allows edits/deletes/moves and `yolo` allows other known kinds. Hard edges (`hard_edges_clear`), unknown kinds, commands, unexposed-path unclassified ops and stored rules behave identically in every mode | CC-mediated auto-decision (`actor=mode:<mode>`) for the verified `(ACP v1, codex)` and `(ACP v2, codex)` harness pairs; card otherwise | Auto-decided outcomes recorded like rule decisions; `approval_rule_hits` only for rules | Slice 1 wired and fake-tested (`tests/execution_modes.rs`, pins `(ACP v1, codex)` via `HostConfig::mode_verified_providers`; `tests/v2.rs` covers unverified fail-closed and verified v2 auto-allow); `LIVE_VERIFIED_PROVIDERS` contains `acp_v1:codex` and `acp_v2:codex`. Codex uses the harness-specific `INITIAL_AGENT_MODE=read-only` launch pin, so other ACP harnesses remain unsupported even if they share `acp_v1`/`acp_v2`; v2 `session/new` must report `read-only` or the session fails closed. Live verification: codex-acp 2.13.0 (ACP v1, 2026-12-27) and codex-acp 2.18.0 (ACP v2 selected, 2026-12-29, signed in) **verified** — asks carry kind + rawInput (protocol-exposed), allow and reject round trips work, and rejecting a shell write prevented the file (tests/live_codex_v2.rs, ignored); without the pin Codex emits no asks and auto-runs even `rm`, so it is unsupported as configured. Scope decision 2026-11-20 stands: `rg` shows no `set_mode` in `crates/core/src`; `tests/replay.rs` and `tests/opencode_v2_approval.rs` still assert no mode endpoint is called — CC never calls provider mode APIs (pinning the harness's own session mode via ACP is the adapter contract, STRM-920 item 3, not a provider mode API). |
 | Harness usage (`usage_update`, `token_usage`; STRM-1004) | ACP v1/v2 parse `usage_update` (used/size, optional cost/cumulativeUsage) and `token_usage` (per-call token counts + optional model) into normalised `SessionUsage` / `ModelCallUsage` events; v1 advertises `session.tokenUsage` | Informational, not an approval path: stored in project `agents.db` (`session_usage` per agent × channel; `model_call_usage` per call) and logged; no mode or permission decision reads it | Session context used/size, cost amount/currency, cumulative total; per-call token breakdown, optional model, turn | Live verification 2026-12-27: **codex-acp 2.18.0** (ACP v2 selected, signed in, read-only pin) arrived with `token_usage` total/input/output/thought/cachedRead/cachedWrite (no model field; attributed to configured session model) and `usage_update` used/size; no cost on the ChatGPT plan. `tests/usage.rs` covers v1+v2 parsing/storage, fallback model attribution, and a harness that sends none; `usage.rs` unit tests cover patches/cost/cumulative. |

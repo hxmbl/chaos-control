@@ -6,10 +6,11 @@
 //! `chat_knowledge` (STRM-674), `chat_emoji_search`, `chat_status`, `chat_wait`
 //! (STRM-1084), `chat_set_wake_preference`, and the peer actions `chat_refuse` and
 //! `chat_dissent` (STRM-343). Pure chat and coordination tools just run.
-//! First-party tools with real side effects — `chat_knowledge` write/delete,
+//! The first-party coordination tools with real side effects —
 //! `chat_worktree`, `chat_review`, and `chat_claim` completion (`done: true`) —
 //! go through the approval broker and fail closed without a user decision
-//! (STRM-923; see [`requires_approval`]). `chat_react` adds or removes a
+//! (STRM-923; see [`requires_approval`]). Knowledge write/delete are ungated
+//! peer edits, like editing the note files directly. `chat_react` adds or removes a
 //! reaction and never wakes anyone (STRM-467); `chat_pin` pins or unpins a
 //! message for the channel, also without waking anyone (STRM-840); `chat_claim`
 //! claims or releases a message as your task, likewise without waking anyone
@@ -140,14 +141,13 @@ pub const TOOL_NAMES: [&str; 17] = [
 /// broker before it runs (STRM-923). Pure chat and coordination calls
 /// (`chat_send`, `chat_react`, `chat_context`, `chat_read`, `chat_search`,
 /// `chat_pin`, `chat_emoji_search`, `chat_status`, `chat_set_wake_preference`,
-/// plain `chat_claim`, `chat_refuse`, `chat_dissent`) and the read-only
-/// knowledge op stay ungated.
+/// plain `chat_claim`, `chat_refuse`, `chat_dissent`) and every knowledge
+/// op (read, write and delete — peer file edits) stay ungated.
 pub fn requires_approval(name: &str, args: &Value) -> bool {
     match name {
-        "chat_knowledge" => matches!(
-            args.get("op").and_then(Value::as_str),
-            Some("write" | "delete")
-        ),
+        // Knowledge write/delete deliberately stay ungated: they are the
+        // tool form of the peer file edits the knowledge base is built on,
+        // scoped by channel membership and topic validation (Hx, 2026-12-31).
         "chat_worktree" | "chat_review" => true,
         "chat_claim" => args.get("done").and_then(Value::as_bool) == Some(true),
         _ => false,
@@ -164,14 +164,6 @@ pub fn approval_operation(name: &str, args: &Value) -> (String, String) {
             .unwrap_or_else(|| "#?".into())
     };
     match name {
-        "chat_knowledge" => {
-            let op = args.get("op").and_then(Value::as_str).unwrap_or("write");
-            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
-            (
-                format!("chat_knowledge {op}"),
-                format!("{op} project knowledge note \"{topic}\""),
-            )
-        }
         "chat_worktree" => {
             if args.get("remove").and_then(Value::as_bool) == Some(true) {
                 (
@@ -312,7 +304,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "chat_knowledge",
-            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md (advisory: regenerated on each write/delete only when git sharing can be verified — otherwise the previous index is left untouched and write/delete results report index_written false with index_error saying why); they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Read is ungated; write and delete ask for user approval through the approval broker (STRM-923) and fail closed without it. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
+            "Persistent project knowledge (STRM-674): shared peer notes in .chaos/knowledge/ in the project folder, committed with the repo — one Markdown file per topic, listed in a generated INDEX.md (advisory: regenerated on each write/delete only when git sharing can be verified — otherwise the previous index is left untouched and write/delete results report index_written false with index_error saying why); they survive context refreshes and compactions. op \"read\" (default): no topic lists topics with titles plus the index; with topic returns that note's body. op \"write\": topic and body required, replaces the whole note (no overwrite gate — edit freely). op \"delete\": topic required. Any project member may update, like editing the files directly; writes are atomic. Read, write and delete are all ungated peer operations scoped by channel membership; the approval broker (STRM-923) gates only chat_worktree, chat_review and chat_claim completion. Recommended note shape: `# Title`, then Context / Facts / Decisions / Sources. chat_context carries the index too, so check there after a context refresh before re-asking the human.",
             schema(json!({"type": "object", "properties": {
                 "op": {"type": "string", "enum": ["read", "write", "delete"], "description": "Default read."},
                 "topic": {"type": "string", "description": "Note topic; omit to list."},
@@ -1314,11 +1306,12 @@ pub fn call_tool_with_claim_verdict(
         "chat_knowledge" => {
             // STRM-674: persistent project knowledge in
             // `.chaos/knowledge/`. Membership scopes the caller to the
-            // channel; write and delete also pass the approval broker
-            // before reaching here (STRM-923). There is no overwrite
-            // rule: writes replace the whole file and deletes remove it,
-            // like peer file edits in git. Running here on the core
-            // actor simply serialises tool calls within one live process.
+            // channel. Write/delete are ungated peer edits (the STRM-923
+            // broker gate was removed for knowledge at Hx's request,
+            // 2026-12-31); there is no overwrite rule: writes replace the
+            // whole file and deletes remove it, like peer file edits in
+            // git. Running here on the core actor simply serialises tool
+            // calls within one live process.
             if !engine.store().is_member(scope.channel, scope.agent)? {
                 return Err(ToolError("not_found: no such channel".into()));
             }

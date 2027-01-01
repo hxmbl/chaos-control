@@ -1,7 +1,8 @@
-//! First-party chat tools with real side effects go through the approval
-//! broker (STRM-923): pure chat and read-only tools never prompt; knowledge
-//! write/delete, worktree, review and claim completion wait for an explicit
-//! allow, fail closed on reject/cancel/session close, and record the outcome.
+//! First-party coordination tools with real side effects go through the
+//! approval broker (STRM-923): pure chat, knowledge reads and knowledge
+//! write/delete never prompt (the knowledge base is a peer-edited store);
+//! worktree, review and claim completion wait for an explicit allow, fail
+//! closed on reject/cancel/session close, and record the outcome.
 
 mod common;
 
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chaos_core::{
-    approval::{ApprovalChoices, ApprovalOutcomeState, ApprovalProvider},
+    approval::ApprovalOutcomeState,
     engine::CoreEvent,
     mcp::{self, Scope},
     types::MemberId,
@@ -56,7 +57,7 @@ fn approval_request(event: &CoreEvent) -> Option<&chaos_core::approval::Approval
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pure_chat_and_knowledge_read_never_ask_for_approval() {
+async fn pure_chat_and_knowledge_calls_never_ask_for_approval() {
     let mut h = Harness::new().await;
     let root = temp_root("pure");
     give_project_a_folder(&h, &root).await;
@@ -79,11 +80,11 @@ async fn pure_chat_and_knowledge_read_never_ask_for_approval() {
         "chat_claim",
         &json!({"message_id": msg.id.0})
     ));
-    assert!(mcp::requires_approval(
+    assert!(!mcp::requires_approval(
         "chat_knowledge",
         &json!({"op": "write", "topic": "x", "body": "y"})
     ));
-    assert!(mcp::requires_approval(
+    assert!(!mcp::requires_approval(
         "chat_knowledge",
         &json!({"op": "delete", "topic": "x"})
     ));
@@ -111,6 +112,22 @@ async fn pure_chat_and_knowledge_read_never_ask_for_approval() {
         .await
         .unwrap();
     h.core
+        .tool(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "write", "topic": "ungated", "body": "# Ungated\n"}),
+        )
+        .await
+        .unwrap();
+    h.core
+        .tool(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "delete", "topic": "ungated"}),
+        )
+        .await
+        .unwrap();
+    h.core
         .tool(bot_scope, "chat_claim", json!({"message_id": msg.id.0}))
         .await
         .unwrap();
@@ -132,134 +149,51 @@ async fn pure_chat_and_knowledge_read_never_ask_for_approval() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn knowledge_write_and_delete_wait_for_approval_and_fail_closed() {
+async fn knowledge_write_and_delete_run_without_approval() {
     let mut h = Harness::new().await;
-    let root = temp_root("knowledge");
+    let root = temp_root("knowledge-ungated");
     give_project_a_folder(&h, &root).await;
     let bot = h.agent("bot", script(json!({"turns": []}))).await;
     let bot_scope = scope(&h, bot.id);
-    let note = root.join(".chaos/knowledge/strm-923.md");
+    let note = root.join(".chaos/knowledge/ungated.md");
 
-    // Reject: no file is written, the tool fails, and Denied is recorded.
-    let core = h.core.clone();
-    let write = tokio::spawn(async move {
-        core.tool(
-            bot_scope,
-            "chat_knowledge",
-            json!({"op": "write", "topic": "strm-923", "body": "# Note\nbody\n"}),
-        )
-        .await
-    });
-    let event = h
-        .wait_for("knowledge write approval", |e| {
-            approval_request(e).is_some()
-        })
-        .await;
-    let request = approval_request(&event).unwrap().clone();
-    assert_eq!(
-        request.provider,
-        ApprovalProvider::Other("chat_mcp".into()),
-        "first-party tool approvals have their own provider key"
-    );
-    assert_eq!(request.operation.action.as_ref(), "chat_knowledge write");
-    assert_eq!(
-        request.operation.tool_name.as_deref(),
-        Some("chat_knowledge")
-    );
-    assert!(
-        request
-            .operation
-            .summary
-            .as_deref()
-            .unwrap()
-            .contains("strm-923"),
-        "summary: {:?}",
-        request.operation.summary
-    );
-    assert_eq!(
-        request.operation.arguments.as_ref().unwrap()["op"],
-        json!("write")
-    );
-    assert_eq!(
-        request.choices,
-        ApprovalChoices::DecisionVocabulary {
-            decisions: vec!["reject".into(), "once".into()],
-            raw: None,
-        }
-    );
-    h.core
-        .resolve_approval(&request.cc_request_id, "reject")
-        .unwrap();
-    let err = write.await.unwrap().unwrap_err();
-    assert!(err.contains("approval denied"), "error was: {err}");
-    assert!(!note.exists(), "a rejected write must not touch disk");
-    assert_eq!(
-        h.core
-            .approval_outcome(&request.cc_request_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        ApprovalOutcomeState::Denied
-    );
-
-    // Allow once: the write executes and the outcome records the effect.
-    let core = h.core.clone();
-    let write = tokio::spawn(async move {
-        core.tool(
-            bot_scope,
-            "chat_knowledge",
-            json!({"op": "write", "topic": "strm-923", "body": "# Note\nbody\n"}),
-        )
-        .await
-    });
-    let event = h
-        .wait_for("knowledge write approval 2", |e| {
-            approval_request(e).is_some()
-        })
-        .await;
-    let request = approval_request(&event).unwrap().clone();
-    h.core
-        .resolve_approval(&request.cc_request_id, "once")
-        .unwrap();
-    let written = write.await.unwrap().unwrap();
-    assert_eq!(written["ok"], json!(true));
-    assert!(note.exists(), "approved write must land");
-    let outcome = h
+    // Write lands immediately: no broker event and no approval round trip.
+    let written = h
         .core
-        .approval_outcome(&request.cc_request_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(outcome.state, ApprovalOutcomeState::Allowed);
-    assert_eq!(outcome.execution_effect, Some(json!({"executed": true})));
-
-    // Cancel: fail closed, NotSent recorded, the note stays untouched.
-    let core = h.core.clone();
-    let delete = tokio::spawn(async move {
-        core.tool(
+        .tool(
             bot_scope,
             "chat_knowledge",
-            json!({"op": "delete", "topic": "strm-923"}),
+            json!({"op": "write", "topic": "ungated", "body": "# Note\nbody\n"}),
         )
         .await
-    });
-    let event = h
-        .wait_for("knowledge delete approval", |e| {
-            approval_request(e).is_some()
-        })
-        .await;
-    let request = approval_request(&event).unwrap().clone();
-    assert_eq!(request.operation.action.as_ref(), "chat_knowledge delete");
-    h.core.cancel_approval(&request.cc_request_id).unwrap();
-    let err = delete.await.unwrap().unwrap_err();
-    assert!(err.contains("approval not granted"), "error was: {err}");
-    assert!(note.exists(), "a cancelled delete must not remove the note");
-    assert_eq!(
-        h.core
-            .approval_outcome(&request.cc_request_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        ApprovalOutcomeState::NotSent
+        .unwrap();
+    assert_eq!(written["ok"], json!(true));
+    assert!(note.exists(), "ungated write must land on disk");
+
+    // A rewrite and delete are equally direct peer operations.
+    h.core
+        .tool(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "write", "topic": "ungated", "body": "# Note\nv2\n"}),
+        )
+        .await
+        .unwrap();
+    h.core
+        .tool(
+            bot_scope,
+            "chat_knowledge",
+            json!({"op": "delete", "topic": "ungated"}),
+        )
+        .await
+        .unwrap();
+    assert!(!note.exists(), "ungated delete must remove the note");
+
+    h.drain();
+    assert!(
+        !h.seen.iter().any(|e| approval_request(e).is_some()),
+        "knowledge writes/deletes must not raise approval requests: {:#?}",
+        h.seen
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -393,7 +327,7 @@ async fn closing_a_session_cancels_its_pending_tool_approval() {
         .agent(
             "bot",
             script(json!({"turns": [{"steps": [
-                {"mcp": {"tool": "chat_knowledge", "args": {"op": "write", "topic": "retired", "body": "# Retired\n"}}}
+                {"mcp": {"tool": "chat_worktree", "args": {}}}
             ]}]})),
         )
         .await;
@@ -427,8 +361,8 @@ async fn closing_a_session_cancels_its_pending_tool_approval() {
         "a retired session's approval must not remain pending"
     );
     assert!(
-        !root.join(".chaos/knowledge/retired.md").exists(),
-        "a cancelled tool call must not execute"
+        !root.join(".chaos/worktrees").exists(),
+        "a cancelled worktree approval must not create a checkout"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
