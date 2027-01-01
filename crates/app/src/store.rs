@@ -100,6 +100,8 @@ impl EventSink for Context<'_, ChatStore> {
 /// sidebar's visible "blocked" signal: an outcome is not just bookkeeping.
 #[derive(Clone, Debug)]
 pub struct ApprovalNotice {
+    /// The core request id, so a row can be dismissed individually (STRM-1118).
+    pub request_id: Arc<str>,
     pub state: ApprovalOutcomeState,
     pub error: Option<Arc<str>>,
 }
@@ -975,6 +977,42 @@ impl ChatStore {
     /// Recent approvals that blocked an operation, newest first (STRM-612).
     pub fn approval_notices(&self) -> &[ApprovalNotice] {
         &self.approval_notices
+    }
+
+    /// Removes one blocked-approval row from the sidebar (STRM-1118). The
+    /// outcome stays recorded in core; this only clears the view. Returns
+    /// whether a row was removed.
+    pub fn dismiss_approval_notice(&mut self, request_id: &str) -> bool {
+        let before = self.approval_notices.len();
+        self.approval_notices
+            .retain(|notice| notice.request_id.as_ref() != request_id);
+        self.approval_notices.len() != before
+    }
+
+    /// Clears every blocked-approval row from the sidebar (STRM-1118).
+    /// Returns whether there was anything to clear.
+    pub fn clear_approval_notices(&mut self) -> bool {
+        let had = !self.approval_notices.is_empty();
+        self.approval_notices.clear();
+        had
+    }
+
+    /// Seeds one sidebar notice in tests without an attached core (STRM-1118).
+    #[cfg(test)]
+    pub(crate) fn push_approval_notice_for_test(
+        &mut self,
+        request_id: &str,
+        state: ApprovalOutcomeState,
+        error: Option<&str>,
+    ) {
+        self.approval_notices.insert(
+            0,
+            ApprovalNotice {
+                request_id: Arc::from(request_id),
+                state,
+                error: error.map(Arc::from),
+            },
+        );
     }
 
     fn approval_source(&self, channel: ct::ChannelId) -> (Arc<str>, Arc<str>) {
@@ -5442,6 +5480,7 @@ impl ChatStore {
                     self.approval_notices.insert(
                         0,
                         ApprovalNotice {
+                            request_id: outcome.cc_request_id.0.clone(),
                             state: outcome.state,
                             error: outcome.error.clone(),
                         },
@@ -7012,6 +7051,60 @@ mod apply_core_event_tests {
     }
 
     #[test]
+    fn blocked_approval_notices_can_be_dismissed_or_cleared() {
+        use chaos_core::approval::{ApprovalId, ApprovalOutcome};
+
+        let app_channel = Id(10);
+        let mut store = store_with_main(app_channel);
+        let mut sink = Sink::default();
+        let mut state = ApplyState::default();
+        let agent_ids = HashSet::new();
+        let ctx = ApplyCtx {
+            main: ct::ChannelId(1),
+            human: ct::MemberId(1),
+            app_channel,
+            agents: &[],
+            agent_ids: &agent_ids,
+        };
+        let outcome = |id: &str, st| {
+            CoreEvent::ApprovalOutcome(ApprovalOutcome {
+                cc_request_id: ApprovalId(Arc::from(id)),
+                state: st,
+                provider_reply: None,
+                execution_effect: None,
+                error: None,
+                recorded_at: None,
+            })
+        };
+        apply(
+            &mut store,
+            &mut sink,
+            outcome("deny", ApprovalOutcomeState::Denied),
+            &ctx,
+            &mut state,
+        );
+        apply(
+            &mut store,
+            &mut sink,
+            outcome("lost", ApprovalOutcomeState::NotSent),
+            &ctx,
+            &mut state,
+        );
+        assert_eq!(store.approval_notices().len(), 2);
+
+        // Dismissing one row keeps the others, and does so by request id
+        // rather than by list position (STRM-1118).
+        assert!(store.dismiss_approval_notice("lost"));
+        assert_eq!(store.approval_notices().len(), 1);
+        assert_eq!(store.approval_notices()[0].request_id.as_ref(), "deny");
+        assert!(!store.dismiss_approval_notice("lost"));
+
+        assert!(store.clear_approval_notices());
+        assert!(store.approval_notices().is_empty());
+        assert!(!store.clear_approval_notices());
+    }
+
+    #[test]
     fn message_appends_and_maps_author_stance_and_time() {
         let app_channel = Id(10);
         let main = ct::ChannelId(1);
@@ -8478,6 +8571,7 @@ mod apply_core_event_tests {
     #[test]
     fn sent_outcome_does_not_claim_failure() {
         let notice = ApprovalNotice {
+            request_id: Arc::from("req-1"),
             state: ApprovalOutcomeState::Sent,
             error: None,
         };

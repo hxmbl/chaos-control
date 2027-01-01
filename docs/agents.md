@@ -702,7 +702,8 @@ cannot overwrite it.
   unresolved decision or an invalid choice fails closed without a reply.
   Outcomes are persisted in the `approval_outcomes` table of split `core.db`
   and reloaded at startup; dismissed/denied/no-reply/failed outcomes are shown
-  in the right sidebar ("Blocked approvals"), bounded to the eight most recent.
+  in the right sidebar ("Blocked approvals"), bounded to the eight most recent,
+  and can be dismissed one at a time or cleared from the sidebar (STRM-1118).
 - **Native OpenCode v2 questions are declined, not displayed.** The provider's
   `question` tool is implemented as a form: the server emits `form.created` on
   `/api/event` and the tool waits for `POST /api/session/{id}/form/{id}/reply`.

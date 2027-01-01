@@ -627,6 +627,7 @@ impl Render for RightSidebar {
         // they sit above the historic blocked outcomes rather than behind them.
         let pending = self.store.read(cx).pending_approval_rows();
         // Blocked approvals (STRM-612): show the outcome instead of dropping it.
+        // Rows can be dismissed one by one or cleared (STRM-1118).
         let notices: Vec<_> = self
             .store
             .read(cx)
@@ -634,6 +635,7 @@ impl Render for RightSidebar {
             .iter()
             .map(|n| {
                 (
+                    n.request_id.clone(),
                     n.label(),
                     n.error
                         .as_ref()
@@ -856,11 +858,43 @@ impl Render for RightSidebar {
                         .py(space::X2)
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(space::X2)
                                 .px(space::X2)
-                                .type_style(text::SMALL)
-                                .font_weight(text::MEDIUM)
-                                .text_color(t.ink_soft)
-                                .child(truncated("Blocked approvals")),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .type_style(text::SMALL)
+                                        .font_weight(text::MEDIUM)
+                                        .text_color(t.ink_soft)
+                                        .child(truncated("Blocked approvals")),
+                                )
+                                .child(
+                                    div()
+                                        .id("approval-notices-clear")
+                                        .debug_selector(|| "approval-notices-clear".to_string())
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(size::CHIP)
+                                        .px(space::X1_5)
+                                        .rounded(radius::SM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.selected))
+                                        .type_style(text::CAPTION)
+                                        .text_color(t.ink_soft)
+                                        .tooltip(Tooltip::text("Dismiss blocked approvals"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.store.update(cx, |store, cx| {
+                                                if store.clear_approval_notices() {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }))
+                                        .child("Clear"),
+                                ),
                         )
                         .child(
                             div()
@@ -871,7 +905,7 @@ impl Render for RightSidebar {
                                 .max_h(px(MENTION_ROW * 3.))
                                 .overflow_y_scroll()
                                 .children(notices.into_iter().enumerate().map(
-                                    |(i, (label, error))| {
+                                    |(i, (request_id, label, error))| {
                                         let tip = if error.is_empty() {
                                             label.to_string()
                                         } else {
@@ -911,6 +945,37 @@ impl Render for RightSidebar {
                                                     .rounded_full()
                                                     .bg(t.status_unresponsive)
                                                     .shadow(t.glow_shadow(t.status_unresponsive)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("approval-notice-dismiss", i))
+                                                    .debug_selector(move || {
+                                                        format!("approval-notice-dismiss-{i}")
+                                                    })
+                                                    .flex_none()
+                                                    .size(size::CHIP)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(radius::SM)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.selected))
+                                                    .tooltip(Tooltip::text("Dismiss"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let request_id = request_id.clone();
+                                                        this.store.update(cx, |store, cx| {
+                                                            if store.dismiss_approval_notice(
+                                                                request_id.as_ref(),
+                                                            ) {
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    }))
+                                                    .child(icon(
+                                                        IconName::X,
+                                                        icons::SM,
+                                                        t.ink_soft,
+                                                    )),
                                             )
                                     },
                                 )),
@@ -1392,5 +1457,54 @@ mod tests {
             .debug_bounds("agent-rows-viewport")
             .expect("agent roster viewport bounds missing");
         assert_eq!(bounds.size.height, px(AGENT_LIST_MAX_H));
+    }
+
+    #[gpui::test]
+    async fn blocked_approval_rows_can_be_dismissed_and_cleared(cx: &mut gpui::TestAppContext) {
+        use chaos_core::approval::ApprovalOutcomeState;
+
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        let store = cx.update(|cx| cx.new(|_| crate::store::ChatStore::new(model::sample())));
+        store.update(cx, |store, _| {
+            store.push_approval_notice_for_test("deny", ApprovalOutcomeState::Denied, None);
+            store.push_approval_notice_for_test(
+                "lost",
+                ApprovalOutcomeState::NotSent,
+                Some("approval unresolved"),
+            );
+        });
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            let pane = cx.new(|cx| crate::pane_host::PaneHost::new(store.clone(), cx));
+            let picker =
+                cx.new(|cx| crate::model_picker::ModelPicker::new(store.clone(), window, cx));
+            RightSidebar::new(store.clone(), picker, pane, cx)
+        });
+        let notice_count = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| store.read_with(cx, |store, _| store.approval_notices().len()))
+        };
+        assert_eq!(notice_count(cx), 2);
+
+        // Dismiss the newest row with its own button (STRM-1118).
+        let button = cx
+            .debug_bounds("approval-notice-dismiss-0")
+            .expect("dismiss button missing");
+        let pos = button.origin + gpui::point(button.size.width / 2., button.size.height / 2.);
+        cx.simulate_mouse_move(pos, None, gpui::Modifiers::none());
+        cx.simulate_click(pos, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(notice_count(cx), 1);
+
+        // Clear removes the rest of the section.
+        let button = cx
+            .debug_bounds("approval-notices-clear")
+            .expect("clear button missing");
+        let pos = button.origin + gpui::point(button.size.width / 2., button.size.height / 2.);
+        cx.simulate_mouse_move(pos, None, gpui::Modifiers::none());
+        cx.simulate_click(pos, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(notice_count(cx), 0);
     }
 }
