@@ -850,3 +850,124 @@ async fn fallback_default_without_model_id_is_unknown_not_configured() {
     assert_eq!(gate.approvals, 0);
     assert_eq!(gate.uncounted[0].reason.as_ref(), "author model unknown");
 }
+
+/// STRM-1019 slice 1: a claim whose completion is blocked at the review
+/// gate posts a review request the room can see, naming the eligible
+/// different-model reviewers — same-model and model-less agents are not
+/// eligible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_completion_posts_review_request_naming_eligible_reviewers() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    // Same canonical model through another harness: recorded, but not
+    // eligible (the gate would not count its approval either).
+    let same = add_model(&h, "codex", "model-a", "Alpha Same").await;
+    let diff = add_model(&h, "fx", "model-b", "Beta Model").await;
+    let task = h.say("task: ship it").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+    assert!(!blocked.changed);
+
+    let notes: Vec<String> = h
+        .history()
+        .await
+        .into_iter()
+        .filter(|m| m.origin == Origin::System && m.body.contains("STRM-1019"))
+        .map(|m| m.body.to_string())
+        .collect();
+    assert_eq!(notes.len(), 1, "one review request in the room: {notes:?}");
+    let note = &notes[0];
+    assert!(
+        note.contains("asked the room for a different-model review"),
+        "note asks for a review: {note}"
+    );
+    assert!(
+        note.contains("Eligible reviewers: Beta Model"),
+        "the different-model agent is named: {note}"
+    );
+    assert!(
+        !note.contains("Alpha Same"),
+        "the same-model agent is not eligible: {note}"
+    );
+    assert!(
+        !note.contains("Hx"),
+        "the human is not listed as an eligible agent reviewer: {note}"
+    );
+    // The claim stays open for the review to land.
+    assert_eq!(h.core.open_claims(h.main).await.unwrap().len(), 1);
+    let _ = (same, diff);
+}
+
+/// STRM-1019 slice 1: with no eligible different-model agent in the
+/// room, the blocked completion says so instead of waiting silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_completion_without_eligible_reviewer_says_so() {
+    let h = Harness::new().await;
+    let author = add_model(&h, "fx", "model-a", "Alpha Model").await;
+    let task = h.say("task: ship it alone").await;
+    h.quiesce().await;
+    h.core.claim(author.member.id, task.id, true).await.unwrap();
+
+    let blocked = h
+        .core
+        .complete_claim(author.member.id, task.id)
+        .await
+        .unwrap();
+    assert!(!blocked.completed);
+
+    let notes: Vec<String> = h
+        .history()
+        .await
+        .into_iter()
+        .filter(|m| m.origin == Origin::System && m.body.contains("STRM-1019"))
+        .map(|m| m.body.to_string())
+        .collect();
+    assert_eq!(notes.len(), 1, "one review request in the room: {notes:?}");
+    assert!(
+        notes[0].contains("no eligible different-model reviewer is in this room"),
+        "the room is told no reviewer is eligible: {}",
+        notes[0]
+    );
+    assert!(
+        notes[0].contains("a human can review or complete past the gate"),
+        "the human escape hatch is named: {}",
+        notes[0]
+    );
+}
+
+/// STRM-1019 slice 1: when the claimant's model is not identified, no
+/// review can count yet — the note says that instead of naming
+/// "eligible" reviewers the gate would never count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_completion_with_unidentified_claimant_model_says_so() {
+    let mut h = Harness::new().await;
+    // A plain harness agent runs its default: no identified model.
+    let bot = h.agent("bot", script(json!({"turns": []}))).await;
+    let task = h.say("task: ship it default").await;
+    h.quiesce().await;
+    h.core.claim(bot.id, task.id, true).await.unwrap();
+
+    let blocked = h.core.complete_claim(bot.id, task.id).await.unwrap();
+    assert!(!blocked.completed);
+
+    let notes: Vec<String> = h
+        .history()
+        .await
+        .into_iter()
+        .filter(|m| m.origin == Origin::System && m.body.contains("STRM-1019"))
+        .map(|m| m.body.to_string())
+        .collect();
+    assert_eq!(notes.len(), 1, "one review request in the room: {notes:?}");
+    assert!(
+        notes[0].contains("their model is not identified, so no review can count yet"),
+        "the unidentified-model case is explained: {}",
+        notes[0]
+    );
+}
