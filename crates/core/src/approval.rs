@@ -260,6 +260,7 @@ impl ApprovalChoices {
 /// them to a provider-honored one-time choice before any adapter sees them.
 pub const GRANT_ONCE: &str = "grant:once";
 pub const GRANT_SESSION: &str = "grant:session";
+pub const GRANT_COMMAND_FAMILY_SESSION: &str = "grant:command-family-session";
 pub const GRANT_ALWAYS: &str = "grant:always";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,11 +271,11 @@ pub struct CardChoice {
 
 /// The choices an approval card offers (STRM-1012).
 ///
-/// A grantable request offers allow once / session / always plus the
-/// provider's reject choice: session and always are remembered by Chaos
-/// Control and the harness gets a one-time answer. Everything else (protected
-/// paths, delegated work) shows only the provider's one-time choices, so it
-/// asks every time.
+/// A grantable request offers allow once / exact-session / command-family /
+/// always plus the provider's reject choice: session, family and always grants
+/// are remembered by Chaos Control and the harness gets a one-time answer.
+/// Everything else (protected paths, delegated work) shows only the provider's
+/// one-time choices, so it asks every time.
 pub fn card_choices(request: &ApprovalRequest) -> Vec<CardChoice> {
     if request.grantable {
         let mut choices = vec![
@@ -286,11 +287,17 @@ pub fn card_choices(request: &ApprovalRequest) -> Vec<CardChoice> {
                 id: Arc::from(GRANT_SESSION),
                 label: Arc::from("Allow for this session"),
             },
-            CardChoice {
-                id: Arc::from(GRANT_ALWAYS),
-                label: Arc::from("Always allow (Chaos Control rule)"),
-            },
         ];
+        if let Some(pattern) = crate::approval_rules::command_family_pattern(request) {
+            choices.push(CardChoice {
+                id: Arc::from(GRANT_COMMAND_FAMILY_SESSION),
+                label: Arc::from(format!("Allow this command family ({pattern})")),
+            });
+        }
+        choices.push(CardChoice {
+            id: Arc::from(GRANT_ALWAYS),
+            label: Arc::from("Always allow (Chaos Control rule)"),
+        });
         if let Some(reject) = request.choices.reject_choice() {
             choices.push(CardChoice {
                 id: reject.clone(),

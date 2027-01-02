@@ -21,7 +21,8 @@ use crate::{
     approval::{
         ApprovalBroker, ApprovalBrokerError, ApprovalDecision, ApprovalDecisionKind, ApprovalId,
         ApprovalOutcome, ApprovalOutcomeState, ApprovalProvider, ApprovalRequest,
-        ApprovalResolution, ApprovalScope, GRANT_ALWAYS, GRANT_ONCE, GRANT_SESSION,
+        ApprovalResolution, ApprovalScope, GRANT_ALWAYS, GRANT_COMMAND_FAMILY_SESSION, GRANT_ONCE,
+        GRANT_SESSION,
     },
     approval_rules::{self, ApprovalRule, RuleAction, RuleDecision, RuleHit, RuleScope, RuleSpec},
     engine::{
@@ -781,7 +782,11 @@ impl RuntimeApprovalBroker {
             .clone();
         // Map the card/API choice to a provider-honored one-time choice and
         // decide whether a Chaos Control rule is remembered (STRM-925).
-        let mut new_rule: Option<(RuleAction, RuleScope)> = None;
+        enum RememberedGrant {
+            Exact,
+            CommandFamily,
+        }
+        let mut new_rule: Option<(RuleAction, RuleScope, RememberedGrant)> = None;
         let mapped: Arc<str> = if request.grantable {
             match choice {
                 GRANT_ONCE => request
@@ -789,14 +794,33 @@ impl RuntimeApprovalBroker {
                     .allow_once_choice()
                     .ok_or_else(|| "provider offered no one-time allow choice".to_string())?,
                 GRANT_SESSION => {
-                    new_rule = Some((RuleAction::Allow, RuleScope::Session));
+                    new_rule = Some((
+                        RuleAction::Allow,
+                        RuleScope::Session,
+                        RememberedGrant::Exact,
+                    ));
+                    request
+                        .choices
+                        .allow_once_choice()
+                        .ok_or_else(|| "provider offered no one-time allow choice".to_string())?
+                }
+                GRANT_COMMAND_FAMILY_SESSION => {
+                    // Validate that a safe family pattern exists before answering.
+                    approval_rules::command_family_pattern(&request).ok_or_else(|| {
+                        "this command cannot be generalized into a command-family rule".to_string()
+                    })?;
+                    new_rule = Some((
+                        RuleAction::Allow,
+                        RuleScope::Session,
+                        RememberedGrant::CommandFamily,
+                    ));
                     request
                         .choices
                         .allow_once_choice()
                         .ok_or_else(|| "provider offered no one-time allow choice".to_string())?
                 }
                 GRANT_ALWAYS => {
-                    new_rule = Some((RuleAction::Allow, RuleScope::Agent));
+                    new_rule = Some((RuleAction::Allow, RuleScope::Agent, RememberedGrant::Exact));
                     request
                         .choices
                         .allow_once_choice()
@@ -805,14 +829,14 @@ impl RuntimeApprovalBroker {
                 other if request.choices.is_always_choice(other) => {
                     // A harness's own "always": CC remembers it as a rule and
                     // answers the harness with a one-time allow.
-                    new_rule = Some((RuleAction::Allow, RuleScope::Agent));
+                    new_rule = Some((RuleAction::Allow, RuleScope::Agent, RememberedGrant::Exact));
                     request
                         .choices
                         .allow_once_choice()
                         .ok_or_else(|| "provider offered no one-time allow choice".to_string())?
                 }
                 other if request.choices.is_reject_always_choice(other) => {
-                    new_rule = Some((RuleAction::Deny, RuleScope::Agent));
+                    new_rule = Some((RuleAction::Deny, RuleScope::Agent, RememberedGrant::Exact));
                     request
                         .choices
                         .reject_once_choice()
@@ -824,7 +848,11 @@ impl RuntimeApprovalBroker {
                 }
             }
         } else {
-            if choice == GRANT_ONCE || choice == GRANT_SESSION || choice == GRANT_ALWAYS {
+            if choice == GRANT_ONCE
+                || choice == GRANT_SESSION
+                || choice == GRANT_COMMAND_FAMILY_SESSION
+                || choice == GRANT_ALWAYS
+            {
                 return Err("this request always asks: no session or lasting grant applies".into());
             }
             if !request.choices.contains_choice(choice) {
@@ -850,8 +878,13 @@ impl RuntimeApprovalBroker {
         };
         let decided_at = self.clock.now();
         let rule = match new_rule {
-            Some((action, scope)) => {
+            Some((action, scope, RememberedGrant::Exact)) => {
                 let spec = approval_rules::rule_spec_from_request(action, scope, &request)?;
+                Some(spec.into_rule(decided_at))
+            }
+            Some((action, scope, RememberedGrant::CommandFamily)) => {
+                let spec =
+                    approval_rules::command_family_rule_spec_from_request(action, scope, &request)?;
                 Some(spec.into_rule(decided_at))
             }
             None => None,

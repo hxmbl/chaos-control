@@ -582,6 +582,138 @@ pub fn rule_spec_from_request(
     Ok(spec)
 }
 
+/// Builds the conservative prefix pattern used by the approval card's
+/// "command family" grant (STRM-1145).
+///
+/// The pattern is deliberately narrower than a general prefix rule: it only
+/// covers one simple command segment with no redirect or shell chain, uses the
+/// first executable token, and refuses commands whose broad family would be
+/// obviously unsafe. The generated pattern is then run through the same
+/// segment-aware matcher used for stored rules.
+pub fn command_family_pattern(request: &ApprovalRequest) -> Option<String> {
+    let command = extract_command(request)?;
+    command_family_pattern_from_command(&command)
+}
+
+pub fn command_family_pattern_from_command(command: &str) -> Option<String> {
+    let segments = command_segments(command)?;
+    if segments.len() != 1 {
+        return None;
+    }
+    let segment = &segments[0];
+    let (base, redirects) = parse_redirects(segment)?;
+    if !redirects.is_empty() {
+        return None;
+    }
+
+    let mut words = base.split_whitespace();
+    let executable = words.next()?;
+    // A bare executable has no variants for a family pattern to cover; the
+    // exact session/always choices already handle that case.
+    words.next()?;
+
+    let has_unstable_executable_char = executable.chars().any(|c| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '$' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '='
+        )
+    });
+    if command_family_executable_is_unsafe(executable) || has_unstable_executable_char {
+        return None;
+    }
+
+    let pattern = format!("{executable} *");
+    command_matches_pattern(&pattern, command).then_some(pattern)
+}
+
+/// Builds a card grant spec that remembers a command-family pattern rather
+/// than the exact command text.
+pub fn command_family_rule_spec_from_request(
+    action: RuleAction,
+    scope: RuleScope,
+    request: &ApprovalRequest,
+) -> Result<RuleSpec, String> {
+    let pattern = command_family_pattern(request).ok_or_else(|| {
+        "this command cannot be safely generalized into a command-family rule".to_string()
+    })?;
+    let mut spec = rule_spec_from_request(action, scope, request)?;
+    spec.command_exact = None;
+    spec.command_pattern = Some(pattern);
+    validate_spec(&spec)?;
+    Ok(spec)
+}
+
+fn command_family_executable_name(executable: &str) -> &str {
+    executable.rsplit(['/', '\\']).next().unwrap_or(executable)
+}
+
+fn command_family_executable_is_unsafe(executable: &str) -> bool {
+    let name = command_family_executable_name(executable);
+    if name.starts_with("mkfs") {
+        return true;
+    }
+    matches!(
+        name,
+        "rm" | "rmdir"
+            | "shred"
+            | "unlink"
+            | "sudo"
+            | "su"
+            | "doas"
+            | "pkexec"
+            | "dd"
+            | "fdisk"
+            | "parted"
+            | "diskutil"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "chattr"
+            | "mv"
+            | "cp"
+            | "install"
+            | "tee"
+            | "truncate"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "eval"
+            | "exec"
+            | "source"
+            | "."
+            | "env"
+            | "xargs"
+            | "time"
+            | "timeout"
+            | "nice"
+            | "nohup"
+            | "python"
+            | "python2"
+            | "python3"
+            | "node"
+            | "nodejs"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "deno"
+            | "bun"
+            | "osascript"
+            | "curl"
+            | "wget"
+            | "nc"
+            | "ncat"
+            | "scp"
+            | "sftp"
+            | "rsync"
+            | "ssh"
+    )
+}
+
 /// The exact command an approval request carries, when exposed.
 pub fn extract_command(request: &ApprovalRequest) -> Option<String> {
     if let Some(command) = command_from_arguments(request.operation.arguments.as_ref()) {
@@ -1511,6 +1643,84 @@ mod tests {
             )
             .unwrap_err(),
             "this request always asks: it cannot be remembered"
+        );
+    }
+
+    #[test]
+    fn command_family_patterns_are_conservative_prefixes() {
+        for (command, expected) in [
+            ("cargo test --all", "cargo *"),
+            ("git status --short", "git *"),
+            ("/usr/bin/git diff --stat", "/usr/bin/git *"),
+        ] {
+            assert_eq!(
+                command_family_pattern_from_command(command).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
+
+        for command in [
+            "cargo",
+            "cargo test && rm -rf /tmp/x",
+            "cargo test | grep fail",
+            "cargo test > /tmp/out",
+            "cargo test 2>&1",
+            "FOO=1 cargo test",
+            "rm -rf /tmp/x",
+            "/bin/rm -rf /tmp/x",
+            "sudo cargo test",
+            "bash -c 'cargo test'",
+            "python3 script.py",
+        ] {
+            assert_eq!(
+                command_family_pattern_from_command(command),
+                None,
+                "{command} must not offer a broad family grant"
+            );
+        }
+    }
+
+    #[test]
+    fn card_command_family_spec_uses_pattern_not_exact_text() {
+        let command = request(
+            "acp_permission",
+            Some("cargo test --all"),
+            Some(PathApprovalReason::UnclassifiedOperation),
+        );
+        let spec =
+            command_family_rule_spec_from_request(RuleAction::Allow, RuleScope::Session, &command)
+                .unwrap();
+        assert_eq!(spec.scope, RuleScope::Session);
+        assert_eq!(spec.command_exact, None);
+        assert_eq!(spec.command_pattern.as_deref(), Some("cargo *"));
+        assert_eq!(spec.source, "card");
+
+        let rule = spec.into_rule(1);
+        assert!(rule.matches(&request(
+            "acp_permission",
+            Some("cargo clippy --all-targets"),
+            Some(PathApprovalReason::UnclassifiedOperation),
+        )));
+        assert!(!rule.matches(&request(
+            "acp_permission",
+            Some("cargo test && rm -rf /"),
+            Some(PathApprovalReason::UnclassifiedOperation),
+        )));
+
+        let unsafe_command = request(
+            "acp_permission",
+            Some("rm -rf /tmp/strm-1145"),
+            Some(PathApprovalReason::UnclassifiedOperation),
+        );
+        assert!(
+            command_family_rule_spec_from_request(
+                RuleAction::Allow,
+                RuleScope::Session,
+                &unsafe_command
+            )
+            .is_err(),
+            "unsafe commands must not become family rules"
         );
     }
 

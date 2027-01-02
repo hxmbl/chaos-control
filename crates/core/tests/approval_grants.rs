@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use chaos_core::{
-    approval::{ApprovalRequest, card_choices, exact_step},
+    approval::{ApprovalRequest, GRANT_COMMAND_FAMILY_SESSION, card_choices, exact_step},
     approval_rules::{RuleAction, RuleScope},
     engine::CoreEvent,
 };
@@ -124,6 +124,81 @@ async fn card_session_grant_answers_once_then_reuses_the_rule_without_prompting(
         "session grant must not prompt again: {:#?}",
         h.seen
     );
+    let hits = h.core.approval_rule_hits().await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].rule_id, rules[0].id);
+    assert_eq!(hits[0].action, RuleAction::Allow);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn card_command_family_grant_remembers_prefix_and_allows_variant() {
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [
+                {"steps": [
+                    permission_kind("Git status", "execute", "Bash", json!({"command": "git status --short"})),
+                    {"text": "Status shown."}
+                ]},
+                {"steps": [
+                    permission_kind("Git diff", "execute", "Bash", json!({"command": "git diff --stat"})),
+                    {"text": "Diff shown."}
+                ]}
+            ]})),
+        )
+        .await;
+
+    h.say("@bot show git status").await;
+    let asked = h
+        .wait_for(
+            "approval asked",
+            |e| matches!(e, CoreEvent::ApprovalRequested(a) if a.agent == bot.id),
+        )
+        .await;
+    let request = approval_request(&asked).unwrap().clone();
+    let ids: Vec<String> = card_choices(&request)
+        .into_iter()
+        .map(|c| c.id.to_string())
+        .collect();
+    assert!(
+        ids.contains(&GRANT_COMMAND_FAMILY_SESSION.to_string()),
+        "command family choice must be offered for a simple command: {ids:?}"
+    );
+    let family_label = card_choices(&request)
+        .into_iter()
+        .find_map(|choice| {
+            (choice.id.as_ref() == GRANT_COMMAND_FAMILY_SESSION).then_some(choice.label)
+        })
+        .expect("family choice");
+    assert!(family_label.contains("git *"), "{family_label}");
+
+    h.core
+        .resolve_approval(&request.cc_request_id, GRANT_COMMAND_FAMILY_SESSION)
+        .unwrap();
+    let outcomes = wait_outcomes(&h, "bot", 1).await;
+    assert_eq!(outcomes.len(), 1, "harness received the one-time allow");
+
+    let rules = h.core.approval_rules().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].action, RuleAction::Allow);
+    assert_eq!(rules[0].scope, RuleScope::Session);
+    assert_eq!(rules[0].command_exact, None);
+    assert_eq!(rules[0].command_pattern.as_deref(), Some("git *"));
+    assert_eq!(rules[0].source, "card");
+
+    h.drain();
+    h.say("@bot show the diff stat").await;
+    let outcomes = wait_outcomes(&h, "bot", 2).await;
+    assert_eq!(outcomes.len(), 2, "pattern rule sends a second allow");
+    assert!(
+        !h.seen
+            .iter()
+            .any(|e| approval_request(e).is_some_and(|r| r.agent == bot.id)),
+        "same command family must not prompt again: {:#?}",
+        h.seen
+    );
+
     let hits = h.core.approval_rule_hits().await.unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].rule_id, rules[0].id);

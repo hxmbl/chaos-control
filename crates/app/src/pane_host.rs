@@ -1477,7 +1477,7 @@ fn approval_text(q: &model::ApprovalQuestion) -> String {
     }
     if q.grantable {
         text.push_str(
-            "\n\nAllow once answers this request only. Allow for this session or Always allow stores a Chaos Control rule (visible and revocable in Settings) and gives the harness a one-time answer. Cancel sends no reply.",
+            "\n\nAllow once answers this request only. Allow for this session remembers this exact command; the command-family choice remembers a conservative prefix for same-shape commands in this session; Always allow stores an agent-scoped rule. Stored rules are visible and revocable in Settings, deny/ask and protected-path rules still win, and the harness receives a one-time answer. Cancel sends no reply.",
         );
     } else {
         text.push_str(
