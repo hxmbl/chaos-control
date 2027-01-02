@@ -837,6 +837,64 @@ async fn permission_chat_tool_is_auto_allowed_with_server_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_chat_tool_without_server_session_is_auto_allowed_once() {
+    // Most harnesses ask on every MCP call and offer no
+    // `allow_server_session` option; answer their one-time allow instead of
+    // carding the user for Chaos's own chat tools (Hx #2209).
+    let mut h = Harness::new().await;
+    let bot = h
+        .agent(
+            "bot",
+            script(json!({"turns": [{"steps": [
+                {"permission_kind": {
+                    "title": "Call chat_context",
+                    "kind": "other",
+                    "name": "mcp__chaos-control__chat_context",
+                    "server_session": false
+                }},
+                {"text": "Read the room."}
+            ]}]})),
+        )
+        .await;
+    let ping = h.say("@bot check the room").await;
+    h.until("settled", |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM batches WHERE state = 'settled'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        h.obligation(bot.id, ping.id).await,
+        Some(ObligationState::Ignored)
+    );
+    let outcomes = h
+        .fake("bot")
+        .observed
+        .lock()
+        .unwrap()
+        .permission_outcomes
+        .clone();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["outcome"]["outcome"], json!("selected"));
+    assert_eq!(
+        outcomes[0]["outcome"]["optionId"],
+        json!("allow"),
+        "{}",
+        outcomes[0]
+    );
+    assert!(
+        !h.seen
+            .iter()
+            .any(|e| matches!(e, CoreEvent::ApprovalRequested(_))),
+        "chat tools must not ask"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_chat_tool_name_with_edit_kind_is_still_asked() {
     // An edit-kind ask is never auto-answered by name alone (STRM-944 review):
     // exec/edit prompts stay on the broker/mode rules.

@@ -1151,12 +1151,17 @@ fn v1_is_mcp_origin(req: &v1::RequestPermissionRequest) -> bool {
     is_mcp_tool_name(req.tool_call.fields.name.as_deref())
 }
 
-/// Answers a permission ask for a `mcp__chaos-control__*` tool with the
-/// harness's `allow_server_session` option when it offers one, regardless of
-/// execution mode (STRM-944). Without that option, returns `None` so the
-/// request follows the normal read/broker rules (fail closed). An exec/edit
-/// or file-changing kind is never auto-answered, even with a chat-tool name,
-/// so those prompts stay on the broker/mode rules.
+/// Answers a permission ask for a `mcp__chaos-control__*` tool without
+/// involving the user, regardless of execution mode (STRM-944): with the
+/// harness's `allow_server_session` option when it offers one (Devin), and
+/// otherwise with the recognised one-time allow ([`auto_allow`], allow-once
+/// before allow-always) — most harnesses ask on every MCP call and offer no
+/// server-session option, and carding the human for Chaos Control's own
+/// room tools is exactly the friction Hx flagged (#2209). The chat tools
+/// themselves still run under token scope + domain rules. An exec/edit or
+/// file-changing kind is never auto-answered, even with a chat-tool name,
+/// and an ask with no recognised allow option returns `None` (fail closed
+/// to the broker), so those prompts stay on the broker/mode rules.
 fn v1_chat_tool_allow(req: &v1::RequestPermissionRequest) -> Option<v1::RequestPermissionResponse> {
     if !is_chat_tool_name(req.tool_call.fields.name.as_deref()) {
         return None;
@@ -1169,14 +1174,23 @@ fn v1_chat_tool_allow(req: &v1::RequestPermissionRequest) -> Option<v1::RequestP
     ) {
         return None;
     }
-    req.options
+    if let Some(o) = req
+        .options
         .iter()
         .find(|o| o.option_id.0.as_ref() == ALLOW_SERVER_SESSION_OPTION)
-        .map(|o| {
-            v1::RequestPermissionResponse::new(v1::RequestPermissionOutcome::Selected(
-                v1::SelectedPermissionOutcome::new(o.option_id.clone()),
-            ))
-        })
+    {
+        return Some(v1::RequestPermissionResponse::new(
+            v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(
+                o.option_id.clone(),
+            )),
+        ));
+    }
+    let opts: Vec<OptionKind> = req.options.iter().map(|o| v1_kind(&o.kind)).collect();
+    auto_allow(&opts).map(|ix| {
+        v1::RequestPermissionResponse::new(v1::RequestPermissionOutcome::Selected(
+            v1::SelectedPermissionOutcome::new(req.options[ix].option_id.clone()),
+        ))
+    })
 }
 
 /// The operation kind for a v1 permission ask, preferring the ask's own
@@ -2229,11 +2243,25 @@ mod tests {
             let req = with_server_session(v1_req(name, Some(v1::ToolKind::Other)));
             assert!(v1_chat_tool_allow(&req).is_none(), "{name:?}");
         }
-        // Without allow_server_session the ask falls through to the broker.
+        // Without allow_server_session the recognised one-time allow is
+        // picked instead of carding the user (Hx #2209).
         let req = v1_req(
             Some("mcp__chaos-control__chat_context"),
             Some(v1::ToolKind::Other),
         );
+        let resp = v1_chat_tool_allow(&req).expect("chat tool is auto-allowed once");
+        match resp.outcome {
+            v1::RequestPermissionOutcome::Selected(sel) => {
+                assert_eq!(sel.option_id.0.as_ref(), "allow");
+            }
+            other => panic!("expected Selected, got {other:?}"),
+        }
+        // With no recognised allow option at all it still fails closed.
+        let mut req = v1_req(
+            Some("mcp__chaos-control__chat_context"),
+            Some(v1::ToolKind::Other),
+        );
+        req.options.clear();
         assert!(v1_chat_tool_allow(&req).is_none());
     }
 

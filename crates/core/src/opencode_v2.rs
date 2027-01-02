@@ -826,6 +826,37 @@ async fn answer_frame(inner: Arc<SessionInner>, turn: Option<BatchId>, frame_dat
     }
 }
 
+/// Whether a candidate permission target names one of Chaos Control's own
+/// chat MCP tools. The chat-tools entry this adapter registers is named
+/// `chaos-control-<pid>-<ts>-<seq>` ([`chat_tools_mcp_entry_name`]), so the
+/// target appears as `chaos-control-….chat_send` in `resources` or as
+/// `chaos-control-…_chat_send` in the model-facing tool name (the legacy
+/// ACP-style `mcp__chaos-control__chat_send` is accepted too). The suffix
+/// must be a known chat tool ([`crate::mcp::TOOL_NAMES`]), so another MCP
+/// server that happens to expose e.g. `chat_send` still asks.
+fn chat_mcp_permission_target(candidate: &str) -> bool {
+    if let Some(tool) = candidate.strip_prefix("mcp__chaos-control__") {
+        return crate::mcp::TOOL_NAMES.contains(&tool);
+    }
+    if !candidate.starts_with("chaos-control") {
+        return false;
+    }
+    crate::mcp::TOOL_NAMES.iter().any(|tool| {
+        candidate.ends_with(&format!(".{tool}")) || candidate.ends_with(&format!("_{tool}"))
+    })
+}
+
+/// Whether a native-v2 `permission.asked` frame is for our own chat MCP
+/// tools: an `mcp` action whose `resources` or correlated tool name fingers
+/// a chat tool (see [`chat_mcp_permission_target`]).
+fn is_chat_mcp_permission(action: &str, resources: &[&str], tool_name: Option<&str>) -> bool {
+    if !action.eq_ignore_ascii_case("mcp") {
+        return false;
+    }
+    resources.iter().any(|r| chat_mcp_permission_target(r))
+        || tool_name.is_some_and(chat_mcp_permission_target)
+}
+
 async fn answer_permission(
     inner: Arc<SessionInner>,
     frame_turn: Option<BatchId>,
@@ -938,6 +969,57 @@ async fn answer_permission(
             .get(id.as_ref())
             .cloned()
     });
+    // Our own chat MCP tools never prompt the user (Hx #2209; the ACP
+    // adapters auto-answer the same asks, STRM-944): reply `once` directly
+    // and skip the broker. The predicate requires an `mcp` action naming
+    // our `chaos-control-…` entry and a known chat tool, so shell/file
+    // actions and other MCP servers still go to the broker below. A failed
+    // auto-reply falls through to the broker rather than stalling the ask.
+    let tool_name = source_id.as_ref().and_then(|id| {
+        inner
+            .mapper
+            .lock()
+            .unwrap()
+            .tool_names
+            .get(id.as_ref())
+            .cloned()
+    });
+    let resources: Vec<&str> = data
+        .get("resources")
+        .and_then(|r| r.as_array())
+        .map(|rs| rs.iter().filter_map(|r| r.as_str()).collect())
+        .unwrap_or_default();
+    if is_chat_mcp_permission(action, &resources, tool_name.as_deref()) && !inner.retired() {
+        let path = format!(
+            "/api/session/{}/permission/{request}/reply",
+            inner.session_id
+        );
+        match inner
+            .http
+            .post_json(&path, &serde_json::json!({ "decision": "once" }))
+            .await
+        {
+            Ok(_) => {
+                chaos_log::log(
+                    chaos_log::Level::Debug,
+                    "adapter.opencode_v2",
+                    "chat MCP permission auto-allowed (once) without a broker card",
+                );
+                return;
+            }
+            Err(error) => {
+                chaos_log::log_with(
+                    chaos_log::Level::Warn,
+                    "adapter.opencode_v2",
+                    format_args!(
+                        "chat MCP permission auto-reply failed kind={:?}; falling through to the approval broker",
+                        error.kind
+                    ),
+                    session_log_context(&inner, frame_turn),
+                );
+            }
+        }
+    }
     // Classify by the operation's target path (STRM-922). OpenCode's path
     // exposure is best-effort: file actions carry paths in `resources` and/or
     // correlated tool arguments. Anything missing is unknown -> approval.
@@ -2030,6 +2112,49 @@ mod tests {
         // Labels stay fixed per kind; raw tool names never leak into presence.
         assert_eq!(ToolActivity::Execute.label(), "running a command");
         assert_eq!(ToolActivity::Other.label(), "using a tool");
+    }
+
+    #[test]
+    fn chat_mcp_permission_targets_only_our_chat_tools() {
+        for target in [
+            "chaos-control-1a2b-3.chat_send",
+            "chaos-control-1a2b-3_chat_read",
+            "mcp__chaos-control__chat_claim",
+            "chaos-control.chat_knowledge",
+        ] {
+            assert!(chat_mcp_permission_target(target), "{target}");
+        }
+        for target in [
+            // Our entry name with a tool that is not a chat tool.
+            "chaos-control-1a2b-3.other_tool",
+            "chaos-control-1a2b-3.chat_send_evil",
+            "mcp__chaos-control__nope",
+            // Another server's tool, even with a chat-tool name.
+            "linear.chat_send",
+            "mcp__other__chat_send",
+            // A bare tool name fingers no server.
+            "chat_send",
+            "",
+        ] {
+            assert!(!chat_mcp_permission_target(target), "{target}");
+        }
+        // Resources form, tool-name form, and the action gate.
+        assert!(is_chat_mcp_permission(
+            "mcp",
+            &["chaos-control-1a2b-3.chat_send"],
+            None,
+        ));
+        assert!(is_chat_mcp_permission(
+            "MCP",
+            &["server.tool"],
+            Some("chaos-control-1a2b-3_chat_send"),
+        ));
+        assert!(!is_chat_mcp_permission(
+            "shell",
+            &["chaos-control-1a2b-3.chat_send"],
+            None,
+        ));
+        assert!(!is_chat_mcp_permission("mcp", &["server.tool"], None));
     }
 
     #[test]

@@ -1771,3 +1771,99 @@ async fn v2_retired_session_refuses_new_prompts() {
     );
     session.close().await;
 }
+
+/// Our own chat MCP tools never prompt the user (Hx #2209): an `mcp`
+/// permission ask naming the `chaos-control-…` entry and a known chat tool
+/// is answered `once` directly, with no approval request to the broker and
+/// no recorded outcome. The decision sender is never answered, so a broker
+/// round-trip would time out waiting for the provider reply.
+#[tokio::test]
+async fn v2_chat_mcp_permission_is_auto_allowed_without_a_broker_card() {
+    let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+    let (_choice_tx, choice_rx) = oneshot::channel::<ApprovalDecisionKind>();
+    let (outcome_tx, mut outcome_rx) = mpsc::unbounded_channel();
+    let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/api/session",
+            post(|| async { Json(serde_json::json!({"data":{"id":"s1"}})) }),
+        )
+        .route(
+            "/api/event",
+            get(|| async {
+                let body = concat!(
+                    "data: {\"type\":\"permission.asked\",\"data\":",
+                    "{\"id\":\"p1\",\"sessionID\":\"s1\",\"action\":\"mcp\",",
+                    "\"resources\":[\"chaos-control-1a2b-3.chat_send\"],",
+                    "\"source\":{\"type\":\"tool\",\"messageID\":\"m1\",\"id\":\"tool-1\"}}}\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+            }),
+        )
+        .route(
+            "/api/session/s1/permission/p1/reply",
+            post({
+                let reply_tx = reply_tx.clone();
+                move |Json(body): Json<Value>| {
+                    let reply_tx = reply_tx.clone();
+                    async move {
+                        let _ = reply_tx.send(body);
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let broker = Arc::new(TestApprovalBroker {
+        requests: request_tx,
+        decision: std::sync::Mutex::new(Some(choice_rx)),
+        outcomes: outcome_tx,
+    });
+    let adapter = OpenCodeV2Adapter::new(OpenCodeV2Config {
+        command: "opencode".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        server_url: Some(format!("http://{addr}")),
+        server_password: None,
+        model: None,
+    });
+    let session = adapter
+        .open(OpenSession {
+            agent: MemberId(7),
+            channel: ChannelId(4),
+            handle: "tester".into(),
+            cwd: std::env::temp_dir(),
+            chat_tools: ChatToolsEndpoint {
+                url: String::new(),
+                token: String::new(),
+                bridge: None,
+            },
+            events: EventSink::new(|_| {}),
+            approval_broker: Some(broker),
+            protected_paths: Default::default(),
+            project: None,
+        })
+        .await
+        .expect("open session");
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        .await
+        .expect("provider reply arrives without a broker decision")
+        .expect("reply channel open");
+    assert_eq!(reply["decision"], "once");
+    assert!(
+        request_rx.try_recv().is_err(),
+        "a chat MCP ask must not reach the approval broker"
+    );
+    assert!(
+        outcome_rx.try_recv().is_err(),
+        "an auto-allowed chat MCP ask records no broker outcome"
+    );
+    session.close().await;
+}
