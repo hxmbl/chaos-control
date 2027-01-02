@@ -841,9 +841,13 @@ cannot overwrite it.
   ask-all. The mode in effect is resolved per request, so a change applies to
   new requests only and never approves queued work. Changes are human-only:
   the Settings pane ("Execution mode", `mode ask-all|accept-edits|yolo`,
-  `mode default` to clear, project scope) and the Core API
-  (`Core::set_execution_mode`) are the only write paths — no MCP tool, no
-  agent chat path, and a future `/yolo` must route through the same gate.
+  `mode default` to clear, project scope), the composer's slash commands
+  (`/yolo`, `/accept-edits`, `/ask-all`, `/mode <ask-all|accept-edits|yolo|default>`,
+  `/help`; STRM-590 — also project scope, with a toast for the result;
+  `/mode` alone shows the project override) and the Core API
+  (`Core::set_execution_mode`)
+  are the only write paths — no MCP tool, no agent chat path, and `/yolo`
+  routes through the same human-only gate and audit log.
   Every change is audited in `execution_mode_changes` (who, when, scope, old
   and new mode). The broker auto-allows a grantable request when the resolved
   mode's verdict allows its operation kind: `accept-edits` allows

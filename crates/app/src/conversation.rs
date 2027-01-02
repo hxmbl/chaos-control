@@ -449,6 +449,7 @@ impl Conversation {
             | StoreEvent::AliasNotSaved { .. }
             | StoreEvent::NewChatFailed { .. }
             | StoreEvent::ActionFailed { .. }
+            | StoreEvent::SlashCommandResult { .. }
             | StoreEvent::PaneRequested(_)
             | StoreEvent::Ping { .. } => {}
         });

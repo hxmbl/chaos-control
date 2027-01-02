@@ -22,7 +22,9 @@ use ui::{
 };
 
 use crate::mention_highlight::{self, KnownMentions};
-use crate::store::{ChatStore, MentionCandidate, SendRoute, StoreEvent, UNWIRED_NOTE};
+use crate::store::{
+    ChatStore, MentionCandidate, SendRoute, StoreEvent, UNWIRED_NOTE, parse_slash_command,
+};
 
 actions!(composer, [Cancel, AcceptSuggestion]);
 
@@ -1631,6 +1633,20 @@ impl Composer {
     fn send(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().clone();
         if !sendable(&text) || self.unwired(cx) {
+            return;
+        }
+        // Slash commands are app actions, not chat messages (STRM-590). An
+        // unknown `/word ...` falls through and posts as ordinary text so
+        // paths like `/tmp/...` are never swallowed.
+        if let Some(invocation) = parse_slash_command(text.as_ref())
+            && self
+                .store
+                .update(cx, |store, cx| store.dispatch_slash_command(invocation, cx))
+        {
+            self.input.update(cx, |input, cx| input.clear(cx));
+            self.reply = None;
+            self.drafts.remove(&self.channel);
+            cx.notify();
             return;
         }
         let route = self.store.read(cx).send_route();
