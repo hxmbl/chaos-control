@@ -322,13 +322,29 @@ impl Workspace {
                 toast::show(cx, toast::alias_not_saved(*refused, kept.clone(), handle));
             }
         });
-        let action_failures = cx.subscribe(&store, |_, _, event, cx| {
-            if let StoreEvent::ActionFailed { title, body } = event {
+        let action_failures = cx.subscribe(&store, |_, _, event, cx| match event {
+            StoreEvent::ActionFailed { title, body } => {
                 toast::show(
                     cx,
                     toast::Toast::new(toast::Severity::Error, title.clone()).body(body.clone()),
                 );
             }
+            // Composer slash commands report through toasts; Settings edits
+            // keep reporting under their field (STRM-590).
+            StoreEvent::SlashCommandResult { ok, message } => {
+                let title = if *ok {
+                    "Slash command"
+                } else {
+                    "Slash command failed"
+                };
+                let severity = if *ok {
+                    toast::Severity::Info
+                } else {
+                    toast::Severity::Error
+                };
+                toast::show(cx, toast::Toast::new(severity, title).body(message.clone()));
+            }
+            _ => {}
         });
         // STRM-950/947: when the directory confirm fails (open_folder
         // error or no open project), show a toast and reopen the picker

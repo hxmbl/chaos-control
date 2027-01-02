@@ -276,6 +276,10 @@ pub enum StoreEvent {
     },
     /// A user action failed; show a toast.
     ActionFailed { title: Arc<str>, body: Arc<str> },
+    /// A slash command finished; the workspace shows a toast with `message`
+    /// (info when `ok`, error otherwise). Settings edits still report under
+    /// the Settings field.
+    SlashCommandResult { ok: bool, message: Arc<str> },
     /// Request to open a pane with the given content (STRM-952 delete
     /// confirm). The workspace opens the pane host with this content.
     PaneRequested(PaneContent),
@@ -601,7 +605,6 @@ pub struct MentionCandidate {
 }
 
 /// A slash command the composer can suggest.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashCommandCandidate {
     /// Command name without the leading `/`.
@@ -612,13 +615,66 @@ pub struct SlashCommandCandidate {
 }
 
 /// A slash command invocation selected in the composer.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashCommandInvocation {
     /// Command name without the leading `/`.
     pub name: Arc<str>,
     /// Arguments text after the command token.
     pub arguments: String,
+}
+
+/// The composer's built-in slash commands: name, description, argument hint.
+/// All of them are human app commands; none is exposed to agents or MCP.
+const SLASH_COMMANDS: &[(&str, &str, Option<&str>)] = &[
+    (
+        "yolo",
+        "Set the project execution mode to YOLO (commands and protected paths still ask)",
+        None,
+    ),
+    (
+        "accept-edits",
+        "Set the project execution mode to accept-edits",
+        None,
+    ),
+    (
+        "ask-all",
+        "Set the project execution mode to ask-all (default)",
+        None,
+    ),
+    (
+        "mode",
+        "Show or set the project execution mode",
+        Some("<ask-all|accept-edits|yolo|default>"),
+    ),
+    ("help", "List the available slash commands", None),
+];
+
+/// Parses a leading `/command args` line into an invocation. Returns `None`
+/// when the text does not start with a non-empty slash token; callers decide
+/// whether an unknown command is still text to post.
+pub fn parse_slash_command(text: &str) -> Option<SlashCommandInvocation> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() {
+        return None;
+    }
+    Some(SlashCommandInvocation {
+        name: Arc::from(name.to_ascii_lowercase()),
+        arguments: rest[end..].trim().to_string(),
+    })
+}
+
+/// Builds the `/help` body from the composer's candidate list.
+fn slash_command_help(candidates: &[SlashCommandCandidate]) -> String {
+    candidates
+        .iter()
+        .map(|candidate| match &candidate.argument_hint {
+            Some(hint) => format!("/{} {hint} — {}", candidate.name, candidate.description),
+            None => format!("/{} — {}", candidate.name, candidate.description),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// One change from the Settings nickname field.
@@ -3481,23 +3537,41 @@ impl ChatStore {
         if text.is_empty() {
             return false;
         }
-        let Some(attached) = &self.core else {
+        let preset = text
+            .strip_prefix("mode ")
+            .unwrap_or(text)
+            .trim()
+            .to_string();
+        self.apply_mode_preset(preset, false, cx)
+    }
+
+    /// Writes one execution-mode preset
+    /// (`ask-all|accept-edits|yolo|default`) at project scope through the
+    /// audited `Core::set_execution_mode` gate. `toast` reports the result as
+    /// a `SlashCommandResult` event for the composer's slash commands; the
+    /// Settings field reads `mode_error` instead and passes `false`.
+    fn apply_mode_preset(&mut self, preset: String, toast: bool, cx: &mut Context<Self>) -> bool {
+        let ready = self.core.as_ref().and_then(|attached| {
+            let project = attached.link.open.as_ref()?.project.id.clone();
+            let actor = attached.link.human_handle.clone()?;
+            Some((project, actor, attached.link.core.clone()))
+        });
+        let Some((project, actor, core)) = ready else {
+            if toast {
+                self.slash_notice(
+                    false,
+                    "Cannot change the execution mode: no project or human identity is open.",
+                    cx,
+                );
+            }
             return false;
         };
-        let Some(project) = attached.link.open.as_ref().map(|o| o.project.id.clone()) else {
-            return false;
-        };
-        let Some(actor) = attached.link.human_handle.clone() else {
-            return false;
-        };
-        let core = attached.link.core.clone();
-        let text = text.to_string();
         cx.spawn(async move |this, cx| {
             // `set_execution_mode` returns the committed override snapshot;
             // apply it even if the follow-up audit read fails so Settings
             // never shows the previous policy after a committed save.
             let result = async {
-                let preset = text.strip_prefix("mode ").unwrap_or(&text).trim();
+                let preset = preset.trim();
                 let mode = match preset {
                     "ask-all" => Some(ExecutionMode::AskAll),
                     "accept-edits" => Some(ExecutionMode::AcceptEdits),
@@ -3513,31 +3587,64 @@ impl ChatStore {
                     .set_execution_mode(ModeScope::Project, project.as_str(), mode, &actor)
                     .await?;
                 let changes = core.mode_changes().await;
-                Ok::<(Vec<ModeOverride>, Result<Vec<ModeChange>, String>), String>((
-                    overrides, changes,
-                ))
+                Ok::<
+                    (
+                        Option<ExecutionMode>,
+                        Vec<ModeOverride>,
+                        Result<Vec<ModeChange>, String>,
+                    ),
+                    String,
+                >((mode, overrides, changes))
             }
             .await;
             this.update(cx, |store, cx| {
                 let Some(a) = &mut store.core else {
                     return;
                 };
+                let mut notice: Option<(bool, String)> = None;
                 match result {
-                    Ok((overrides, changes)) => {
+                    Ok((mode, overrides, changes)) => {
                         a.mode_overrides = Some(overrides);
                         match changes {
                             Ok(changes) => {
                                 a.mode_changes = Some(changes);
                                 a.mode_error = None;
+                                if toast {
+                                    notice = Some((
+                                        true,
+                                        match mode {
+                                            Some(mode) => format!(
+                                                "Execution mode set to {} (project)",
+                                                mode.label()
+                                            ),
+                                            None => "Execution mode cleared (project default)"
+                                                .to_string(),
+                                        },
+                                    ));
+                                }
                             }
                             Err(e) => {
-                                a.mode_error = Some(Arc::from(format!(
-                                    "mode saved, but refreshing mode history failed: {e}"
-                                )));
+                                let message =
+                                    format!("mode saved, but refreshing mode history failed: {e}");
+                                a.mode_error = Some(Arc::from(message.clone()));
+                                if toast {
+                                    notice = Some((false, message));
+                                }
                             }
                         }
                     }
-                    Err(e) => a.mode_error = Some(Arc::from(e)),
+                    Err(e) => {
+                        a.mode_error = Some(Arc::from(e.clone()));
+                        if toast {
+                            notice = Some((false, e));
+                        }
+                    }
+                }
+                if let Some((ok, message)) = notice {
+                    cx.emit(StoreEvent::SlashCommandResult {
+                        ok,
+                        message: Arc::from(message),
+                    });
                 }
                 cx.notify();
             })
@@ -4194,18 +4301,108 @@ impl ChatStore {
         members
     }
 
-    /// Slash commands available to the composer. Populated by the application
-    /// command registry/dispatcher (STRM-590); empty until wired.
-    #[allow(dead_code)]
+    /// Slash commands available to the composer (STRM-590). They are human
+    /// app commands backed by the same audited writes as Settings; agents and
+    /// MCP have no slash-command surface.
     pub fn slash_command_candidates(&self) -> Vec<SlashCommandCandidate> {
-        Vec::new()
+        SLASH_COMMANDS
+            .iter()
+            .map(|(name, description, hint)| SlashCommandCandidate {
+                name: Arc::from(*name),
+                description: Arc::from(*description),
+                argument_hint: (*hint).map(Arc::from),
+            })
+            .collect()
     }
 
-    /// Hands a slash-command invocation to the application dispatcher.
-    /// The composer does not execute commands itself (STRM-589/590).
-    #[allow(dead_code)]
-    pub fn dispatch_slash_command(&mut self, _invocation: SlashCommandInvocation) {
-        // Wired by STRM-590.
+    /// Runs a slash-command invocation from the composer (STRM-590). Returns
+    /// true when the name is one of our commands (even if it reports an error
+    /// toast); false leaves the text to be posted as an ordinary message (so
+    /// a message starting with a path like `/tmp/...` is never swallowed).
+    pub fn dispatch_slash_command(
+        &mut self,
+        invocation: SlashCommandInvocation,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = invocation.name.as_ref();
+        let args = invocation.arguments.trim();
+        let no_args = |this: &mut Self, cx: &mut Context<Self>| {
+            this.slash_notice(false, format!("/{name} does not take arguments"), cx);
+        };
+        match name {
+            "help" => {
+                if args.is_empty() {
+                    let help = slash_command_help(&self.slash_command_candidates());
+                    self.slash_notice(true, help, cx);
+                } else {
+                    no_args(self, cx);
+                }
+                true
+            }
+            "mode" if args.is_empty() => {
+                let message = match self.project_execution_mode() {
+                    Some(Some(mode)) => format!(
+                        "Project execution mode: {} (set by the project override)",
+                        mode.label()
+                    ),
+                    Some(None) => {
+                        "Project execution mode: Ask all (default; no project override)".to_string()
+                    }
+                    None => "Project execution mode is not loaded yet; /mode <preset> sets one."
+                        .to_string(),
+                };
+                self.slash_notice(true, message, cx);
+                true
+            }
+            "mode" => {
+                let preset = args.to_ascii_lowercase();
+                if !matches!(
+                    preset.as_str(),
+                    "ask-all" | "accept-edits" | "yolo" | "default"
+                ) {
+                    self.slash_notice(
+                        false,
+                        "usage: /mode <ask-all|accept-edits|yolo|default>",
+                        cx,
+                    );
+                    return true;
+                }
+                self.apply_mode_preset(preset, true, cx);
+                true
+            }
+            "yolo" | "accept-edits" | "ask-all" => {
+                if !args.is_empty() {
+                    no_args(self, cx);
+                    return true;
+                }
+                self.apply_mode_preset(name.to_string(), true, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The open project's own execution-mode override: `None` when core, an
+    /// open project, or the override snapshot is not loaded yet; the inner
+    /// `None` means loaded and no project override.
+    fn project_execution_mode(&self) -> Option<Option<ExecutionMode>> {
+        let attached = self.core.as_ref()?;
+        let project = attached.link.open.as_ref()?.project.id.as_str();
+        let overrides = attached.mode_overrides.as_ref()?;
+        Some(
+            overrides
+                .iter()
+                .find(|o| o.scope == ModeScope::Project && o.scope_id == project)
+                .map(|o| o.mode),
+        )
+    }
+
+    fn slash_notice(&mut self, ok: bool, message: impl Into<Arc<str>>, cx: &mut Context<Self>) {
+        cx.emit(StoreEvent::SlashCommandResult {
+            ok,
+            message: message.into(),
+        });
+        cx.notify();
     }
 
     /// Applies the Settings nickname field (`@handle cody -cx`; see
@@ -9042,6 +9239,7 @@ mod project_transition_tests {
         archive_questions: Vec<String>,
         selected_events: usize,
         chats_events: usize,
+        slash_results: Vec<(bool, String)>,
     }
 
     fn init_store(cx: &mut TestAppContext, scratch: &Scratch) -> Entity<ChatStore> {
@@ -9087,6 +9285,9 @@ mod project_transition_tests {
                     }
                     StoreEvent::Selected => o.selected_events += 1,
                     StoreEvent::Chats => o.chats_events += 1,
+                    StoreEvent::SlashCommandResult { ok, message } => {
+                        o.slash_results.push((*ok, message.to_string()));
+                    }
                     _ => {}
                 }
             })
@@ -9661,5 +9862,141 @@ mod project_transition_tests {
             assert_eq!(store.logs.len(), 2);
             assert!(store.brand_cache.is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn slash_mode_commands_route_through_the_audited_mode_gate(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("slash-commands");
+        let folder = open_scratch_folder(&scratch);
+        let store = init_store(cx, &scratch);
+        let (observed, _sub) = observe(cx, &store);
+
+        // The composer's candidates are the built-in commands, and parsing is
+        // case-tolerant with arguments kept after the command token.
+        cx.read(|cx| {
+            let names: Vec<String> = store
+                .read(cx)
+                .slash_command_candidates()
+                .into_iter()
+                .map(|c| c.name.to_string())
+                .collect();
+            for expected in ["yolo", "accept-edits", "ask-all", "mode", "help"] {
+                assert!(names.iter().any(|n| n == expected), "{expected} listed");
+            }
+        });
+        let parsed = parse_slash_command("  /MODE  yolo ").unwrap();
+        assert_eq!(parsed.name.as_ref(), "mode");
+        assert_eq!(parsed.arguments, "yolo");
+        assert!(parse_slash_command("/").is_none());
+        assert!(parse_slash_command("hello").is_none());
+
+        // Unknown slash text is left for the composer to post as a message;
+        // /help is handled and lists the commands in a result event.
+        cx.update(|cx| {
+            let handled = store.update(cx, |store, cx| {
+                store.dispatch_slash_command(
+                    parse_slash_command("/tmp/notes.txt please").unwrap(),
+                    cx,
+                )
+            });
+            assert!(!handled);
+            let handled = store.update(cx, |store, cx| {
+                store.dispatch_slash_command(parse_slash_command("/help").unwrap(), cx)
+            });
+            assert!(handled);
+        });
+        {
+            let o = observed.borrow();
+            assert_eq!(o.slash_results.len(), 1);
+            assert!(o.slash_results[0].0);
+            assert!(o.slash_results[0].1.contains("/yolo"));
+        }
+
+        // Without an open project /yolo is handled but reports why it did not
+        // write rather than silently posting text.
+        cx.update(|cx| {
+            let handled = store.update(cx, |store, cx| {
+                store.dispatch_slash_command(parse_slash_command("/yolo").unwrap(), cx)
+            });
+            assert!(handled);
+        });
+        {
+            let o = observed.borrow();
+            assert_eq!(o.slash_results.len(), 2);
+            assert!(!o.slash_results[1].0);
+            assert!(
+                o.slash_results[1]
+                    .1
+                    .contains("Cannot change the execution mode")
+            );
+        }
+
+        // Open a project: /yolo writes the project override through the same
+        // audited gate as Settings, and /mode reads it back.
+        let link = start_no_project(&scratch);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.attach_core(link, cx));
+        });
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.open_folder_at_launch(folder, cx));
+        });
+        wait_for(cx, "project to open", |cx| open_id(cx, &store).is_some()).await;
+
+        cx.update(|cx| {
+            let handled = store.update(cx, |store, cx| {
+                store.dispatch_slash_command(parse_slash_command("/yolo").unwrap(), cx)
+            });
+            assert!(handled);
+        });
+        wait_for(cx, "YOLO mode override", |cx| {
+            cx.read(|cx| {
+                store.read(cx).mode_setting().is_some_and(|setting| {
+                    setting
+                        .overrides
+                        .iter()
+                        .any(|o| o.scope == ModeScope::Project && o.mode == ExecutionMode::Yolo)
+                })
+            })
+        })
+        .await;
+        {
+            let o = observed.borrow();
+            assert!(
+                o.slash_results
+                    .iter()
+                    .any(|(ok, msg)| *ok && msg.contains("YOLO"))
+            );
+        }
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.dispatch_slash_command(parse_slash_command("/mode").unwrap(), cx)
+            });
+        });
+        {
+            let o = observed.borrow();
+            assert!(
+                o.slash_results
+                    .iter()
+                    .any(|(ok, msg)| { *ok && msg.starts_with("Project execution mode: YOLO") })
+            );
+        }
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.dispatch_slash_command(parse_slash_command("/mode default").unwrap(), cx)
+            });
+        });
+        wait_for(cx, "mode override cleared", |cx| {
+            cx.read(|cx| {
+                store.read(cx).mode_setting().is_some_and(|setting| {
+                    !setting
+                        .overrides
+                        .iter()
+                        .any(|o| o.scope == ModeScope::Project)
+                })
+            })
+        })
+        .await;
     }
 }
