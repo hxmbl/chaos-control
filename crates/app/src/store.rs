@@ -7,7 +7,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -330,6 +330,9 @@ pub struct ChatStore {
     /// Per-channel brand scan cache (STRM-1107): how many leading messages
     /// were scanned and the distinct brands seen. Reset when the log shrinks.
     brand_cache: HashMap<Id, BrandScan>,
+    /// Directory holding recents, profile and other app-local state. Kept on
+    /// the store so tests can point it at a scratch directory (STRM-999).
+    data_dir: PathBuf,
 }
 
 /// Cached result of scanning one channel log for agent brands.
@@ -923,6 +926,7 @@ impl ChatStore {
             archived_catalog: Vec::new(),
             chat_catalog_seq: 0,
             brand_cache: HashMap::new(),
+            data_dir: agents::data_dir(),
         }
     }
 
@@ -1089,8 +1093,8 @@ impl ChatStore {
     }
 
     fn restore_last_selected_channel(&mut self, project_id: &str, cx: &mut Context<Self>) {
-        let data_dir = crate::agents::data_dir();
-        let state = recents::load(&data_dir);
+        let data_dir = &self.data_dir;
+        let state = recents::load(data_dir);
         if state.last_active_project_id.as_deref() != Some(project_id) {
             return;
         }
@@ -1118,8 +1122,8 @@ impl ChatStore {
         let Some(open) = &attached.link.open else {
             return;
         };
-        let data_dir = crate::agents::data_dir();
-        let mut state = recents::load(&data_dir);
+        let data_dir = &self.data_dir;
+        let mut state = recents::load(data_dir);
         let project = &open.project;
         let path = project.root_path.as_deref();
         state.upsert_opened(
@@ -1132,7 +1136,7 @@ impl ChatStore {
                     .map(|c| c.name.as_ref())
             }),
         );
-        let _ = recents::save(&data_dir, &state);
+        let _ = recents::save(data_dir, &state);
     }
 
     pub fn select(&mut self, channel: Id, cx: &mut Context<Self>) {
@@ -1258,7 +1262,7 @@ impl ChatStore {
             .as_ref()
             .and_then(|a| a.link.open.as_ref())
             .map(|o| o.project.id.to_string());
-        let recents = recents::load(&crate::agents::data_dir());
+        let recents = recents::load(&self.data_dir);
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let unread: HashMap<Id, bool> = self
             .workspace
@@ -1481,8 +1485,7 @@ impl ChatStore {
         }
         // No project open: prefill the last used folder (STRM-947), falling
         // back to the most recent recents entry.
-        let data = agents::data_dir();
-        let rec = recents::load(&data);
+        let rec = recents::load(&self.data_dir);
         for recent in rec.last_active().into_iter().chain(rec.projects.last()) {
             if let Some(path) = &recent.path
                 && !recent.unavailable
@@ -1566,7 +1569,7 @@ impl ChatStore {
         let core = link.core.clone();
         let harnesses = link.harnesses.clone();
         let agents_path = link.agents_path.clone();
-        let data = agents::data_dir();
+        let data = self.data_dir.clone();
         let was_attached = self.core.is_some();
         let prefill = self.new_chat_prefill();
 
@@ -2594,6 +2597,7 @@ impl ChatStore {
             self.workspace.channels.clear();
             self.logs.clear();
             self.baselines.clear();
+            self.brand_cache.clear();
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let shown_path = |root: Option<&str>| {
                 root.map(|r| Arc::from(project::display_path(Path::new(r), home.as_deref())))
@@ -4437,6 +4441,7 @@ impl ChatStore {
         // create fresh empty logs only for the new project's channels.
         self.logs.clear();
         self.baselines.clear();
+        self.brand_cache.clear();
         for c in &self.workspace.channels {
             self.logs.insert(c.id, ChannelLog::default());
         }
@@ -4628,7 +4633,7 @@ impl ChatStore {
             .open
             .as_ref()
             .is_some_and(|o| o.project.id.as_str() == project_id);
-        let data = agents::data_dir();
+        let data = self.data_dir.clone();
         let project_id_owned_str: String = project_id.to_string();
 
         cx.spawn(async move |this, cx| {
@@ -4730,7 +4735,7 @@ impl ChatStore {
             .open
             .as_ref()
             .is_some_and(|o| o.project.id.as_str() == project_id);
-        let data = agents::data_dir();
+        let data = self.data_dir.clone();
         let project_id_owned_str: String = project_id.to_string();
 
         cx.spawn(async move |this, cx| {
@@ -8984,5 +8989,677 @@ mod apply_core_event_tests {
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(&*pending[0].cc_request_id.0, "second");
+    }
+}
+
+/// STRM-999: app/store-level project state-transition regressions.
+///
+/// Core-level boundaries live in `crates/core/tests/project_state.rs`; these
+/// exercise the store transitions the UI drives: opening a folder from the
+/// no-project state, archiving/deleting the active project (including the
+/// last-project guard), recovering from an invalid folder, and switching
+/// projects without leaking selection, routing or cached catalog identity.
+#[cfg(test)]
+mod project_transition_tests {
+    use super::*;
+    use gpui::{AppContext, Entity, Subscription, TestAppContext};
+    use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+    struct Scratch {
+        root: PathBuf,
+        data: PathBuf,
+        folder_a: PathBuf,
+        folder_b: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("cc-{name}-{}", uuid::Uuid::new_v4()));
+            let data = root.join("data");
+            let folder_a = root.join("project-a");
+            let folder_b = root.join("project-b");
+            std::fs::create_dir_all(&data).unwrap();
+            Self {
+                root,
+                data,
+                folder_a,
+                folder_b,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[derive(Default)]
+    struct Observed {
+        new_chat_failures: Vec<(String, bool)>,
+        action_failures: Vec<(String, String)>,
+        delete_questions: Vec<(String, bool)>,
+        archive_questions: Vec<String>,
+        selected_events: usize,
+        chats_events: usize,
+    }
+
+    fn init_store(cx: &mut TestAppContext, scratch: &Scratch) -> Entity<ChatStore> {
+        cx.update(|cx| {
+            ui::init(cx);
+            crate::settings::init(cx);
+        });
+        // Store tasks await core work on a real tokio runtime; allow them to
+        // stay parked between executor ticks while a test polls.
+        cx.executor().allow_parking();
+        let data = scratch.data.clone();
+        cx.update(|cx| {
+            cx.new(|_| {
+                let mut store = ChatStore::new(model::sample());
+                store.data_dir = data;
+                store
+            })
+        })
+    }
+
+    fn observe(
+        cx: &TestAppContext,
+        store: &Entity<ChatStore>,
+    ) -> (Rc<RefCell<Observed>>, Subscription) {
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let sink = observed.clone();
+        let subscription = cx.update(|cx| {
+            cx.subscribe(store, move |_, event: &StoreEvent, _| {
+                let mut o = sink.borrow_mut();
+                match event {
+                    StoreEvent::NewChatFailed { error, launch, .. } => {
+                        o.new_chat_failures.push((error.to_string(), *launch));
+                    }
+                    StoreEvent::ActionFailed { title, body } => {
+                        o.action_failures
+                            .push((title.to_string(), body.to_string()));
+                    }
+                    StoreEvent::PaneRequested(PaneContent::ProjectDelete(q)) => {
+                        o.delete_questions.push((q.name.to_string(), q.is_last));
+                    }
+                    StoreEvent::PaneRequested(PaneContent::ProjectArchive(q)) => {
+                        o.archive_questions.push(q.name.to_string());
+                    }
+                    StoreEvent::Selected => o.selected_events += 1,
+                    StoreEvent::Chats => o.chats_events += 1,
+                    _ => {}
+                }
+            })
+        });
+        (observed, subscription)
+    }
+
+    fn start_no_project(scratch: &Scratch) -> CoreLink {
+        agents::start_with_in(
+            agents::AgentsConfig::default(),
+            Vec::new(),
+            scratch.data.join("agents.json"),
+            scratch.data.clone(),
+            None,
+        )
+        .expect("core should start without a project")
+    }
+
+    fn open_scratch_folder(scratch: &Scratch) -> PathBuf {
+        std::fs::create_dir_all(&scratch.folder_a).unwrap();
+        scratch.folder_a.clone()
+    }
+
+    async fn wait_for(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut condition: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        for _ in 0..2000 {
+            cx.run_until_parked();
+            if condition(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn open_id(cx: &mut TestAppContext, store: &Entity<ChatStore>) -> Option<String> {
+        cx.update(|cx| {
+            store.read_with(cx, |store, _| {
+                store.open_project_id().map(|id| id.to_string())
+            })
+        })
+    }
+
+    #[gpui::test]
+    async fn opening_and_archiving_a_project_round_trips_through_no_project(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("project-open-archive");
+        let folder = open_scratch_folder(&scratch);
+        let store = init_store(cx, &scratch);
+        let (observed, _sub) = observe(cx, &store);
+
+        let link = start_no_project(&scratch);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.attach_core(link, cx));
+        });
+
+        // No project: the picker is needed, nothing is selected, nothing sends.
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert!(!store.has_core());
+            assert!(store.has_chat_source());
+            assert!(store.launch_needs_picker());
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Closed);
+            assert!(store.open_project_id().is_none());
+            assert!(store.selected_channel().is_none());
+            assert_eq!(store.send_route(), SendRoute::Unwired);
+        });
+
+        // Open a valid folder: the store attaches it and selects its #main.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(folder.clone(), cx)
+            });
+        });
+        wait_for(cx, "project A to open", |cx| open_id(cx, &store).is_some()).await;
+        let project_a = open_id(cx, &store).unwrap();
+        let generation_a = cx.update(|cx| {
+            store.read_with(cx, |store, _| {
+                assert!(store.has_core());
+                assert!(!store.launch_needs_picker());
+                assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Open);
+                assert_eq!(
+                    store
+                        .project_context()
+                        .identity
+                        .as_ref()
+                        .map(|id| id.to_string()),
+                    Some(project_a.clone())
+                );
+                assert!(store.project_context().location.path.is_some());
+                let channel = store.selected_channel().expect("main selected");
+                assert_eq!(channel.name.as_ref(), "main");
+                assert_eq!(store.send_route(), SendRoute::Core);
+                assert_eq!(store.workspace().channels.len(), 1);
+                assert!(store.core.as_ref().is_some_and(|a| a.link.open.is_some()));
+                assert!(store.no_project_core.is_none());
+                store.project_generation
+            })
+        });
+        assert!(generation_a > 0);
+
+        // Archive the open project: board the confirm question, then confirm.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.request_archive_project(&project_a, cx)
+            });
+        });
+        {
+            let o = observed.borrow();
+            assert_eq!(o.archive_questions.len(), 1);
+            assert!(o.archive_questions[0].contains("project-a"));
+        }
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.confirm_archive_project(&project_a, cx)
+            });
+        });
+        wait_for(cx, "archive to return to no-project", |cx| {
+            cx.read(|cx| {
+                let store = store.read(cx);
+                !store.has_core() && store.open_project_id().is_none()
+            })
+        })
+        .await;
+
+        // Back to no-project: channels/logs cleared, picker returns, nothing
+        // routes, and the archived project leaves the active catalog.
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Closed);
+            assert!(store.project_context().identity.is_none());
+            assert!(store.has_chat_source());
+            assert!(store.launch_needs_picker());
+            assert!(store.workspace().channels.is_empty());
+            assert!(store.selected_channel().is_none());
+            assert_eq!(store.send_route(), SendRoute::Unwired);
+            assert!(store.logs.is_empty());
+            assert!(store.brand_cache.is_empty());
+            assert!(store.core.is_none());
+            assert!(store.no_project_core.is_some());
+        });
+        wait_for(cx, "archived catalog to show project A", |cx| {
+            cx.read(|cx| {
+                let store = store.read(cx);
+                store
+                    .archived_chats()
+                    .iter()
+                    .any(|p| p.id.as_ref() == project_a)
+            })
+        })
+        .await;
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert!(
+                !store.chats().iter().any(|p| p.id.as_ref() == project_a),
+                "archived project must leave the active catalog"
+            );
+        });
+
+        // Reopening the folder revives the archived project instead of
+        // stranding the store in no-project.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(folder.clone(), cx)
+            });
+        });
+        wait_for(cx, "project A to reopen", |cx| {
+            open_id(cx, &store).as_deref() == Some(project_a.as_str())
+        })
+        .await;
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Open);
+            assert_eq!(store.send_route(), SendRoute::Core);
+            assert_eq!(
+                store.selected_channel().map(|c| c.name.as_ref()),
+                Some("main")
+            );
+        });
+        wait_for(cx, "reopened project to return to active catalog", |cx| {
+            cx.read(|cx| {
+                let store = store.read(cx);
+                store.chats().iter().any(|p| p.id.as_ref() == project_a)
+                    && store
+                        .archived_chats()
+                        .iter()
+                        .all(|p| p.id.as_ref() != project_a)
+            })
+        })
+        .await;
+    }
+
+    #[gpui::test]
+    async fn deleting_the_active_project_respects_last_project_and_returns_to_no_project(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("project-delete");
+        let folder_a = open_scratch_folder(&scratch);
+        std::fs::create_dir_all(&scratch.folder_b).unwrap();
+        let store = init_store(cx, &scratch);
+        let (observed, _sub) = observe(cx, &store);
+
+        let link = start_no_project(&scratch);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.attach_core(link, cx));
+        });
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(folder_a.clone(), cx)
+            });
+        });
+        wait_for(cx, "project A to open", |cx| open_id(cx, &store).is_some()).await;
+        let project_a = open_id(cx, &store).unwrap();
+
+        // Deleting the only project asks with is_last and is refused by core;
+        // the store must stay open and surface the failure.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.request_delete_project(&project_a, cx));
+        });
+        {
+            let o = observed.borrow();
+            assert_eq!(o.delete_questions.len(), 1);
+            assert!(o.delete_questions[0].1, "sole project must be marked last");
+        }
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.confirm_delete_project(&project_a, cx));
+        });
+        wait_for(cx, "last-project delete refusal", |_| {
+            !observed.borrow().action_failures.is_empty()
+        })
+        .await;
+        {
+            let o = observed.borrow();
+            assert!(
+                o.action_failures
+                    .iter()
+                    .any(|(title, body)| title.contains("Could not delete project")
+                        && body.contains("last project cannot be deleted")),
+                "unexpected failures: {:?}",
+                o.action_failures
+            );
+        }
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(
+                store.open_project_id().map(|id| id.to_string()),
+                Some(project_a.clone()),
+                "refused delete must leave the project open"
+            );
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Open);
+            assert_eq!(store.send_route(), SendRoute::Core);
+            assert!(store.has_core());
+        });
+
+        // Open B too: switching keeps A known, so deleting the active B is
+        // allowed and returns the store to no-project with A in the catalog.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(scratch.folder_b.clone(), cx)
+            });
+        });
+        wait_for(cx, "project B to open", |cx| {
+            open_id(cx, &store).is_some_and(|id| id != project_a)
+        })
+        .await;
+        let project_b = open_id(cx, &store).unwrap();
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.request_delete_project(&project_b, cx));
+        });
+        {
+            let o = observed.borrow();
+            assert_eq!(o.delete_questions.len(), 2);
+            assert!(
+                !o.delete_questions[1].1,
+                "a second project means the delete is not the last-project boundary"
+            );
+        }
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.confirm_delete_project(&project_b, cx));
+        });
+        wait_for(cx, "deleting active B to return to no-project", |cx| {
+            cx.read(|cx| {
+                let store = store.read(cx);
+                !store.has_core() && store.open_project_id().is_none()
+            })
+        })
+        .await;
+
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Closed);
+            assert!(store.project_context().identity.is_none());
+            assert!(store.launch_needs_picker());
+            assert!(store.workspace().channels.is_empty());
+            assert!(store.selected_channel().is_none());
+            assert_eq!(store.send_route(), SendRoute::Unwired);
+            assert!(store.logs.is_empty());
+        });
+        wait_for(cx, "catalog to drop B and keep A", |cx| {
+            cx.read(|cx| {
+                let store = store.read(cx);
+                let ids: Vec<&str> = store.chats().iter().map(|p| p.id.as_ref()).collect();
+                ids.contains(&project_a.as_str()) && !ids.contains(&project_b.as_str())
+            })
+        })
+        .await;
+
+        // The remaining project can still be opened after the failed last
+        // delete and the successful delete of B.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(folder_a.clone(), cx)
+            });
+        });
+        wait_for(cx, "project A to open again", |cx| {
+            open_id(cx, &store).as_deref() == Some(project_a.as_str())
+        })
+        .await;
+        assert_eq!(cx.read(|cx| store.read(cx).send_route()), SendRoute::Core);
+    }
+
+    #[gpui::test]
+    async fn invalid_folder_failure_is_recoverable_for_retry(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("project-invalid-retry");
+        let target = scratch.root.join("corrected-folder");
+        // The path exists as a regular file, so the first open is rejected.
+        std::fs::write(&target, "not a directory").unwrap();
+
+        let store = init_store(cx, &scratch);
+        let (observed, _sub) = observe(cx, &store);
+        let link = start_no_project(&scratch);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.attach_core(link, cx));
+        });
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(target.clone(), cx)
+            });
+        });
+        cx.run_until_parked();
+        {
+            let o = observed.borrow();
+            assert_eq!(o.new_chat_failures.len(), 1);
+            let (error, launch) = &o.new_chat_failures[0];
+            assert!(*launch, "retry must stay in launch mode");
+            assert!(
+                error.contains("Not a directory"),
+                "unexpected error: {error}"
+            );
+        }
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert!(
+                !store.folder_open_inflight,
+                "a rejected folder must clear the in-flight guard"
+            );
+            assert!(store.open_project_id().is_none());
+            assert!(store.launch_needs_picker());
+            assert!(store.has_chat_source());
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Closed);
+        });
+
+        // Correct the path and retry: the same store now opens the project.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let generation_before = cx.read(|cx| store.read(cx).project_generation());
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(target.clone(), cx)
+            });
+        });
+        wait_for(cx, "corrected folder to open", |cx| {
+            open_id(cx, &store).is_some()
+        })
+        .await;
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(observed.borrow().new_chat_failures.len(), 1);
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Open);
+            assert!(store.project_generation() > generation_before);
+            assert_eq!(store.send_route(), SendRoute::Core);
+            assert_eq!(
+                store.selected_channel().map(|c| c.name.as_ref()),
+                Some("main")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn switching_projects_resets_selection_recents_routing_and_catalog(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("project-switch");
+        let folder_a = open_scratch_folder(&scratch);
+        std::fs::create_dir_all(&scratch.folder_b).unwrap();
+        let store = init_store(cx, &scratch);
+        let _sub = observe(cx, &store);
+        let link = start_no_project(&scratch);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.attach_core(link, cx));
+        });
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(folder_a.clone(), cx)
+            });
+        });
+        wait_for(cx, "project A to open", |cx| open_id(cx, &store).is_some()).await;
+        let project_a = open_id(cx, &store).unwrap();
+        let main_a = cx.read(|cx| store.read(cx).selected_channel().expect("A main").id);
+
+        // A second room in A: creating it selects it, which also makes send
+        // routing unwired (only #main is wired) and caches a brand scan.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.create_chat(cx));
+        });
+        wait_for(cx, "new chat in A", |cx| {
+            cx.read(|cx| {
+                let store = store.read(cx);
+                store.workspace().channels.len() == 2 && store.selected() != main_a
+            })
+        })
+        .await;
+        let extra_a = cx.read(|cx| store.read(cx).selected());
+        cx.update(|cx| {
+            store.update(cx, |store, _| {
+                store.brand_cache.insert(
+                    main_a,
+                    BrandScan {
+                        scanned: 3,
+                        brands: vec![model::Brand::Claude],
+                        unresolved: false,
+                    },
+                );
+            });
+        });
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(
+                store.selected_channel().map(|c| c.name.as_ref()),
+                Some("new-chat")
+            );
+            assert_eq!(store.send_route(), SendRoute::Unwired);
+            assert_eq!(
+                store.core.as_ref().map(|a| a.channel),
+                Some(main_a),
+                "core stays wired to A's #main even when another room is selected"
+            );
+        });
+
+        // Switch to B through the folder-open path (in-place project swap).
+        let generation_a = cx.read(|cx| store.read(cx).project_generation());
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_folder_at_launch(scratch.folder_b.clone(), cx)
+            });
+        });
+        wait_for(cx, "project B to open", |cx| {
+            open_id(cx, &store).is_some_and(|id| id != project_a)
+        })
+        .await;
+        let project_b = open_id(cx, &store).unwrap();
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Open);
+            assert_eq!(
+                store
+                    .project_context()
+                    .identity
+                    .as_ref()
+                    .map(|id| id.to_string()),
+                Some(project_b.clone())
+            );
+            assert!(store.project_generation() > generation_a);
+            // Selection, channels, logs and brand cache belong to B now.
+            assert_ne!(store.selected(), extra_a);
+            assert_eq!(
+                store.selected_channel().map(|c| c.name.as_ref()),
+                Some("main")
+            );
+            assert_eq!(store.workspace().channels.len(), 1);
+            assert_eq!(store.workspace().channels[0].name.as_ref(), "main");
+            assert_eq!(store.send_route(), SendRoute::Core);
+            assert_eq!(
+                store
+                    .core
+                    .as_ref()
+                    .and_then(|a| a.link.main())
+                    .map(channel_id),
+                Some(store.selected())
+            );
+            assert!(store.logs.contains_key(&store.selected()));
+            assert_eq!(store.logs.len(), 1);
+            assert!(
+                store.brand_cache.is_empty(),
+                "cached agent brands from A must not leak into B"
+            );
+        });
+
+        // The cross-project catalog marks B current and keeps A distinct.
+        wait_for(cx, "catalog to mark B current", |cx| {
+            cx.read(|cx| {
+                let store = store.read(cx);
+                store
+                    .chats()
+                    .first()
+                    .is_some_and(|p| p.id.as_ref() == project_b && p.current)
+            })
+        })
+        .await;
+        cx.read(|cx| {
+            let store = store.read(cx);
+            let groups = store.chats();
+            let a = groups
+                .iter()
+                .find(|p| p.id.as_ref() == project_a)
+                .expect("A in catalog");
+            let b = groups
+                .iter()
+                .find(|p| p.id.as_ref() == project_b)
+                .expect("B in catalog");
+            assert!(!a.current);
+            assert!(b.current);
+            assert_eq!(b.chats.len(), 1);
+            assert_eq!(b.chats[0].name.as_ref(), "main");
+            assert!(
+                a.chats.iter().any(|c| c.name.as_ref() == "new-chat"),
+                "A's rooms stay under A, not B"
+            );
+        });
+
+        // Switch back through the cross-project chat list: A's #main is
+        // selected (not its old extra room) and routing is wired again.
+        let generation_b = cx.read(|cx| store.read(cx).project_generation());
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.open_chat(Arc::from(project_a.as_str()), None, cx)
+            });
+        });
+        wait_for(cx, "switching back to A", |cx| {
+            open_id(cx, &store).as_deref() == Some(project_a.as_str())
+        })
+        .await;
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.project_context().lifecycle, ProjectLifecycle::Open);
+            assert!(store.project_generation() > generation_b);
+            assert_eq!(store.workspace().channels.len(), 2);
+            assert_eq!(
+                store.selected_channel().map(|c| c.name.as_ref()),
+                Some("main")
+            );
+            assert_eq!(store.selected(), main_a);
+            assert_eq!(store.send_route(), SendRoute::Core);
+            assert_eq!(
+                store
+                    .core
+                    .as_ref()
+                    .and_then(|a| a.link.main())
+                    .map(channel_id),
+                Some(main_a)
+            );
+            assert!(store.logs.contains_key(&main_a));
+            assert!(store.logs.contains_key(&extra_a));
+            assert_eq!(store.logs.len(), 2);
+            assert!(store.brand_cache.is_empty());
+        });
     }
 }
