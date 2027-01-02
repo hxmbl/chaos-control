@@ -124,6 +124,7 @@ const WORKING_WORDS: &[&str] = &[
     "cultivating",
     "crunching",
     "dawdling",
+    "decanting",
     "deciphering",
     "deliberating",
     "determining",
@@ -2581,9 +2582,10 @@ mod tests {
     #[test]
     fn working_indicator_cycles_every_five_seconds_through_word_bank() {
         assert_eq!(WORKING_WORD_INTERVAL, Duration::from_secs(5));
-        assert_eq!(WORKING_WORDS.len(), 210);
+        assert_eq!(WORKING_WORDS.len(), 211);
         assert_eq!(WORKING_WORDS[0], "accomplishing");
         assert_eq!(WORKING_WORDS[WORKING_WORDS.len() - 1], "zigzagging");
+        assert!(WORKING_WORDS.contains(&"decanting"));
         let unique = WORKING_WORDS
             .iter()
             .collect::<std::collections::HashSet<_>>();
